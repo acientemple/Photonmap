@@ -54,6 +54,7 @@ from .locate import (
 from .models import PhotoRecord, finite_or_none
 from .scanner import scan_directory
 from .thumbnail import make_square_thumbnail, make_thumbnail, safe_stem
+from .trash import TrashStore
 
 log = logging.getLogger(__name__)
 
@@ -1081,6 +1082,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._send_json(self._geocode_payload(parsed))
             elif path == "/api/groups":
                 self._send_json(self._groups_payload(parsed))
+            elif path == "/api/trash":
+                self._send_json(self._trash_payload())
             elif path.startswith("/files/full/"):
                 self._send_full(path[len("/files/full/"):])
             elif path.startswith("/files/"):
@@ -1113,6 +1116,12 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._handle_locate_clear()
             elif path == "/api/photos/import":
                 self._handle_import()
+            elif path == "/api/photos/trash":
+                self._handle_photos_trash()
+            elif path == "/api/trash/restore":
+                self._handle_trash_action("restore")
+            elif path == "/api/trash/purge":
+                self._handle_trash_action("purge")
             elif path == "/api/ai/locate":
                 self._handle_ai_locate()
             elif path == "/api/bye":
@@ -1598,6 +1607,117 @@ class LiveHandler(BaseHTTPRequestHandler):
             }
         )
 
+    def _trash_payload(self) -> dict:
+        """回收站列表。缩略图还在 assets 目录里（删照片不删派生资源），
+        所以这里能直接给出可用的缩略图 URL。"""
+        thumbs = self.server.library.assets_dir / "thumbs"
+        items = []
+        for entry in self.server.trash.list():
+            row = dict(entry)
+            asset = str(row.get("asset") or "")
+            row["thumb"] = (
+                f"{ASSET_PREFIX}/thumbs/{asset}.jpg"
+                if asset and (thumbs / f"{asset}.jpg").is_file()
+                else ""
+            )
+            items.append(row)
+        return {"ok": True, "items": items}
+
+    def _handle_photos_trash(self) -> None:
+        """把照片移到回收站（可撤销，不是真删）。
+
+        令牌语义与 /api/locate/batch 完全一致：先把所有令牌验一遍，
+        任何一张不合法就整批 409、一张都不动——不能删了一半才失败。
+        """
+        payload = self._read_json()
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            self.send_error(400, "Bad Request")
+            return
+        wanted: list[tuple[str, str]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                self.send_error(400, "Bad Request")
+                return
+            key = item.get("key")
+            if not isinstance(key, str) or not key:
+                self.send_error(400, "Bad Request")
+                return
+            wanted.append((key, str(item.get("token") or "")))
+
+        for key, token in wanted:
+            if not self.server.tokens.check(token, key):
+                self.send_error(409, "No Token")
+                return
+
+        library = self.server.library
+        trash = self.server.trash
+        moved: list[dict] = []
+        errors: list[dict] = []
+        for key, token in wanted:
+            # check 已经全过了，这里 consume 只为作废；重复的 key 会在这一步被挡下
+            if not self.server.tokens.consume(token, key):
+                errors.append({"key": key, "error": "令牌已失效"})
+                continue
+            source = library.source_of(key)
+            if source is None:
+                errors.append({"key": key, "error": "照片已不在库里"})
+                continue
+            try:
+                entry = trash.move(source, key)
+            except OSError as exc:
+                log.warning("移到回收站失败：%s（%s）", source.name, exc)
+                errors.append({"key": key, "error": str(exc)})
+                continue
+            moved.append({"key": key, "id": entry["id"], "name": entry["name"]})
+
+        if moved:
+            library.refresh()
+        print(
+            f"[{time.strftime('%H:%M:%S')}] 已移到回收站：{len(moved)} 张"
+            + (f"，失败 {len(errors)} 张" if errors else ""),
+            flush=True,
+        )
+        self._send_json({"ok": True, "moved": moved, "errors": errors})
+
+    def _handle_trash_action(self, action: str) -> None:
+        """还原 / 彻底删除回收站里的照片。id 只用来查索引，不接受路径。"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+        item_id = payload.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            self.send_error(400, "Bad Request")
+            return
+        try:
+            if action == "restore":
+                target = self.server.trash.restore(item_id)
+                self.server.library.refresh()
+                print(f"[{time.strftime('%H:%M:%S')}] 已从回收站还原：{target}", flush=True)
+                self._send_json({"ok": True, "path": str(target)})
+                return
+            if not self.server.trash.purge(item_id):
+                self._send_error_json(500, "删除失败，文件可能正被其它程序占用")
+                return
+            print(f"[{time.strftime('%H:%M:%S')}] 已彻底删除：{item_id}", flush=True)
+            self._send_json({"ok": True})
+        except KeyError:
+            self.send_error(404, "Not Found")
+        except FileNotFoundError as exc:
+            # 原目录被用户手工删掉了：属于状态冲突，不是「找不到」
+            self._send_error_json(409, str(exc))
+        except OSError as exc:
+            log.exception("回收站操作失败")
+            self._send_error_json(500, f"操作失败：{exc}")
+
     def _folders_payload(self) -> dict:
         """当前正在看的照片目录列表。"""
         return {"ok": True, "roots": [str(item) for item in self.server.library.roots]}
@@ -1937,6 +2057,9 @@ class LiveServer(ThreadingHTTPServer):
         self.session = ""
         self.tokens = TokenStore()
         self.geocoder = Geocoder()
+        # 回收站属于工作目录、不属于某一组照片目录，所以 switch_roots 不动它
+        # （assets_dir 就是 <workdir>/files，与 PhotoLibrary._index_file 同一套推法）
+        self.trash = TrashStore(Path(assets_dir).parent)
 
     def switch_roots(self, roots: list[Path]) -> None:
         """换一组照片目录：重建库，端口和页面都不用变。"""

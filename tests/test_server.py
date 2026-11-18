@@ -1914,3 +1914,189 @@ def test_import_writes_exif_when_enabled(photo_dir, tmp_path):
         assert record.lon == pytest.approx(120.2, abs=1e-4)
         # 改写前备份的是「刚导入、还没有 GPS」的那一份，正是真正的原文件
         assert list((tmp_path / "work" / "backups").glob("*.bak"))
+
+
+# ------------------------------------------------------------------ 回收站
+
+
+def _open_tokens(base, keys, session) -> dict:
+    with _post_json(base, "/api/locate/open", {"members": keys, "session": session}) as res:
+        return json.loads(res.read().decode("utf-8"))["tokens"]
+
+
+def _trash_items(base, keys, tokens):
+    return [{"key": key, "token": tokens[key]} for key in keys if tokens.get(key)]
+
+
+def _post_trash(base, server, keys):
+    tokens = _open_tokens(base, keys, server.session)
+    with _post_json(base, "/api/photos/trash", {
+        "session": server.session, "items": _trash_items(base, keys, tokens),
+    }) as res:
+        return json.loads(res.read().decode("utf-8"))
+
+
+def test_trash_moves_photo_out_of_library(photo_dir, tmp_path):
+    with _running(photo_dir, tmp_path) as (server, base):
+        key = server.library.rows()["photos"][0]["key"]
+        source = server.library.source_of(key)
+        write_sidecar(source, 31.0, 121.0)
+        before = server.library.version
+
+        data = _post_trash(base, server, [key])
+
+        assert data["ok"] is True
+        assert len(data["moved"]) == 1 and data["errors"] == []
+        assert not source.exists()
+        assert not sidecar_path(source).exists()
+        trash_dir = tmp_path / "work" / "trash"
+        assert (trash_dir / data["moved"][0]["id"]).is_file()
+        assert (trash_dir / (data["moved"][0]["id"] + ".photonmap.json")).is_file()
+        assert key not in {row["key"] for row in server.library.rows()["photos"]}
+        assert server.library.version > before
+
+
+def test_trash_rejects_whole_batch_on_one_bad_token(photo_dir, tmp_path):
+    """一张令牌不合法就整批 409，一张都不能动。"""
+    with _running(photo_dir, tmp_path) as (server, base):
+        keys = [row["key"] for row in server.library.rows()["photos"][:2]]
+        tokens = _open_tokens(base, keys, server.session)
+        tokens[keys[1]] = "deadbeef"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/photos/trash", {
+                "session": server.session, "items": _trash_items(base, keys, tokens),
+            })
+        assert excinfo.value.code == 409
+        for key in keys:
+            assert server.library.source_of(key).exists()
+        assert (tmp_path / "work" / "trash").exists() is False or not list(
+            (tmp_path / "work" / "trash").glob("*")
+        )
+
+
+def test_trash_token_is_consumed(photo_dir, tmp_path):
+    with _running(photo_dir, tmp_path) as (server, base):
+        key = server.library.rows()["photos"][0]["key"]
+        tokens = _open_tokens(base, [key], server.session)
+        payload = {"session": server.session, "items": _trash_items(base, [key], tokens)}
+        with _post_json(base, "/api/photos/trash", payload):
+            pass
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/photos/trash", payload)
+        assert excinfo.value.code == 409
+
+
+def test_trash_requires_session(photo_dir, tmp_path):
+    with _running(photo_dir, tmp_path) as (server, base):
+        key = server.library.rows()["photos"][0]["key"]
+        tokens = _open_tokens(base, [key], server.session)
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/photos/trash", {
+                "session": "wrong", "items": _trash_items(base, [key], tokens),
+            })
+        assert excinfo.value.code == 409
+        assert server.library.source_of(key).exists()
+
+
+def test_trash_reports_per_key_errors(photo_dir, tmp_path):
+    """单张失败不影响其它张：文件已被外部删掉的那张进 errors。"""
+    with _running(photo_dir, tmp_path) as (server, base):
+        keys = [row["key"] for row in server.library.rows()["photos"][:2]]
+        tokens = _open_tokens(base, keys, server.session)
+        server.library.source_of(keys[0]).unlink()      # 模拟被资源管理器删掉
+
+        with _post_json(base, "/api/photos/trash", {
+            "session": server.session, "items": _trash_items(base, keys, tokens),
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+
+        assert data["ok"] is True
+        assert [item["key"] for item in data["moved"]] == [keys[1]]
+        assert [item["key"] for item in data["errors"]] == [keys[0]]
+        assert server.library.source_of(keys[1]) is None or not server.library.source_of(keys[1]).exists()
+
+
+def test_trash_list_endpoint(photo_dir, tmp_path):
+    """删照片不删缩略图：回收站列表还要靠它显示。"""
+    with _running(photo_dir, tmp_path) as (server, base):
+        row = server.library.rows()["photos"][0]
+        _post_trash(base, server, [row["key"]])
+
+        with urllib.request.urlopen(base + "/api/trash") as res:
+            data = json.loads(res.read().decode("utf-8"))
+
+        assert data["ok"] is True
+        assert len(data["items"]) == 1
+        item = data["items"][0]
+        assert item["name"] == row["name"]
+        assert item["origin"]
+        assert item["deleted_at"]
+        assert item["size"] > 0
+        assert item["thumb"].startswith("/files/thumbs/")
+        thumb = tmp_path / "work" / "files" / "thumbs" / f"{row['key']}.jpg"
+        assert thumb.is_file()
+
+        with urllib.request.urlopen(base + item["thumb"]) as res:
+            assert res.status == 200
+
+
+def test_trash_restore_puts_photo_back(photo_dir, tmp_path):
+    with _running(photo_dir, tmp_path) as (server, base):
+        row = server.library.rows()["photos"][0]
+        key, source = row["key"], server.library.source_of(row["key"])
+        original = source.read_bytes()
+        _post_trash(base, server, [key])
+        assert not source.exists()
+
+        with urllib.request.urlopen(base + "/api/trash") as res:
+            item = json.loads(res.read().decode("utf-8"))["items"][0]
+        with _post_json(base, "/api/trash/restore", {
+            "session": server.session, "id": item["id"],
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+
+        assert data["ok"] is True
+        assert source.read_bytes() == original
+        assert key in {r["key"] for r in server.library.rows()["photos"]}
+        with urllib.request.urlopen(base + "/api/trash") as res:
+            assert json.loads(res.read().decode("utf-8"))["items"] == []
+
+
+def test_trash_purge_deletes_for_good(photo_dir, tmp_path):
+    with _running(photo_dir, tmp_path) as (server, base):
+        key = server.library.rows()["photos"][0]["key"]
+        _post_trash(base, server, [key])
+        with urllib.request.urlopen(base + "/api/trash") as res:
+            item = json.loads(res.read().decode("utf-8"))["items"][0]
+
+        with _post_json(base, "/api/trash/purge", {
+            "session": server.session, "id": item["id"],
+        }) as res:
+            assert json.loads(res.read().decode("utf-8"))["ok"] is True
+
+        assert not (tmp_path / "work" / "trash" / item["id"]).exists()
+        with urllib.request.urlopen(base + "/api/trash") as res:
+            assert json.loads(res.read().decode("utf-8"))["items"] == []
+
+
+@pytest.mark.parametrize("bad", ["nope", "../../etc/passwd", "", ".."])
+def test_trash_restore_rejects_unknown_id(photo_dir, tmp_path, bad):
+    """回收站里有真条目时，非法 id 仍要被拒，且不能动到那条真条目。"""
+    with _running(photo_dir, tmp_path) as (server, base):
+        key = server.library.rows()["photos"][0]["key"]
+        _post_trash(base, server, [key])
+
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/trash/restore", {"session": server.session, "id": bad})
+        assert excinfo.value.code in (400, 404)
+
+        with urllib.request.urlopen(base + "/api/trash") as res:
+            assert len(json.loads(res.read().decode("utf-8"))["items"]) == 1
+
+
+def test_trash_endpoints_require_session(photo_dir, tmp_path):
+    with _running(photo_dir, tmp_path) as (server, base):
+        for path in ("/api/trash/restore", "/api/trash/purge"):
+            with pytest.raises(urllib.error.HTTPError) as excinfo:
+                _post_json(base, path, {"session": "wrong", "id": "x"})
+            assert excinfo.value.code == 409
