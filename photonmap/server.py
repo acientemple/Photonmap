@@ -1615,6 +1615,11 @@ class LiveHandler(BaseHTTPRequestHandler):
         if not isinstance(key, str) or not key:
             self.send_error(400, "Bad Request")
             return
+        # 纵深防御：key 本应来自服务端生成的 asset_key（record_for 也会拦不存在
+        # 的 key），但这里再确认它是单段文件名，杜绝把路径拼进 thumbs 目录
+        if key in {".", ".."} or Path(key).name != key:
+            self.send_error(400, "Bad Request")
+            return
 
         library = self.server.library
         record = library.record_for(key)
