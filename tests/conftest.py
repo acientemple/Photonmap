@@ -83,13 +83,15 @@ def write_mov(
     altitude: float | None = None,
     with_location: bool = True,
     via_meta: bool = False,
+    meta_fullbox: bool = False,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
 ) -> Path:
     """写一个最小的 MOV：ftyp + moov(mvhd + udta/©xyz)，可选大 mdat。
 
     构造的是足以让解析器工作的最小结构，不是可播放的真实视频。
-    via_meta=True 时把坐标放进 iOS 风格的 moov/meta/ilst。
+    via_meta=True 时把坐标放进 iOS 风格的 moov/meta/ilst；
+    meta_fullbox=True 时 meta 带 4 字节 version/flags（ISO 风格），否则直接是子 box（QuickTime/vivo 风格）。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -106,10 +108,11 @@ def write_mov(
             b"data", b"\x00\x00\x00\x01" + b"\x00\x00\x00\x00" + iso.encode("ascii")
         )
         if via_meta:
-            # meta 是 FullBox；ilst 下面是「编号 item box」，data 在 item 里
+            # meta 有的是 FullBox，有的直接是子 box；ilst 下面是「编号 item box」
             item = _qt_box(b"\x00\x00\x00\x01", data)
             ilst = _qt_box(b"ilst", item)
-            parts.append(_qt_box(b"meta", b"\x00\x00\x00\x00" + ilst))
+            prefix = b"\x00\x00\x00\x00" if meta_fullbox else b""
+            parts.append(_qt_box(b"meta", prefix + ilst))
         else:
             parts.append(_qt_box(b"udta", _qt_box(b"\xa9xyz", data)))
     moov = _qt_box(b"moov", b"".join(parts))

@@ -63,12 +63,22 @@ def test_read_video_location_bad_file_returns_none(tmp_path):
 
 
 def test_read_video_location_from_apple_meta(tmp_path):
-    """iOS 把坐标写在 moov/meta/ilst 的编号 item box 里。"""
+    """meta 直接是子 box（QuickTime/vivo 常见）。"""
     path = write_mov(tmp_path / "m.mov", 22.5431, 114.0579, via_meta=True)
     loc = read_video_location(path)
     assert loc is not None
     assert round(loc.lat, 4) == 22.5431
     assert round(loc.lon, 4) == 114.0579
+
+
+def test_read_video_location_from_apple_meta_fullbox(tmp_path):
+    """ISO 风格的 meta 是 FullBox，带 4 字节 version/flags。"""
+    path = write_mov(
+        tmp_path / "m2.mov", 22.5431, 114.0579, via_meta=True, meta_fullbox=True
+    )
+    loc = read_video_location(path)
+    assert loc is not None
+    assert round(loc.lat, 4) == 22.5431
 
 
 def test_scan_default_excludes_video(tmp_path):

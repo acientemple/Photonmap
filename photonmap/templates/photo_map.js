@@ -1245,6 +1245,7 @@
       this.img.removeAttribute('src');
       this.video.hidden = false;
       this.video.src = p.media || '';
+      this.watchVideoSize();
     } else {
       this.img.hidden = false;
       this.img.src = p.full || p.thumb || '';
@@ -1327,8 +1328,24 @@
     var p = this.photos[this.index];
     this.video.hidden = true;
     this.videoError.hidden = false;
-    this.videoError.innerHTML = '浏览器不支持该视频编码，可 ' +
+    this.videoError.innerHTML = '浏览器不支持该视频编码（无法显示画面），可 ' +
       '<a href="' + esc((p && p.media) || '') + '" target="_blank" rel="noopener">打开原文件</a>';
+  };
+
+  /* 不支持的编码不一定触发 error：浏览器会把时间轴走完，但 videoWidth 一直是 0，
+     表现就是黑屏。所以元数据就绪后量一下画面尺寸，为 0 就当不支持。 */
+  Lightbox.prototype.watchVideoSize = function () {
+    var self = this;
+    var video = this.video;
+    if (!video) return;
+    var checked = false;
+    function check() {
+      if (checked || !video.getAttribute('src')) return;
+      checked = true;
+      if (video.videoWidth === 0) self.showVideoError();
+    }
+    video.addEventListener('loadedmetadata', check, { once: true });
+    setTimeout(check, 2500);
   };
 
   /* 打开全局图集（侧边栏点击、单独一簇的照片）。 */

@@ -118,12 +118,14 @@ def _search_udta(fp, start: int, end: int) -> str | None:
 
 
 def _search_meta(fp, start: int, end: int) -> str | None:
-    """meta 是 FullBox，子 box 从 4 字节 version/flags 之后开始。"""
-    for typ, inner_start, inner_end in _iter_boxes(fp, start + 4, end):
-        if typ in (b"ilst", b"keys"):
-            for text in _collect_data_texts(fp, inner_start, inner_end):
-                if parse_iso6709(text):
-                    return text
+    """meta 的布局有两种：ISO 的 FullBox（带 4 字节 version/flags），
+    以及 QuickTime/vivo 常见的「直接就是子 box」。两种都试一遍。"""
+    for offset in (0, 4):
+        for typ, inner_start, inner_end in _iter_boxes(fp, start + offset, end):
+            if typ in (b"ilst", b"keys"):
+                for text in _collect_data_texts(fp, inner_start, inner_end):
+                    if parse_iso6709(text):
+                        return text
     return None
 
 
