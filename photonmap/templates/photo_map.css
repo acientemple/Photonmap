@@ -106,6 +106,28 @@
 
 .pm-full.pm-zoomed { cursor: grab; transition: none; }
 
+/* 视频播放：尺寸与灯箱图片一致，不参与缩放平移 */
+.pm-video {
+  max-width: 92%;
+  max-height: 92%;
+  background: #000;
+}
+.pm-video[hidden] { display: none; }
+
+.pm-video-error {
+  max-width: 80%;
+  padding: 16px 20px;
+  color: #c3c9d0;
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: center;
+  background: #12161b;
+  border: 1px solid #2f3740;
+  border-radius: 6px;
+}
+.pm-video-error a { color: #8ab4f8; }
+.pm-video-error[hidden] { display: none; }
+
 .pm-panel {
   width: 320px;
   flex: none;

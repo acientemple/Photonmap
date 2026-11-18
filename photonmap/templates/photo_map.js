@@ -1056,7 +1056,9 @@
     var root = document.createElement('div');
     root.className = 'pm-backdrop';
     root.innerHTML = [
-      '<div class="pm-stage"><img class="pm-full" alt="" /></div>',
+      '<div class="pm-stage"><img class="pm-full" alt="" />' +
+      '<video class="pm-video" controls playsinline preload="metadata" hidden></video>' +
+      '<div class="pm-video-error" hidden></div></div>',
       '<div class="pm-panel">',
       '  <div class="pm-info"></div>',
       '  <div class="pm-tools">',
@@ -1075,6 +1077,8 @@
 
     this.el = root;
     this.img = root.querySelector('.pm-full');
+    this.video = root.querySelector('.pm-video');
+    this.videoError = root.querySelector('.pm-video-error');
     this.info = root.querySelector('.pm-info');
     this.actions = root.querySelector('.pm-actions');
     this.counter = root.querySelector('.pm-counter');
@@ -1084,6 +1088,11 @@
     var self = this;
 
     this.el.querySelector('.pm-close').addEventListener('click', function () { self.close(); });
+    /* 视频编码不受支持时（常见于 HEVC），<video> 只会静默失败 */
+    this.video.addEventListener('error', function () {
+      if (!self.video.getAttribute('src')) return;
+      self.showVideoError();
+    });
     this.el.querySelector('.pm-prev').addEventListener('click', function () { self.step(-1); });
     this.el.querySelector('.pm-next').addEventListener('click', function () { self.step(1); });
     /* 点图片本身、点图片外的空白、点背景都算关闭；但拖拽平移之后那一下不算 */
@@ -1156,8 +1165,17 @@
     this.index = (index + this.photos.length) % this.photos.length;
     var p = this.photos[this.index];
 
-    this.img.src = p.full || p.thumb || '';
-    this.img.alt = p.name || '';
+    this.resetVideo();
+    if (p.kind === 'video') {
+      this.img.hidden = true;
+      this.img.removeAttribute('src');
+      this.video.hidden = false;
+      this.video.src = p.media || '';
+    } else {
+      this.img.hidden = false;
+      this.img.src = p.full || p.thumb || '';
+      this.img.alt = p.name || '';
+    }
     this.scale = 1;
     this.panX = 0;
     this.panY = 0;
@@ -1217,7 +1235,26 @@
   };
 
   Lightbox.prototype.close = function () {
+    this.resetVideo();
     this.el.classList.remove('pm-open');
+  };
+
+  /* 切到别的照片或关闭灯箱时，把播放器停掉并清空 src，别让它在后台继续解码 */
+  Lightbox.prototype.resetVideo = function () {
+    if (!this.video) return;
+    try { this.video.pause(); } catch (e) {}
+    this.video.removeAttribute('src');
+    try { this.video.load(); } catch (e) {}
+    this.video.hidden = true;
+    this.videoError.hidden = true;
+  };
+
+  Lightbox.prototype.showVideoError = function () {
+    var p = this.photos[this.index];
+    this.video.hidden = true;
+    this.videoError.hidden = false;
+    this.videoError.innerHTML = '浏览器不支持该视频编码，可 ' +
+      '<a href="' + esc((p && p.media) || '') + '" target="_blank" rel="noopener">打开原文件</a>';
   };
 
   /* 打开全局图集（侧边栏点击、单独一簇的照片）。 */
