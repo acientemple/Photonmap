@@ -124,7 +124,9 @@ const adapter = {
       zoom
     );
   },
-  createMarker: function (lat, lon, photo, onClick, zIndexOffset) {
+  /* onContextMenu 只为与另两套模板的 adapter 签名对齐：这个模板只服务静态导出，
+     没有写盘的通路（session 与一次性令牌都在壳页面里），所以不启用右键菜单。 */
+  createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
     const marker = new google.maps.Marker({
       zIndex: zIndexOffset || 0,
       position: {lat: lat, lng: lon},
