@@ -23,11 +23,12 @@
     return a === '' ? '' : a + ', ' + b;
   }
 
-  /* Escape 只交给最上层的 UI（灯箱 > 胶卷）。在 capture 阶段先定归属，
+  /* Escape 只交给最上层的 UI（灯箱 > 右键菜单 > 胶卷）。在 capture 阶段先定归属，
      这样与各组件 keydown 监听器的注册顺序无关。 */
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape') return;
     if (document.querySelector('.pm-backdrop.pm-open')) event.__pmEscOwner = 'lightbox';
+    else if (document.querySelector('.pm-menu.pm-open')) event.__pmEscOwner = 'menu';
     else if (document.querySelector('.pm-strip.pm-open')) event.__pmEscOwner = 'strip';
   }, true);
 
@@ -160,6 +161,8 @@
     this.onSelect = options.onSelect || function () {};
     /* 单张照片的标记可以被拖动改位置（只有 live 模式给这个回调） */
     this.onDrag = options.onDrag || null;
+    /* 右键标记：回调收到 (照片下标, clientX, clientY)，由模板弹菜单 */
+    this.onMarkerContext = options.onMarkerContext || null;
     this.markers = [];
     this.clusters = [];
     this.badges = [];
@@ -181,7 +184,14 @@
         self.markers.push(null);
         return;
       }
-      var handle = self.adapter.createMarker(p.lat, p.lon, p, function () { self.select(i); });
+      var handle = self.adapter.createMarker(
+        p.lat, p.lon, p, function () { self.select(i); }, 0,
+        self.onMarkerContext
+          ? (function (index) {
+              return function (cx, cy) { self.onMarkerContext(index, cx, cy); };
+            })(i)
+          : null
+      );
       self.markers.push(handle);
     });
 
@@ -376,6 +386,8 @@
     this.photos = photos || [];
     this.adapter = adapter;
     this.onSelect = options.onSelect || function () {};
+    /* 右键待确认标记：菜单里给的是「定位到这里…」而不是「改动位置」 */
+    this.onMarkerContext = options.onMarkerContext || null;
     this.markers = [];
     this.badges = [];
     this.init();
@@ -400,7 +412,12 @@
       /* 待确认的「?」标记压在已定位照片下面：
          同一位置有真有假时，点击优先给已定位的那张 */
       var handle = self.adapter.createMarker(
-        point.lat, point.lon, p, function () { self.select(i); }, -1000
+        point.lat, point.lon, p, function () { self.select(i); }, -1000,
+        self.onMarkerContext
+          ? (function (index) {
+              return function (cx, cy) { self.onMarkerContext(index, cx, cy); };
+            })(i)
+          : null
       );
       self.markers.push(handle);
     });
@@ -481,9 +498,13 @@
     this.photos = photos || [];
     this.onPick = options.onPick || function () {};
     this.onClose = options.onClose || function () {};
-    /* 胶卷里多选照片、一键移动到某个点（只有 serve 模式给这个能力） */
+    /* 改这个库的能力（只有 serve 模式给）：多选移动 / 导入 / 删除。
+       静态导出没有写盘的通路，三个回调都不给，工具栏整条不显示。 */
     this.onMoveSelected = options.onMoveSelected || null;
-    this.canMove = !!options.canMove && !!this.onMoveSelected;
+    this.onAddPhotos = options.onAddPhotos || null;
+    this.onTrashSelected = options.onTrashSelected || null;
+    this.canEdit = !!options.canEdit &&
+      !!(this.onMoveSelected || this.onAddPhotos || this.onTrashSelected);
     this.indices = [];
     this.rendered = [];
     this.keys = [];
@@ -496,12 +517,28 @@
   Filmstrip.prototype.build = function () {
     var root = document.createElement('div');
     root.className = 'pm-strip';
-    var bar = this.canMove ? [
+    /* 「改变位置」和「删除」是两个入口、同一个勾选态：点任一个进去，
+       进去之后两个动作按钮同时出现，用户点哪个就执行哪个。
+       不为删除单独做一套勾选逻辑。 */
+    var entries = [];
+    if (this.canEdit) {
+      if (this.onMoveSelected) {
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-move">改变位置</button>');
+      }
+      if (this.onAddPhotos) {
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-add">+ 添加照片</button>');
+      }
+      if (this.onTrashSelected) {
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-del">删除</button>');
+      }
+    }
+    var bar = entries.length ? [
       '<div class="pm-strip-bar">',
       '  <span class="pm-strip-info"></span>',
-      '  <button type="button" class="pm-strip-btn pm-strip-move">改变位置</button>',
+      entries.join(''),
       '  <button type="button" class="pm-strip-btn pm-strip-all" hidden>全选</button>',
       '  <button type="button" class="pm-strip-btn pm-strip-apply" hidden>移动到…</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-trash pm-strip-danger" hidden>删除所选</button>',
       '  <button type="button" class="pm-strip-btn pm-strip-cancel" hidden>取消</button>',
       '</div>'
     ].join('') : '';
@@ -515,8 +552,11 @@
     this.track = root.querySelector('.pm-strip-track');
     this.info = root.querySelector('.pm-strip-info');
     this.moveBtn = root.querySelector('.pm-strip-move');
+    this.addBtn = root.querySelector('.pm-strip-add');
+    this.delBtn = root.querySelector('.pm-strip-del');
     this.allBtn = root.querySelector('.pm-strip-all');
     this.applyBtn = root.querySelector('.pm-strip-apply');
+    this.trashBtn = root.querySelector('.pm-strip-trash');
     this.cancelBtn = root.querySelector('.pm-strip-cancel');
   };
 
@@ -527,12 +567,16 @@
       self.close();
     });
 
-    if (this.canMove) {
-      this.moveBtn.addEventListener('click', function () { self.enterSelect(); });
-      this.allBtn.addEventListener('click', function () { self.toggleAll(); });
-      this.applyBtn.addEventListener('click', function () { self.applySelection(); });
-      this.cancelBtn.addEventListener('click', function () { self.exitSelect(); });
+    function on(node, handler) {
+      if (node) node.addEventListener('click', handler);
     }
+    on(this.moveBtn, function () { self.enterSelect(); });
+    on(this.delBtn, function () { self.enterSelect(); });
+    on(this.addBtn, function () { self.applyAdd(); });
+    on(this.allBtn, function () { self.toggleAll(); });
+    on(this.applyBtn, function () { self.applyMove(); });
+    on(this.trashBtn, function () { self.applyTrash(); });
+    on(this.cancelBtn, function () { self.exitSelect(); });
 
     this.track.addEventListener('click', function (event) {
       var node = event.target;
@@ -609,6 +653,8 @@
       self.track.appendChild(fig);
       self.rendered.push(index);
     });
+    /* 整簇照片都被删掉时别留一个空框在屏幕上 */
+    if (!this.rendered.length) { this.close(); return; }
     this.el.classList.add('pm-open');
     this.syncSelection();
   };
@@ -634,7 +680,7 @@
   };
 
   Filmstrip.prototype.exitSelect = function () {
-    if (!this.canMove) return;
+    if (!this.canEdit) return;
     this.selecting = false;
     this.selected = {};
     this.syncSelection();
@@ -672,32 +718,147 @@
 
   Filmstrip.prototype.syncSelection = function () {
     var self = this;
-    if (!this.canMove) return;
+    if (!this.canEdit) return;
     var count = this.selectedCount();
     var total = this.rendered.length;
-    this.el.classList.toggle('pm-selecting', this.selecting);
-    this.moveBtn.hidden = this.selecting;
-    this.allBtn.hidden = !this.selecting;
-    this.applyBtn.hidden = !this.selecting;
-    this.cancelBtn.hidden = !this.selecting;
-    this.applyBtn.disabled = count === 0;
-    this.applyBtn.textContent = count ? '移动到所选（' + count + '）' : '移动到…';
-    this.allBtn.textContent = count && count === total ? '取消全选' : '全选';
-    this.info.textContent = this.selecting
-      ? '点缩略图勾选要移动的照片'
-      : (this.photos.length ? '' : '');
+    var selecting = this.selecting;
+    this.el.classList.toggle('pm-selecting', selecting);
+
+    /* 按钮按回调是否存在生成，所以每个都可能为 null */
+    function show(node, visible) { if (node) node.hidden = !visible; }
+    show(this.moveBtn, !selecting);
+    show(this.addBtn, !selecting);
+    show(this.delBtn, !selecting);
+    show(this.allBtn, selecting);
+    show(this.applyBtn, selecting && !!this.onMoveSelected);
+    show(this.trashBtn, selecting && !!this.onTrashSelected);
+    show(this.cancelBtn, selecting);
+
+    if (this.applyBtn) {
+      this.applyBtn.disabled = count === 0;
+      this.applyBtn.textContent = count ? '移动到所选（' + count + '）' : '移动到…';
+    }
+    if (this.trashBtn) {
+      this.trashBtn.disabled = count === 0;
+      this.trashBtn.textContent = count ? '删除所选（' + count + '）' : '删除所选';
+    }
+    if (this.allBtn) this.allBtn.textContent = count && count === total ? '取消全选' : '全选';
+    if (this.info) {
+      this.info.textContent = selecting ? '点缩略图勾选照片，再选下面的操作' : '';
+    }
     Array.prototype.forEach.call(this.track.children, function (fig) {
       var k = Number(fig.dataset.index);
       fig.classList.toggle('pm-selected', !!self.selected[k]);
     });
   };
 
-  Filmstrip.prototype.applySelection = function () {
+  /* 「+ 添加照片」不进勾选态：导入的目标是整簇的位置，跟勾选无关。
+     传当前解析出的下标，模板据此算簇中心与所在文件夹。 */
+  Filmstrip.prototype.applyAdd = function () {
+    if (!this.onAddPhotos) return;
+    this.onAddPhotos(this.rendered.slice());
+  };
+
+  Filmstrip.prototype.applyMove = function () {
     var indices = this.selectedIndices();
     if (!indices.length || !this.onMoveSelected) return;
     var handler = this.onMoveSelected;
     this.exitSelect();
     handler(indices);
+  };
+
+  Filmstrip.prototype.applyTrash = function () {
+    var indices = this.selectedIndices();
+    if (!indices.length || !this.onTrashSelected) return;
+    var handler = this.onTrashSelected;
+    this.exitSelect();
+    handler(indices);
+  };
+
+  /* 右键菜单：和角标、胶卷一样是 body 级 fixed DOM 层，
+     三套地图共用，不依赖各家的 Popup / InfoWindow API（行为与 z-index 差异太大）。
+     items = [{label, danger, disabled, onSelect}] */
+  function ContextMenu(options) {
+    options = options || {};
+    this.onClose = options.onClose || function () {};
+    this.bound = false;
+    this.build();
+  }
+
+  ContextMenu.prototype.build = function () {
+    var root = document.createElement('div');
+    root.className = 'pm-menu';
+    document.body.appendChild(root);
+    this.el = root;
+  };
+
+  ContextMenu.prototype.isOpen = function () {
+    return this.el.classList.contains('pm-open');
+  };
+
+  ContextMenu.prototype.open = function (clientX, clientY, items) {
+    var self = this;
+    this.close(true);
+    this.el.innerHTML = '';
+    (items || []).forEach(function (item) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'pm-menu-item' + (item.danger ? ' pm-menu-danger' : '');
+      button.textContent = item.label || '';
+      if (item.disabled) {
+        button.disabled = true;
+      } else {
+        button.addEventListener('click', function () {
+          self.close();
+          if (item.onSelect) item.onSelect();
+        });
+      }
+      self.el.appendChild(button);
+    });
+    /* 先显示再量尺寸：贴着视口右/下边缘时要翻回来，不能溢出屏幕 */
+    this.el.classList.add('pm-open');
+    var width = this.el.offsetWidth;
+    var height = this.el.offsetHeight;
+    this.el.style.left = Math.min(Math.max(8, clientX), window.innerWidth - width - 8) + 'px';
+    this.el.style.top = Math.min(Math.max(8, clientY), window.innerHeight - height - 8) + 'px';
+    this.bind();
+  };
+
+  ContextMenu.prototype.close = function (silent) {
+    var wasOpen = this.isOpen();
+    this.el.classList.remove('pm-open');
+    this.unbind();
+    if (wasOpen && !silent) this.onClose();
+  };
+
+  /* 关闭时机挂在 open/close 上，不常驻：菜单没开时不该拦任何事件 */
+  ContextMenu.prototype.bind = function () {
+    if (this.bound) return;
+    var self = this;
+    this.bound = true;
+    this._onPointerDown = function (event) {
+      if (self.el.contains(event.target)) return;
+      self.close();
+    };
+    this._onKey = function (event) {
+      if (event.key !== 'Escape') return;
+      if (event.__pmEscOwner && event.__pmEscOwner !== 'menu') return;
+      self.close();
+    };
+    this._onViewport = function () { self.close(); };
+    document.addEventListener('pointerdown', this._onPointerDown, true);
+    document.addEventListener('keydown', this._onKey);
+    window.addEventListener('resize', this._onViewport);
+    window.addEventListener('scroll', this._onViewport, true);
+  };
+
+  ContextMenu.prototype.unbind = function () {
+    if (!this.bound) return;
+    this.bound = false;
+    document.removeEventListener('pointerdown', this._onPointerDown, true);
+    document.removeEventListener('keydown', this._onKey);
+    window.removeEventListener('resize', this._onViewport);
+    window.removeEventListener('scroll', this._onViewport, true);
   };
 
   function Lightbox(photos, options) {
@@ -1053,6 +1214,7 @@
     ClusterView: ClusterView,
     PendingView: PendingView,
     Filmstrip: Filmstrip,
+    ContextMenu: ContextMenu,
     Lightbox: Lightbox,
     renderList: renderList,
     highlight: highlight,

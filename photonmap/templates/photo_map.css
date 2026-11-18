@@ -349,6 +349,9 @@
   color: #fff;
 }
 .pm-strip-bar .pm-strip-apply:disabled { background: #1d242b; border-color: #2f3740; color: #e8eaed; }
+.pm-strip-bar .pm-strip-trash { border-color: #6b3530; color: #ff8f85; }
+.pm-strip-bar .pm-strip-trash:hover:not(:disabled) { background: #4a211d; }
+.pm-strip-bar .pm-strip-trash:disabled { background: #1d242b; border-color: #2f3740; color: #e8eaed; }
 
 /* 选择态：缩略图右上角打勾，选中的描边高亮 */
 .pm-strip.pm-selecting .pm-strip-item { position: relative; }
@@ -373,6 +376,43 @@
   border-color: #6ea8fe;
 }
 .pm-strip-item.pm-selected img { border-color: #6ea8fe; }
+
+/* 右键菜单：在胶卷（800）与拖动确认条（900）之上、灯箱（9999）之下 */
+.pm-menu {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 950;
+  display: none;
+  min-width: 152px;
+  padding: 4px;
+  font-family: system-ui, "Microsoft YaHei", sans-serif;
+  background: rgba(16, 20, 24, .98);
+  border: 1px solid #2f3740;
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .5);
+}
+
+.pm-menu.pm-open { display: block; }
+
+.pm-menu-item {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  color: #e8eaed;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.pm-menu-item:hover:not(:disabled) { background: #262e37; }
+.pm-menu-item:disabled { opacity: .45; cursor: not-allowed; }
+.pm-menu-item.pm-menu-danger { color: #ff8f85; }
+.pm-menu-item.pm-menu-danger:hover:not(:disabled) { background: #4a211d; }
 
 /* 拖动标记后的确认条 */
 .pm-drag-bar {
