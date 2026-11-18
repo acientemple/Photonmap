@@ -915,6 +915,52 @@
 
   /* photos 里只挑 kind==="video" 且还没有缩略图的；并发 2。
      onThumb(key, thumbUrl, markerUrl) 由页面负责替换所有该 key 的图片。 */
+  /* 视频标记：不参与照片聚类（视频通常远少于照片），独立成一层，
+     好在图层控件里单独开关。 */
+  function VideoMarkers(photos, adapter, options) {
+    options = options || {};
+    this.adapter = adapter;
+    this.onSelect = options.onSelect || function () {};
+    this.onMarkerContext = options.onMarkerContext || null;
+    this.photos = [];
+    this.markers = [];
+    this.setPhotos(photos || []);
+  }
+
+  VideoMarkers.prototype.setPhotos = function (photos) {
+    var self = this;
+    this.clear();
+    this.photos = photos || [];
+    this.photos.forEach(function (photo, index) {
+      if (!validLatLng(photo.lat, photo.lon)) {
+        self.markers.push(null);
+        return;
+      }
+      var handle = self.adapter.createVideoMarker(
+        photo.lat,
+        photo.lon,
+        photo,
+        function () { self.onSelect(index, photo); },
+        self.onMarkerContext
+          ? (function (i) {
+              return function (cx, cy) { self.onMarkerContext(i, cx, cy); };
+            })(index)
+          : null
+      );
+      self.markers.push(handle);
+    });
+  };
+
+  VideoMarkers.prototype.clear = function () {
+    var self = this;
+    this.markers.forEach(function (handle) {
+      if (handle && self.adapter.removeMarker) self.adapter.removeMarker(handle);
+    });
+    this.markers = [];
+  };
+
+  VideoMarkers.prototype.destroy = function () { this.clear(); };
+
   function VideoThumb(photos, options) {
     options = options || {};
     this.session = options.session || '';
@@ -1436,6 +1482,7 @@
     Lightbox: Lightbox,
     VideoThumb: VideoThumb,
     VIDEO_PLACEHOLDER: VIDEO_PLACEHOLDER,
+    VideoMarkers: VideoMarkers,
     renderList: renderList,
     highlight: highlight,
     coordCount: coordCount,

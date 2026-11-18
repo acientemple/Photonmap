@@ -126,6 +126,31 @@ const adapter = {
     }
     return marker;
   },
+  /* 视频标记用 Label 而不是 Marker：Label 是普通 DOM，能加 class 单独开关，
+     不会被「照片」按钮的 .BMap_Marker 规则一起藏掉 */
+  createVideoMarker: function (lat, lon, photo, onClick, onContextMenu) {
+    const src = photo.marker || PhotoMap.VIDEO_PLACEHOLDER;
+    const label = new BMap.Label(
+      '<img class="pm-marker-img pm-video-marker" loading="lazy" decoding="async" src="' +
+        PhotoMap.esc(src) + '" data-pm-key="' + PhotoMap.esc(photo.key || '') + '" alt="" />',
+      { position: new BMap.Point(lon, lat) }
+    );
+    label.setStyle({
+      background: 'transparent', border: 'none', padding: '0', margin: '0',
+      width: '64px', height: '64px', cursor: 'pointer'
+    });
+    if (typeof label.setOffset === 'function') label.setOffset(new BMap.Size(-32, -32));
+    label.addEventListener('click', onClick);
+    if (onContextMenu) {
+      label.addEventListener('rightclick', function (event) {
+        const dom = event && event.domEvent;
+        if (dom && typeof dom.preventDefault === 'function') dom.preventDefault();
+        if (dom && typeof dom.clientX === 'number') onContextMenu(dom.clientX, dom.clientY);
+      });
+    }
+    map.addOverlay(label);
+    return label;
+  },
   setMarkerPosition: function (marker, lat, lon) { marker.setPosition(new BMap.Point(lon, lat)); },
   /* 单张照片的标记可以拖：拖完回调新位置，由页面弹确认条 */
   setMarkerDraggable: function (marker, draggable, onDrop) {
@@ -187,6 +212,20 @@ hidePhotosButton.addEventListener('click', function () {
   hidePhotosButton.classList.toggle('pm-tool-on', markersHidden);
 });
 map.getContainer().appendChild(hidePhotosButton);
+
+/* 视频标记单独一个按钮：和照片标记互不影响 */
+let videosHidden = false;
+const hideVideosButton = document.createElement('button');
+hideVideosButton.type = 'button';
+hideVideosButton.className = 'pm-tool';
+hideVideosButton.textContent = '视频';
+hideVideosButton.title = '隐藏/显示地图上的视频标记';
+hideVideosButton.addEventListener('click', function () {
+  videosHidden = !videosHidden;
+  document.body.classList.toggle('pm-hide-video-markers', videosHidden);
+  hideVideosButton.classList.toggle('pm-tool-on', videosHidden);
+});
+map.getContainer().appendChild(hideVideosButton);
 
 let currentCluster = null;
 
@@ -314,21 +353,38 @@ map.addEventListener('click', function (event) {
   strip.close();
 });
 
-const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
+/* 视频与照片分开渲染：视频独立成层，可单独开关，也不参与照片聚类 */
+let photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
+let videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
+
+const clusterView = new PhotoMap.ClusterView(photosOnly, adapter, {
   gap: 80,
   onSelect: function (photoIndex, group) {
-    if (list) PhotoMap.highlight(list, photoIndex);
+    /* photosOnly 的下标要换回 PHOTOS 的下标 */
+    const index = PHOTOS.indexOf(photosOnly[photoIndex]);
+    if (list && index >= 0) PhotoMap.highlight(list, index);
     if (group.length < 2) {
-      lightbox.open(photoIndex);
+      lightbox.open(index);
       return;
     }
     currentCluster = group;
     strip.open(group);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条 */
-  onDrag: LIVE ? onPhotoDragged : null,
+  onDrag: LIVE ? function (photoIndex, point) {
+    onPhotoDragged(PHOTOS.indexOf(photosOnly[photoIndex]), point);
+  } : null,
   onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, PHOTOS[index], false);
+    photoMenu(cx, cy, photosOnly[index], false);
+  } : null
+});
+
+const videoView = new PhotoMap.VideoMarkers(videosOnly, adapter, {
+  onSelect: function (index) {
+    lightbox.setPhotos(videosOnly, index);
+  },
+  onMarkerContext: LIVE ? function (index, cx, cy) {
+    photoMenu(cx, cy, videosOnly[index], false);
   } : null
 });
 
@@ -368,7 +424,10 @@ function applyPhotos(rows, pendingRows) {
     });
     list.scrollTop = scroll;
   }
-  clusterView.setPhotos(PHOTOS);
+  photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
+  videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
+  clusterView.setPhotos(photosOnly);
+  videoView.setPhotos(videosOnly);
   pendingView.setPhotos(pendingRows || []);
   if (!fitted && PHOTOS.length) {
     fitted = true;

@@ -509,8 +509,12 @@
 /* 「隐藏照片」时把标记和角标都藏起来，只留底图 */
 body.pm-hide-markers .leaflet-marker-pane,
 body.pm-hide-markers .pm-cluster-layer,
-body.pm-hide-markers .BMap_Marker,
-body.pm-hide-markers .BMap_Label { display: none !important; }
+body.pm-hide-markers .BMap_Marker { display: none !important; }
+
+/* 视频标记独立开关：Leaflet 用独立 pane，百度用带 .pm-video-marker 的 Label */
+body.pm-hide-video-markers .leaflet-pmVideo-pane,
+body.pm-hide-video-markers .pm-video-marker,
+body.pm-hide-video-markers .pm-video-layer { display: none !important; }
 
 /* 地图角落的小工具按钮（仅百度用：没有图层控件可以挂） */
 .pm-tool {

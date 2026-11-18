@@ -58,6 +58,9 @@ const COORD_SYSTEM = {{ coord_system|tojson }};
 const POLL_MS = {{ poll_ms|tojson }};
 
 const map = L.map('map').setView([0, 0], 2);
+/* 视频标记单独一个 pane：关掉照片标记（隐藏 .leaflet-marker-pane）不会波及它们 */
+map.createPane('pmVideo');
+map.getPane('pmVideo').style.zIndex = 600;
 
 /* 底图就是一条条瓦片 URL 模板，可以配多套并在右上角切换。
    一片底图还可以带一层透明叠加瓦片——高德的「混合」就是卫星影像叠路网标注。
@@ -84,19 +87,23 @@ const baseNames = Object.keys(baseLayers);
 if (baseNames.length) {
   baseLayers[baseNames[0]].addTo(map);
 }
-/* 「照片标记」作为图层控件里的一项：取消勾选就只剩底图 */
+/* 「照片标记」「视频标记」作为图层控件里的两项：取消勾选就隐藏对应的一层 */
 const photoMarkersLayer = L.layerGroup();
 photoMarkersLayer.addTo(map);
+const videoMarkersLayer = L.layerGroup();
+videoMarkersLayer.addTo(map);
 L.control.layers(
   baseLayers,
-  { '照片标记': photoMarkersLayer },
+  { '照片标记': photoMarkersLayer, '视频标记': videoMarkersLayer },
   { position: 'topright' }
 ).addTo(map);
 map.on('overlayadd', function (event) {
   if (event.name === '照片标记') document.body.classList.remove('pm-hide-markers');
+  if (event.name === '视频标记') document.body.classList.remove('pm-hide-video-markers');
 });
 map.on('overlayremove', function (event) {
   if (event.name === '照片标记') document.body.classList.add('pm-hide-markers');
+  if (event.name === '视频标记') document.body.classList.add('pm-hide-video-markers');
 });
 
 /* 当前照片坐标所用的基准。切换底图时基准可能变（Google 三层就不一样），
@@ -134,6 +141,27 @@ const adapter = {
     /* Leaflet 的 marker 默认不把鼠标事件冒泡到 map（胶卷靠这条才不会被
        「点地图收起」立刻关掉），所以容器上的原生 contextmenu 收不到标记上的右键。
        抑制窗口只是跨引擎的兜底。 */
+    if (onContextMenu) {
+      marker.on('contextmenu', function (event) {
+        const original = event.originalEvent || {};
+        onContextMenu(original.clientX || 0, original.clientY || 0);
+      });
+    }
+    marker.addTo(map);
+    return marker;
+  },
+  /* 视频标记：独立的 pane + 独立 class，好在图层控件里单独开关 */
+  createVideoMarker: function (lat, lon, photo, onClick, onContextMenu) {
+    const src = photo.marker || PhotoMap.VIDEO_PLACEHOLDER;
+    const icon = L.divIcon({
+      className: 'pm-marker pm-video-marker',
+      html: '<img class="pm-marker-img" loading="lazy" decoding="async" src="' +
+        PhotoMap.esc(src) + '" data-pm-key="' + PhotoMap.esc(photo.key || '') + '" alt="" />',
+      iconSize: [64, 64],
+      iconAnchor: [32, 32]
+    });
+    const marker = L.marker([lat, lon], { icon: icon, riseOnHover: true, pane: 'pmVideo' });
+    marker.on('click', onClick);
     if (onContextMenu) {
       marker.on('contextmenu', function (event) {
         const original = event.originalEvent || {};
@@ -302,21 +330,38 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
 /* 点地图空白处自动收起胶卷 */
 map.on('click', function () { strip.close(); });
 
-const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
+/* 视频与照片分开渲染：视频独立成层，可单独开关，也不参与照片聚类 */
+let photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
+let videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
+
+const clusterView = new PhotoMap.ClusterView(photosOnly, adapter, {
   gap: 80,
   onSelect: function (photoIndex, group) {
-    if (list) PhotoMap.highlight(list, photoIndex);
+    /* photosOnly 的下标要换回 PHOTOS 的下标：侧栏与灯箱都按全量列表编号 */
+    const index = PHOTOS.indexOf(photosOnly[photoIndex]);
+    if (list && index >= 0) PhotoMap.highlight(list, index);
     if (group.length < 2) {
-      lightbox.open(photoIndex);
+      lightbox.open(index);
       return;
     }
     currentCluster = group;
     strip.open(group);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条，不直接写盘 */
-  onDrag: LIVE ? onPhotoDragged : null,
+  onDrag: LIVE ? function (photoIndex, point) {
+    onPhotoDragged(PHOTOS.indexOf(photosOnly[photoIndex]), point);
+  } : null,
   onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, PHOTOS[index], false);
+    photoMenu(cx, cy, photosOnly[index], false);
+  } : null
+});
+
+const videoView = new PhotoMap.VideoMarkers(videosOnly, adapter, {
+  onSelect: function (index) {
+    lightbox.setPhotos(videosOnly, index);
+  },
+  onMarkerContext: LIVE ? function (index, cx, cy) {
+    photoMenu(cx, cy, videosOnly[index], false);
   } : null
 });
 
@@ -356,7 +401,10 @@ function applyPhotos(rows, pendingRows) {
     });
     list.scrollTop = scroll;
   }
-  clusterView.setPhotos(PHOTOS);
+  photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
+  videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
+  clusterView.setPhotos(photosOnly);
+  videoView.setPhotos(videosOnly);
   pendingView.setPhotos(pendingRows || []);
   if (!fitted && PHOTOS.length) {
     fitted = true;
