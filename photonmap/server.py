@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import gzip
 import hashlib
 import io
@@ -40,6 +42,7 @@ from .geocode import Geocoder
 from .geo import prepare_timeline, suggest_sorted
 from .groups import build_groups, infer
 from .imaging import open_image
+from .importer import MAX_IMPORT_BYTES, import_photo, resolve_subfolder
 from .locate import (
     read_sidecar,
     remove_sidecar,
@@ -1108,6 +1111,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._handle_locate_batch()
             elif path == "/api/locate/clear":
                 self._handle_locate_clear()
+            elif path == "/api/photos/import":
+                self._handle_import()
             elif path == "/api/ai/locate":
                 self._handle_ai_locate()
             elif path == "/api/bye":
@@ -1466,6 +1471,133 @@ class LiveHandler(BaseHTTPRequestHandler):
             }
         )
 
+    def _resolve_import_root(self, raw) -> Path | None:
+        """把请求里的 root 映射到 library.roots 里的某一个；映射不上返回 None。
+
+        绝不直接使用请求给的路径——那等于让页面指定往哪写文件。
+        先按字符串精确比对（前端就是从 GET /api/folders 拿的这个串），
+        再退回 resolve() 比对，容忍大小写 / 分隔符 / 8.3 短名的差异。
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        roots = self.server.library.roots
+        for item in roots:
+            if str(item) == text:
+                return item
+        try:
+            wanted = Path(text).resolve()
+        except OSError:
+            return None
+        for item in roots:
+            try:
+                if item.resolve() == wanted:
+                    return item
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _import_position(payload: dict) -> tuple[float, float] | None:
+        """从请求里取出坐标并折回 WGS-84。
+
+        lat/lon 都缺 → None（只落文件，照片进「待确认」）；
+        给了但不合法 → 抛 ValueError，由调用方转成 400。
+        """
+        raw_lat = payload.get("lat")
+        raw_lon = payload.get("lon")
+        if raw_lat is None and raw_lon is None:
+            return None
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            raise ValueError("坐标格式不对") from None
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("坐标超出范围")
+        system = payload.get("system") or coords.WGS84
+        if system not in coords.SYSTEMS:
+            system = coords.WGS84
+        return coords.convert(lat, lon, coords.WGS84, source=system)
+
+    def _handle_import(self) -> None:
+        """把用户上传的图片落进照片目录，并按需写上坐标。
+
+        坐标走的是与 /api/locate 完全相同的一套（旁车文件 + 可选 EXIF 改写与备份），
+        所以导入的照片和用户手工定位过的照片在库里没有任何区别。
+
+        不要一次性令牌：令牌是为「绑定某张照片、证明浮层打开过」而设的，
+        导入时照片还不存在。防护级别与 /api/folders（能换掉整个照片目录）、
+        /api/browse（能列任意目录）一致——靠 session，而 session 不是 cookie，
+        跨站页面拿不到它。
+        """
+        # Content-Length 预检：base64 让体积涨 37%，再留出 JSON 其它字段的余量。
+        # 超限直接 413，不读 body——几十 MB 白读一遍再拒掉太浪费。
+        payload = self._read_json(max_bytes=int(MAX_IMPORT_BYTES * 1.4) + 4096)
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+
+        library = self.server.library
+        root = self._resolve_import_root(payload.get("root"))
+        if root is None:
+            self._send_error_json(403, "目标文件夹不在正在看的照片目录里")
+            return
+        try:
+            folder = resolve_subfolder(root, str(payload.get("sub") or ""))
+        except ValueError as exc:
+            self._send_error_json(403, str(exc))
+            return
+
+        try:
+            position = self._import_position(payload)
+        except ValueError as exc:
+            self._send_error_json(400, str(exc))
+            return
+
+        try:
+            data = base64.b64decode(str(payload.get("data") or ""), validate=False)
+        except (binascii.Error, ValueError):
+            self._send_error_json(400, "文件内容不是合法的 base64")
+            return
+
+        # 坐标先校验再落盘：省得文件写进去了才发现坐标是坏的
+        try:
+            target = import_photo(data, str(payload.get("name") or ""), folder)
+        except ValueError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        except OSError as exc:
+            log.exception("导入失败：%s", exc)
+            self._send_error_json(500, f"写入失败：{exc}")
+            return
+
+        if position is not None:
+            lat, lon = position
+            write_sidecar(target, lat, lon, source="import")
+            if library.write_exif:
+                write_exif_gps(target, lat, lon, backup_dir=library.backup_dir)
+        else:
+            lat = lon = None
+
+        # 新文件不在 _entries 里，apply_sidecars() 对它返回 0，只能整目录 refresh；
+        # index.json 缓存让未变化的照片直接复用记录，只有新文件走 EXIF + 缩略图。
+        library.refresh()
+        key = asset_key(target)
+        print(f"[{time.strftime('%H:%M:%S')}] 已导入：{target}", flush=True)
+        self._send_json(
+            {
+                "ok": True,
+                "key": key,
+                "name": target.name,
+                "path": str(target),
+                "lat": round(lat, 7) if lat is not None else None,
+                "lon": round(lon, 7) if lon is not None else None,
+            }
+        )
+
     def _folders_payload(self) -> dict:
         """当前正在看的照片目录列表。"""
         return {"ok": True, "roots": [str(item) for item in self.server.library.roots]}
@@ -1629,7 +1761,11 @@ class LiveHandler(BaseHTTPRequestHandler):
         log.debug("%s - %s", self.address_string(), fmt % args)
 
     def _send_bytes(
-        self, data: bytes, content_type: str, frame_ancestors: str | None = None
+        self,
+        data: bytes,
+        content_type: str,
+        frame_ancestors: str | None = None,
+        status: int = 200,
     ) -> None:
         # 照片列表动辄 2MB，gzip 之后只剩几百 KB，页面加载快得多。
         # JPEG/PNG 本身已经压过，再压一遍只是白烧 CPU（一页几千张图时非常明显）。
@@ -1640,7 +1776,7 @@ class LiveHandler(BaseHTTPRequestHandler):
         )
         if wants_gzip:
             data = gzip.compress(data, compresslevel=6)
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         if wants_gzip:
             self.send_header("Content-Encoding", "gzip")
@@ -1661,11 +1797,27 @@ class LiveHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_json(self, payload: dict) -> None:
-        self._send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"), MIME_TYPES[".json"])
+    def _send_json(self, payload: dict, status: int = 200) -> None:
+        self._send_bytes(
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            MIME_TYPES[".json"],
+            status=status,
+        )
 
-    def _read_json(self) -> dict | None:
-        """读请求体里的 JSON；解析失败时已经回过 400。"""
+    def _send_error_json(self, status: int, error: str) -> None:
+        """带中文说明的错误响应。
+
+        不能用 send_error()：它把 message 塞进状态行，而状态行是按 ISO-8859-1
+        严格编码的，中文会直接抛 UnicodeEncodeError。
+        """
+        self._send_json({"ok": False, "error": error}, status=status)
+
+    def _read_json(self, max_bytes: int | None = None) -> dict | None:
+        """读请求体里的 JSON；解析失败时已经回过 400。
+
+        max_bytes 是请求体上限，超了不读直接 413——导入照片时 base64 能有几十 MB，
+        先读完再判断就白白把它整份塞进内存了。默认 None 表示不限（其余端点行为不变）。
+        """
         # 只接受 application/json：跨站的「简单请求」发不了这个类型，
         # 挡掉一类不经过预检的 CSRF
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -1673,6 +1825,9 @@ class LiveHandler(BaseHTTPRequestHandler):
             self.send_error(415, "Unsupported Media Type")
             return None
         length = int(self.headers.get("Content-Length") or 0)
+        if max_bytes is not None and length > max_bytes:
+            self.send_error(413, "Payload Too Large")
+            return None
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
