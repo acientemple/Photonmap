@@ -170,6 +170,72 @@
   .group .acts button:disabled { opacity: .4; cursor: not-allowed; }
   .group .acts label { font-size: 11px; color: #9aa0a6; display: flex; align-items: center; gap: 4px; }
 
+  /* 添加照片 / 移到回收站：两个居中对话框共用一套骨架（与 #browse 同一风格） */
+  .pm-modal { position: fixed; inset: 0; z-index: 11000; background: rgba(0, 0, 0, .72);
+              display: flex; align-items: center; justify-content: center; }
+  .pm-modal[hidden] { display: none; }
+  .pm-modal .panel { width: min(620px, 94vw); max-height: 86vh; display: flex;
+                     flex-direction: column; background: #151a20; border: 1px solid #2f3740;
+                     border-radius: 8px; overflow: hidden; }
+  .pm-modal .head { padding: 10px 14px; font-size: 13px; font-weight: 600;
+                    border-bottom: 1px solid #262b31; }
+  .pm-modal .body { flex: 1; overflow: auto; padding: 10px 14px; }
+  .pm-modal .note { margin: 0 0 10px; font-size: 12px; color: #9aa0a6; line-height: 1.6; }
+  .pm-modal .foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px;
+                    padding: 10px 14px; border-top: 1px solid #262b31; }
+  .pm-modal .foot .status { flex: 1; font-size: 12px; color: #9aa0a6; }
+  .pm-modal button { padding: 6px 14px; font-size: 12px; font-family: inherit;
+                     background: #1d242b; color: #e8eaed; border: 1px solid #2f3740;
+                     border-radius: 4px; cursor: pointer; }
+  .pm-modal button:hover:not(:disabled) { background: #262e37; }
+  .pm-modal button:disabled { opacity: .45; cursor: not-allowed; }
+  .pm-modal button.primary { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
+  .pm-modal button.danger { border-color: #7a3b3b; color: #f0a0a0; }
+  .pm-modal button.danger:hover:not(:disabled) { background: #4a211d; }
+  .pm-modal input[type="text"], .pm-modal select { padding: 5px 8px; font-size: 12px;
+                     font-family: inherit; background: #1d242b; color: #e8eaed;
+                     border: 1px solid #2f3740; border-radius: 4px; }
+
+  /* 待删 / 待导入的文件清单 */
+  .pm-file-list { display: flex; flex-direction: column; gap: 4px; }
+  .pm-file-row { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #e8eaed; }
+  .pm-file-row img { width: 40px; height: 40px; object-fit: cover; border-radius: 3px;
+                     border: 1px solid #2f3740; flex: none; background: #101418; }
+  .pm-file-row .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                     white-space: nowrap; }
+  .pm-file-row .st { flex: none; max-width: 46%; font-size: 11px; color: #9aa0a6;
+                     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pm-file-row.ok .st { color: #7ec699; }
+  .pm-file-row.err .st { color: #f0a0a0; }
+  .pm-file-row .rm { flex: none; padding: 1px 7px; font-size: 11px; }
+
+  /* 导入对话框的表单行 */
+  .import-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px;
+                font-size: 12px; color: #9aa0a6; }
+  .import-row > label { flex: none; width: 46px; }
+  .import-row select, .import-row input[type="text"] { flex: 1; min-width: 0; }
+  .import-row .coord { flex: none; color: #8ab4f8; }
+  .import-row .hint { font-size: 11px; }
+
+  /* 设置里的回收站 */
+  #trash-head { cursor: pointer; user-select: none; }
+  #trash-list { padding: 2px 16px 8px; }
+  #trash-list .trash-row { display: flex; gap: 8px; align-items: center; padding: 5px 0;
+                           border-bottom: 1px solid #1b2026; }
+  #trash-list .trash-row img { width: 40px; height: 40px; object-fit: cover; border-radius: 3px;
+                               border: 1px solid #2f3740; flex: none; background: #101418; }
+  #trash-list .trash-row .meta { flex: 1; min-width: 0; }
+  #trash-list .trash-row .nm { font-size: 12px; color: #e8eaed; overflow: hidden;
+                               text-overflow: ellipsis; white-space: nowrap; }
+  #trash-list .trash-row .hint { font-size: 11px; color: #9aa0a6; overflow: hidden;
+                                 text-overflow: ellipsis; white-space: nowrap; }
+  #trash-list .trash-row .acts { flex: none; display: flex; gap: 4px; }
+  #trash-list .trash-row button { padding: 3px 8px; font-size: 11px; font-family: inherit;
+                                  background: #1d242b; color: #c3c9d0; border: 1px solid #2f3740;
+                                  border-radius: 4px; cursor: pointer; }
+  #trash-list .trash-row button:hover:not(:disabled) { background: #262e37; }
+  #trash-list .trash-row button.danger { border-color: #7a3b3b; color: #f0a0a0; }
+
   /* 定位确认浮层 */
   /* 定位浮层不再自带地图：直接在下面的主地图上拖动标记，这里只是底部工具栏 */
   #locate { position: fixed; left: 0; right: 0; bottom: 0; z-index: 9000;
@@ -246,6 +312,9 @@
       <button type="button" id="folder-apply">应用</button>
     </div>
     <div class="hint" id="folder-hint">可以添加多个文件夹一起看；应用后页面会重新加载。</div>
+
+    <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span></div>
+    <div id="trash-list" hidden></div>
   </div>
   <div class="section" id="count">正在载入…</div>
   <div class="section" id="pending-head" hidden>待确认定位 <span id="pending-count">0</span>
@@ -280,6 +349,52 @@
     </div>
   </div>
 </div>
+<div id="trash-confirm" class="pm-modal" hidden>
+  <div class="panel">
+    <div class="head">移到回收站</div>
+    <div class="body">
+      <p class="note">把这 <b id="trash-confirm-count">0</b> 张照片移到回收站？
+        原图会从照片目录移走，可以在右上角 ⚙ → 回收站里还原。</p>
+      <div id="trash-confirm-list" class="pm-file-list"></div>
+    </div>
+    <div class="foot">
+      <span class="status" id="trash-confirm-status"></span>
+      <button type="button" id="trash-confirm-cancel">取消</button>
+      <button type="button" id="trash-confirm-ok" class="danger">移到回收站</button>
+    </div>
+  </div>
+</div>
+
+<div id="import" class="pm-modal" hidden>
+  <div class="panel">
+    <div class="head">添加照片</div>
+    <div class="body">
+      <div class="import-row">
+        <label for="import-coord-input">位置</label>
+        <span class="coord" id="import-coord"></span>
+        <input id="import-coord-input" type="text" placeholder="纬度, 经度（留空则稍后定位）" />
+      </div>
+      <div class="import-row">
+        <label for="import-root">导入到</label>
+        <select id="import-root"></select>
+        <input id="import-sub" type="text" placeholder="子文件夹（可选），例如 2026-杭州" />
+      </div>
+      <div class="import-row">
+        <button type="button" id="import-pick">选择文件…</button>
+        <span class="hint">可多选 jpg / heic / png / livp…，单张 ≤ 50MB，一次 ≤ 50 张</span>
+        <input id="import-file" type="file" multiple hidden
+               accept="image/*,.heic,.heif,.livp,.dng,.tif,.tiff,.webp,.png" />
+      </div>
+      <div id="import-list" class="pm-file-list"></div>
+    </div>
+    <div class="foot">
+      <span class="status" id="import-progress"></span>
+      <button type="button" id="import-cancel">取消</button>
+      <button type="button" id="import-ok" class="primary" disabled>导入</button>
+    </div>
+  </div>
+</div>
+
 <div id="splitter"></div>
 <iframe id="mapframe" title="地图"></iframe>
 
@@ -1989,7 +2104,559 @@ window.addEventListener('message', function (event) {
   /* 主地图上把单张照片拖到了新位置，用户点了「保存」 */
   if (data.type === 'photonmap:drag-move') {
     saveDraggedPhoto(data);
+    return;
   }
+  /* 右键单张照片 →「改动位置」/「定位到这里…」：复用现成的确认浮层 */
+  if (data.type === 'photonmap:edit-location') {
+    if (data.key) openLocate(data.key);
+    return;
+  }
+  /* 右键照片 / 胶卷「删除所选」 */
+  if (data.type === 'photonmap:trash-photos') {
+    openTrashConfirm(data.keys || []);
+    return;
+  }
+  /* 右键地图空白 / 胶卷「+ 添加照片」 */
+  if (data.type === 'photonmap:add-photos') {
+    openImport(data);
+  }
+});
+
+/* ---------------------------------------------------------------- 移到回收站 */
+
+const trashConfirmEl = document.getElementById('trash-confirm');
+let trashTargetKeys = [];
+
+function findPhotoByKey(key) {
+  return PHOTOS.find(function (p) { return p.key === key; }) ||
+         PENDING.find(function (p) { return p.key === key; }) || null;
+}
+
+/* 删除是这次唯一会动用户原文件的动作，所以要先看清删的是哪几张。
+   不用 window.confirm()：它只能给一行文字，认不出照片。 */
+function openTrashConfirm(keys) {
+  keys = (keys || []).filter(Boolean);
+  if (!keys.length) return;
+  trashTargetKeys = keys;
+
+  const host = document.getElementById('trash-confirm-list');
+  host.innerHTML = '';
+  const LIMIT = 12;
+  keys.slice(0, LIMIT).forEach(function (key) {
+    const photo = findPhotoByKey(key);
+    const row = document.createElement('div');
+    row.className = 'pm-file-row';
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    if (photo && photo.thumb) img.src = photo.thumb;
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = photo ? photo.name : key;
+    nm.title = nm.textContent;
+    row.appendChild(img);
+    row.appendChild(nm);
+    host.appendChild(row);
+  });
+  if (keys.length > LIMIT) {
+    const more = document.createElement('div');
+    more.className = 'pm-file-row';
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = '…等共 ' + keys.length + ' 张';
+    more.appendChild(nm);
+    host.appendChild(more);
+  }
+
+  document.getElementById('trash-confirm-count').textContent = String(keys.length);
+  document.getElementById('trash-confirm-status').textContent = '';
+  const ok = document.getElementById('trash-confirm-ok');
+  ok.disabled = false;
+  ok.textContent = '移到回收站';
+  trashConfirmEl.hidden = false;
+}
+
+function closeTrashConfirm() {
+  trashConfirmEl.hidden = true;
+  trashTargetKeys = [];
+}
+
+document.getElementById('trash-confirm-cancel').addEventListener('click', closeTrashConfirm);
+
+document.getElementById('trash-confirm-ok').addEventListener('click', async function () {
+  const keys = trashTargetKeys.slice();
+  if (!keys.length) return;
+  const button = this;
+  const status = document.getElementById('trash-confirm-status');
+  button.disabled = true;
+  button.textContent = '处理中…';
+  status.textContent = '';
+  try {
+    /* 批量写入要令牌：每张照片一枚，服务端先整体验一遍再动手 */
+    const tokens = await openTokens(keys);
+    const items = keys
+      .filter(function (key) { return tokens[key]; })
+      .map(function (key) { return { key: key, token: tokens[key] }; });
+    if (!items.length) throw new Error('没有拿到令牌，请刷新页面后再试');
+
+    const res = await fetch('/api/photos/trash', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session: SESSION, items: items })
+    });
+    if (res.status === 409) throw new Error('服务已经重启过，请刷新页面后再试');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const errors = data.errors || [];
+    closeTrashConfirm();
+    let message = '已把 ' + (data.moved || []).length + ' 张照片移到回收站';
+    if (errors.length) {
+      message += '，' + errors.length + ' 张没成功：\n' +
+        errors.map(function (item) { return item.key + '：' + item.error; }).join('\n');
+    }
+    alert(message);
+    version = -1;
+    await refreshNow();
+    await renderTrash();
+  } catch (err) {
+    status.textContent = '';
+    button.disabled = false;
+    button.textContent = '移到回收站';
+    alert('移到回收站失败：' + err.message);
+  }
+});
+
+/* ---------------------------------------------------------------- 添加照片 */
+
+const importEl = document.getElementById('import');
+const IMPORT_EXTS = ['.jpg', '.jpeg', '.heic', '.heif', '.png', '.tif', '.tiff',
+                     '.webp', '.dng', '.livp'];
+/* 与服务端 importer.MAX_IMPORT_BYTES / MAX_IMPORT_BATCH 对齐：
+   先在前端拦一道，省得几十 MB 白上传一次再被拒 */
+const IMPORT_MAX_BYTES = 50 * 1024 * 1024;
+const IMPORT_MAX_FILES = 50;
+
+let importFiles = [];
+let importBusy = false;
+let importCancelled = false;
+
+function extOf(name) {
+  const text = String(name || '');
+  const index = text.lastIndexOf('.');
+  return index < 0 ? '' : text.slice(index).toLowerCase();
+}
+
+function formatSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+
+function dirOf(path) {
+  return String(path || '').replace(/[\\/][^\\/]*$/, '');
+}
+
+function formatWhen(iso) {
+  const when = new Date(iso);
+  if (isNaN(when.getTime())) return '';
+  function pad(n) { return n < 10 ? '0' + n : String(n); }
+  return pad(when.getMonth() + 1) + '-' + pad(when.getDate()) +
+         ' ' + pad(when.getHours()) + ':' + pad(when.getMinutes());
+}
+
+/* 胶卷传来的 folder 是服务端 _folder_label 的结果：单根目录时是相对路径，
+   多根目录时带「根名/」前缀（同名根还带 #序号）。拆回 (root, sub)。 */
+function matchFolder(folder, roots) {
+  let text = String(folder || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!text || !roots.length) return null;
+  if (roots.length === 1) return { root: roots[0], sub: text };
+  text = text.replace(/^([^/#]+)#\d+(?=$|\/)/, '$1');   // 去掉同名根的 #序号
+  const slash = text.indexOf('/');
+  const head = slash < 0 ? text : text.slice(0, slash);
+  const rest = slash < 0 ? '' : text.slice(slash + 1);
+  const hit = roots.find(function (root) {
+    const base = String(root).replace(/\\/g, '/').replace(/\/+$/, '');
+    return base.slice(base.lastIndexOf('/') + 1) === head;
+  });
+  return hit ? { root: hit, sub: rest } : null;
+}
+
+async function fillImportRoots(preferredFolder) {
+  const select = document.getElementById('import-root');
+  let roots = FOLDER_ROOTS;
+  if (!roots.length) {
+    try {
+      const res = await fetch('/api/folders', { cache: 'no-store' });
+      roots = (await res.json()).roots || [];
+      FOLDER_ROOTS = roots;
+    } catch (err) {
+      roots = [];
+    }
+  }
+  select.innerHTML = '';
+  roots.forEach(function (root) {
+    const option = document.createElement('option');
+    option.value = root;
+    option.textContent = root;
+    option.title = root;
+    select.appendChild(option);
+  });
+
+  let chosen = null;
+  const fromMessage = matchFolder(preferredFolder, roots);
+  if (fromMessage) {
+    chosen = fromMessage;
+  } else {
+    /* 记住上次导入的位置，比每次从第一个根目录开始省事 */
+    let remembered = null;
+    try { remembered = JSON.parse(localStorage.getItem('photonmap.lastImport') || 'null'); } catch (e) {}
+    if (remembered && roots.indexOf(remembered.root) >= 0) {
+      chosen = { root: remembered.root, sub: remembered.sub || '' };
+    }
+  }
+  select.value = chosen ? chosen.root : (roots[0] || '');
+  document.getElementById('import-sub').value = chosen ? chosen.sub : '';
+}
+
+function resetImport() {
+  importEl.hidden = true;
+  importFiles = [];
+  importBusy = false;
+  importCancelled = false;
+  document.getElementById('import-list').innerHTML = '';
+  document.getElementById('import-progress').textContent = '';
+  document.getElementById('import-file').value = '';
+  const ok = document.getElementById('import-ok');
+  ok.disabled = true;
+  ok.textContent = '导入';
+  const cancel = document.getElementById('import-cancel');
+  cancel.disabled = false;
+  cancel.textContent = '取消';
+}
+
+async function openImport(msg) {
+  /* iframe 给的是当前底图基准，先折回 WGS-84：服务端只认这个基准 */
+  const point = PhotoMap.coord.convert(
+    Number(msg.lat), Number(msg.lon), 'wgs84', msg.system || 'wgs84'
+  );
+  const usable = isFinite(point.lat) && isFinite(point.lon) &&
+                 point.lat >= -90 && point.lat <= 90 && point.lon >= -180 && point.lon <= 180;
+  const text = usable ? point.lat.toFixed(6) + ', ' + point.lon.toFixed(6) : '';
+  document.getElementById('import-coord').textContent =
+    text ? text + '（WGS-84）' : '未指定，导入后进待确认';
+  document.getElementById('import-coord-input').value = text;
+
+  importFiles = [];
+  importBusy = false;
+  importCancelled = false;
+  document.getElementById('import-list').innerHTML = '';
+  document.getElementById('import-progress').textContent = '';
+  document.getElementById('import-file').value = '';
+  document.getElementById('import-ok').disabled = true;
+  document.getElementById('import-ok').textContent = '导入';
+  document.getElementById('import-cancel').disabled = false;
+  document.getElementById('import-cancel').textContent = '取消';
+
+  await fillImportRoots(msg.folder || '');
+  importEl.hidden = false;
+}
+
+/* 留空 = 不写坐标（照片进待确认队列）；填了就必须合法 */
+function readImportCoords() {
+  const text = document.getElementById('import-coord-input').value.replace(/，/g, ',').trim();
+  if (!text) return null;
+  const parts = text.split(',');
+  if (parts.length !== 2) throw new Error('坐标要写成「纬度, 经度」');
+  const lat = Number(parts[0]);
+  const lon = Number(parts[1]);
+  if (!isFinite(lat) || !isFinite(lon)) throw new Error('坐标不是数字');
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) throw new Error('坐标超出范围');
+  return { lat: lat, lon: lon };
+}
+
+function addImportFiles(fileList) {
+  const progress = document.getElementById('import-progress');
+  Array.prototype.forEach.call(fileList || [], function (file) {
+    if (importFiles.length >= IMPORT_MAX_FILES) {
+      progress.textContent = '一次最多 ' + IMPORT_MAX_FILES + ' 张，其余的请分批导入';
+      return;
+    }
+    const ext = extOf(file.name);
+    let reason = '';
+    if (IMPORT_EXTS.indexOf(ext) < 0) reason = '不支持的类型 ' + (ext || '（无扩展名）');
+    else if (file.size > IMPORT_MAX_BYTES) reason = '超过 50MB 上限';
+    else if (!file.size) reason = '空文件';
+    importFiles.push({ file: file, reason: reason, state: reason ? 'err' : '', stateText: '' });
+  });
+  renderImportList();
+}
+
+function setRowState(item, state, text) {
+  item.state = state;
+  item.stateText = text;
+  if (item.row) {
+    item.row.className = 'pm-file-row' + (state ? ' ' + state : '');
+    if (item.statusEl) item.statusEl.textContent = text;
+  }
+}
+
+function renderImportList() {
+  const host = document.getElementById('import-list');
+  host.innerHTML = '';
+  importFiles.forEach(function (item, index) {
+    const row = document.createElement('div');
+    row.className = 'pm-file-row' + (item.state ? ' ' + item.state : '');
+    item.row = row;
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = item.file.name;
+    nm.title = item.file.name;
+    const st = document.createElement('span');
+    st.className = 'st';
+    st.textContent = item.stateText || item.reason || formatSize(item.file.size);
+    item.statusEl = st;
+    row.appendChild(nm);
+    row.appendChild(st);
+    if (!importBusy) {
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'rm';
+      rm.textContent = '×';
+      rm.title = '从列表里移除';
+      rm.addEventListener('click', function () {
+        importFiles.splice(index, 1);
+        renderImportList();
+      });
+      row.appendChild(rm);
+    }
+    host.appendChild(row);
+  });
+  const ready = importFiles.filter(function (item) { return !item.reason; }).length;
+  const ok = document.getElementById('import-ok');
+  ok.disabled = !ready || importBusy;
+  ok.textContent = ready ? '导入 ' + ready + ' 张' : '导入';
+}
+
+function readFileAsBase64(file) {
+  return new Promise(function (resolve, reject) {
+    const reader = new FileReader();
+    reader.onload = function () {
+      const text = String(reader.result || '');
+      const comma = text.indexOf(',');
+      resolve(comma >= 0 ? text.slice(comma + 1) : text);
+    };
+    reader.onerror = function () { reject(new Error('读取文件失败')); };
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById('import-pick').addEventListener('click', function () {
+  document.getElementById('import-file').click();
+});
+
+document.getElementById('import-file').addEventListener('change', function () {
+  addImportFiles(this.files);
+  this.value = '';          // 清空才能再次选中同一批文件
+});
+
+document.getElementById('import-cancel').addEventListener('click', function () {
+  if (importBusy) {
+    /* 上传中点取消 = 停止后续，已经传上去的不回滚 */
+    importCancelled = true;
+    this.textContent = '停止中…';
+    this.disabled = true;
+    return;
+  }
+  resetImport();
+});
+
+document.getElementById('import-ok').addEventListener('click', async function () {
+  if (importBusy) return;
+  let point;
+  try {
+    point = readImportCoords();
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  const root = document.getElementById('import-root').value;
+  const sub = document.getElementById('import-sub').value.trim();
+  if (!root) {
+    alert('还没有照片文件夹，请先在右上角 ⚙ 里添加。');
+    return;
+  }
+  const queue = importFiles.filter(function (item) { return !item.reason; });
+  if (!queue.length) return;
+
+  importBusy = true;
+  importCancelled = false;
+  document.getElementById('import-cancel').textContent = '停止';
+  renderImportList();
+
+  const progress = document.getElementById('import-progress');
+  let done = 0;
+  let failed = 0;
+  /* 串行上传：base64 会让体积涨 37%，并发几张就能把服务端内存顶到几百 MB */
+  for (let i = 0; i < queue.length; i++) {
+    if (importCancelled) break;
+    const item = queue[i];
+    progress.textContent = '正在导入 ' + (i + 1) + '/' + queue.length;
+    setRowState(item, '', '上传中…');
+    try {
+      const data = await readFileAsBase64(item.file);
+      const payload = {
+        session: SESSION, root: root, sub: sub, name: item.file.name, data: data
+      };
+      if (point) { payload.lat = point.lat; payload.lon = point.lon; payload.system = 'wgs84'; }
+      const res = await fetch('/api/photos/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const body = await res.json().catch(function () { return {}; });
+      if (res.status === 409) throw new Error('服务已经重启过，请刷新页面后再试');
+      if (!res.ok || body.ok === false) throw new Error(body.error || ('HTTP ' + res.status));
+      done++;
+      setRowState(item, 'ok', body.name && body.name !== item.file.name
+        ? '已导入为 ' + body.name : '已导入');
+    } catch (err) {
+      failed++;
+      setRowState(item, 'err', err.message || '失败');
+    }
+  }
+
+  importBusy = false;
+  progress.textContent = '';
+  const cancel = document.getElementById('import-cancel');
+  cancel.disabled = false;
+  cancel.textContent = '取消';
+  renderImportList();
+
+  try {
+    localStorage.setItem('photonmap.lastImport', JSON.stringify({ root: root, sub: sub }));
+  } catch (e) {}
+
+  if (done) {
+    version = -1;
+    await refreshNow();
+    await renderTrash();
+  }
+  let message = '已导入 ' + done + ' 张';
+  if (failed) message += '，' + failed + ' 张没成功';
+  if (importCancelled) message += '（已停止，剩下的没有上传）';
+  alert(message);
+  /* 全成功就收起来；有失败就留着，好看清哪几张、什么原因 */
+  if (!failed) resetImport();
+});
+
+/* ---------------------------------------------------------------- 回收站 */
+
+document.getElementById('trash-head').addEventListener('click', async function () {
+  const list = document.getElementById('trash-list');
+  list.hidden = !list.hidden;
+  if (!list.hidden) await renderTrash();
+});
+
+/* 列表折叠时只更新计数（一次轻量 GET），展开时才渲染条目 */
+async function renderTrash() {
+  let items = [];
+  try {
+    const res = await fetch('/api/trash', { cache: 'no-store' });
+    items = (await res.json()).items || [];
+  } catch (err) {
+    return;
+  }
+  document.getElementById('trash-count').textContent = String(items.length);
+  const list = document.getElementById('trash-list');
+  if (list.hidden) return;
+
+  list.innerHTML = '';
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = '回收站是空的';
+    list.appendChild(empty);
+    return;
+  }
+  items.forEach(function (item) {
+    const row = document.createElement('div');
+    row.className = 'trash-row';
+
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    if (item.thumb) img.src = item.thumb;
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = item.name;
+    nm.title = item.origin || item.name;
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.textContent = [dirOf(item.origin), formatWhen(item.deleted_at), formatSize(item.size)]
+      .filter(Boolean).join(' · ');
+    hint.title = item.origin || '';
+    meta.appendChild(nm);
+    meta.appendChild(hint);
+
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const restore = document.createElement('button');
+    restore.type = 'button';
+    restore.textContent = '还原';
+    const purge = document.createElement('button');
+    purge.type = 'button';
+    purge.className = 'danger';
+    purge.textContent = '彻底删除';
+
+    async function act(path, okMessage) {
+      restore.disabled = true;
+      purge.disabled = true;
+      try {
+        const res = await fetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session: SESSION, id: item.id })
+        });
+        const body = await res.json().catch(function () { return {}; });
+        if (res.status === 409) throw new Error(body.error || '原目录已经不在了，还原不回去');
+        if (!res.ok || body.ok === false) throw new Error(body.error || ('HTTP ' + res.status));
+        version = -1;
+        await refreshNow();
+        await renderTrash();
+      } catch (err) {
+        restore.disabled = false;
+        purge.disabled = false;
+        alert(okMessage + '失败：' + err.message);
+      }
+    }
+
+    restore.addEventListener('click', function () { act('/api/trash/restore', '还原'); });
+    purge.addEventListener('click', function () {
+      /* 这一步不可恢复，所以要再确认一次 */
+      if (!window.confirm('彻底删除 ' + item.name + '？这一步不可恢复。')) return;
+      act('/api/trash/purge', '删除');
+    });
+
+    acts.appendChild(restore);
+    acts.appendChild(purge);
+    row.appendChild(img);
+    row.appendChild(meta);
+    row.appendChild(acts);
+    list.appendChild(row);
+  });
+}
+
+/* Esc 关掉这两个对话框（导入进行中时不关，免得误触丢掉队列） */
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Escape') return;
+  if (!trashConfirmEl.hidden) { closeTrashConfirm(); return; }
+  if (!importEl.hidden && !importBusy) resetImport();
 });
 
 /* ---------------------------------------------------------------- 分隔条 */
