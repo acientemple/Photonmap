@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from conftest import write_gps_photo, write_timed_photo
+from conftest import write_gps_photo, write_mov, write_timed_photo
 from PIL import Image
 
 from photonmap import coords
@@ -233,6 +233,11 @@ def _post_json(base: str, path: str, payload: dict):
         headers={"Content-Type": "application/json"},
     )
     return urllib.request.urlopen(request)
+
+
+def _get_json(base: str, path: str) -> dict:
+    with urllib.request.urlopen(base + path) as res:
+        return json.loads(res.read().decode("utf-8"))
 
 
 def _open_token(base: str, key: str, session: str) -> str:
@@ -2126,3 +2131,22 @@ def test_trash_endpoints_require_session(photo_dir, tmp_path):
             with pytest.raises(urllib.error.HTTPError) as excinfo:
                 _post_json(base, path, {"session": "wrong", "id": "x"})
             assert excinfo.value.code == 409
+
+
+def test_video_appears_as_located_without_thumb(tmp_path):
+    root = tmp_path / "media"
+    write_gps_photo(root / "a.jpg", 30.0, 120.0)
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    with _running(root, tmp_path) as (server, base):
+        payload = _get_json(base, "/api/photos")
+        video = next(p for p in payload["photos"] if p["name"] == "clip.mov")
+        assert video["kind"] == "video"
+        assert video["thumb"] == ""
+        assert video["media"] == "/api/media/" + video["key"]
+
+
+def test_photo_row_has_kind(photo_dir):
+    from photonmap.exporters.html_base import photo_row
+
+    record = read_photo(next(Path(photo_dir).glob("*.jpg")))
+    assert photo_row(record, Path(photo_dir))["kind"] == "photo"

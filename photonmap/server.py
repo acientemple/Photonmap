@@ -52,7 +52,7 @@ from .locate import (
     write_sidecar,
 )
 from .models import PhotoRecord, finite_or_none
-from .scanner import scan_directory
+from .scanner import MEDIA_EXTENSIONS, scan_directory
 from .thumbnail import make_square_thumbnail, make_thumbnail, safe_stem
 from .trash import TrashStore
 
@@ -463,7 +463,9 @@ class PhotoLibrary:
         seen: set[str] = set()
         for base in self.roots:
             try:
-                found = scan_directory(base, recursive=self.recursive)
+                found = scan_directory(
+                    base, recursive=self.recursive, extensions=MEDIA_EXTENSIONS
+                )
             except FileNotFoundError:
                 log.warning("照片目录不存在，跳过：%s", base)
                 continue
@@ -656,6 +658,14 @@ class PhotoLibrary:
 
         thumb = thumbs / f"{name}.jpg"
         marker = markers / f"{name}.jpg"
+        if record.kind == "video":
+            # 视频没有 Pillow 能解的帧：缩略图由前端截首帧经 /api/thumb 缓存。
+            # 缓存还没来时也要照常返回记录，绝不能像解码失败那样丢掉它。
+            if thumb.exists():
+                if not marker.exists():
+                    make_square_thumbnail(thumb, marker)
+                return replace(record, thumbnail=thumb, marker=marker)
+            return record
         if not thumb.exists():
             make_thumbnail(record.path, thumb)
         if not marker.exists() and thumb.exists():
@@ -698,6 +708,8 @@ class PhotoLibrary:
             # 大图由服务端按需转码，不落盘
             row["full"] = f"{ASSET_PREFIX}/full/{name}"
             row["original"] = f"api/original/{name}"
+            # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
+            row["media"] = f"/api/media/{name}"
             rows.append(row)
 
         # 已定位照片按时间排一次序，给所有待确认照片复用，
@@ -719,6 +731,8 @@ class PhotoLibrary:
             row["folder"] = self._folder_label(record)
             row["full"] = f"{ASSET_PREFIX}/full/{name}"
             row["original"] = f"api/original/{name}"
+            # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
+            row["media"] = f"/api/media/{name}"
             # 候选给的是 WGS-84，跟同一行的 lat/lon 一样要换算到库基准，
             # 否则照片坐标和候选坐标会落在两个基准上。
             row["candidates"] = [

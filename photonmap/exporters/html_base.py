@@ -60,6 +60,7 @@ def photo_row(
         "original": original,
         "status": "located",
         "source": photo.source,
+        "kind": photo.kind,
     }
 
 
