@@ -2252,3 +2252,34 @@ def test_thumb_rejects_non_jpeg(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as excinfo:
             _post_thumb(base, data["session"], video["key"], bad)
         assert excinfo.value.code == 400
+
+
+def test_video_sidecar_edit_keeps_kind(tmp_path):
+    root = _video_root(tmp_path)
+    with _running(root, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        video = next(p for p in data["photos"] if p["kind"] == "video")
+        path = server.library.source_of(video["key"])
+        write_sidecar(path, 32.0, 122.0)
+        server.library.refresh()
+        again = next(
+            p for p in server.library.rows()["photos"] if p["key"] == video["key"]
+        )
+        assert again["kind"] == "video"
+        assert round(again["wgs_lat"], 3) == 32.0
+
+
+def test_videos_excluded_from_groups(tmp_path):
+    root = tmp_path / "media"
+    write_gps_photo(root / "a.jpg", 30.0, 120.0, taken_at=datetime(2024, 5, 1, 12, 0, 0))
+    write_mov(root / "clip.mov", 31.0, 121.0, taken_at=datetime(2024, 5, 1, 12, 30, 0))
+    with _running(root, tmp_path) as (server, base):
+        rows = _get_json(base, "/api/photos")["photos"]
+        video_key = next(p["key"] for p in rows if p["kind"] == "video")
+        groups = _get_json(base, "/api/groups")["groups"]
+        members = {
+            key
+            for group in groups
+            for key in group["members"] + group["located_members"] + group["pending_members"]
+        }
+        assert video_key not in members

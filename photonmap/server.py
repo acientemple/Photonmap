@@ -52,7 +52,8 @@ from .locate import (
     write_sidecar,
 )
 from .models import PhotoRecord, finite_or_none
-from .scanner import MEDIA_EXTENSIONS, scan_directory
+from .scanner import MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, scan_directory
+from .video_meta import read_video_location
 from .thumbnail import make_square_thumbnail, make_thumbnail, safe_stem
 from .trash import TrashStore
 
@@ -552,6 +553,23 @@ class PhotoLibrary:
         # 人工确认过的位置优先
         sidecar = read_sidecar(path)
         if sidecar is not None:
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                # 视频没有 EXIF，重建时必须沿用容器里的时间并保留 kind，
+                # 否则「改位置」会把视频悄悄变成照片记录
+                location = read_video_location(path)
+                return (
+                    PhotoRecord(
+                        path=path,
+                        lat=sidecar[0],
+                        lon=sidecar[1],
+                        altitude=location.altitude if location else None,
+                        taken_at=(location.taken_at if location else None)
+                        or filename_timestamp(path),
+                        source="sidecar",
+                        kind="video",
+                    ),
+                    None,
+                )
             exif = read_exif(path)
             return (
                 PhotoRecord(
@@ -795,6 +813,10 @@ class PhotoLibrary:
             version = self._version
             located = list(self._located_records)
             pending = list(self._pending_records)
+
+        # 视频不参与照片的定位推断：容器时间与 EXIF 本地时间的时区口径不同，
+        # 混进时间轴会让照片的候选位置算偏
+        located = [record for record in located if record.kind != "video"]
 
         result = []
         for group in build_groups(located, pending):
