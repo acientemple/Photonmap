@@ -2725,6 +2725,17 @@ splitter.addEventListener('mousedown', function (event) {
 
 /* ---------------------------------------------------------------- 轮询 */
 
+let videoThumb = null;
+
+/* 视频首帧截好后：替换侧栏里所有该 key 的图片，并通知地图 iframe 换标记图标 */
+function handleVideoThumb(key, thumb, marker) {
+  const selector = 'img[data-pm-key="' + (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]';
+  document.querySelectorAll(selector).forEach(function (img) {
+    img.src = thumb;
+  });
+  postToFrame({ type: 'photonmap:thumb-ready', key: key, thumb: thumb, marker: marker });
+}
+
 async function refreshNow() {
   const res = await fetch('/api/photos', { cache: 'no-store' });
   const data = await res.json();
@@ -2734,6 +2745,14 @@ async function refreshNow() {
     PENDING = data.pending || [];
     PHOTO_SYSTEM = data.system || 'wgs84';
     renderLists();
+    if (!videoThumb) {
+      videoThumb = new PhotoMap.VideoThumb(PHOTOS, {
+        session: SESSION,
+        onThumb: handleVideoThumb,
+      });
+    } else {
+      videoThumb.setPhotos(PHOTOS);
+    }
     await loadGroups();
   }
 }

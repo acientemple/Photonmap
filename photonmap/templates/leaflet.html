@@ -120,9 +120,10 @@ const adapter = {
     return { lat: ll.lat, lon: ll.lng };
   },
   createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
+    const markerSrc = photo.marker || (photo.kind === 'video' ? PhotoMap.VIDEO_PLACEHOLDER : '');
     const icon = L.divIcon({
       className: 'pm-marker',
-      html: '<img class="pm-marker-img" loading="lazy" decoding="async" src="' + PhotoMap.esc(photo.marker) + '" alt="" />',
+      html: '<img class="pm-marker-img" loading="lazy" decoding="async" src="' + PhotoMap.esc(markerSrc) + '" data-pm-key="' + PhotoMap.esc(photo.key || '') + '" alt="" />',
       iconSize: [64, 64],
       iconAnchor: [32, 32]
     });
@@ -477,6 +478,13 @@ window.addEventListener('message', function (event) {
       alert('保存失败：' + (data.error || '未知错误'));
       cancelDrag();
     }
+    return;
+  }
+  /* 视频首帧由壳页面截取并缓存，这里只换掉标记图标 */
+  if (data.type === 'photonmap:thumb-ready') {
+    const selector = 'img[data-pm-key="' +
+      (window.CSS && CSS.escape ? CSS.escape(data.key || '') : data.key || '') + '"]';
+    document.querySelectorAll(selector).forEach(function (img) { img.src = data.thumb; });
     return;
   }
   /* 地址搜索的结果：给的是 WGS-84，落到当前底图的基准上再定位 */

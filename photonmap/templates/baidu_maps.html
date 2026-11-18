@@ -97,7 +97,8 @@ const adapter = {
     return pt ? { lat: pt.lat, lon: pt.lng } : null;
   },
   createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
-    const icon = new BMap.Icon(photo.marker, new BMap.Size(64, 64), { anchor: new BMap.Size(32, 32) });
+    const markerSrc = photo.marker || (photo.kind === 'video' ? PhotoMap.VIDEO_PLACEHOLDER : '');
+    const icon = new BMap.Icon(markerSrc, new BMap.Size(64, 64), { anchor: new BMap.Size(32, 32) });
     const marker = new BMap.Marker(new BMap.Point(lon, lat), { icon: icon });
     marker.addEventListener("click", onClick);
     /* 百度标记的右键用自家的 rightclick 事件；视口坐标优先从 domEvent 取，
@@ -472,6 +473,13 @@ window.addEventListener('message', function (event) {
       alert('保存失败：' + (data.error || '未知错误'));
       cancelDrag();
     }
+    return;
+  }
+  /* 视频首帧由壳页面截取并缓存，这里只换掉标记图标 */
+  if (data.type === 'photonmap:thumb-ready') {
+    const selector = 'img[data-pm-key="' +
+      (window.CSS && CSS.escape ? CSS.escape(data.key || '') : data.key || '') + '"]';
+    document.querySelectorAll(selector).forEach(function (img) { img.src = data.thumb; });
     return;
   }
   /* 地址搜索的结果：给的是 WGS-84，百度底图是 BD-09，要换算过去 */

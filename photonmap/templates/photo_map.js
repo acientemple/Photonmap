@@ -879,6 +879,165 @@
     }, 1400);
   }
 
+  /* ---------------------------------------------------------------- 视频缩略图
+     视频没有 Pillow 能解的帧，只能借浏览器的解码器在页面里截首帧，
+     传回服务端缓存（/api/thumb），之后就和照片的缩略图一样用。
+     截不出来的（多半是 HEVC 编解码不支持）只记一次，不再反复下载。 */
+
+  var VIDEO_PLACEHOLDER = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">' +
+    '<rect width="64" height="64" rx="10" fill="#1d242b" stroke="#4a5560" stroke-width="2"/>' +
+    '<path d="M26 20l16 12-16 12z" fill="#c3c9d0"/></svg>'
+  );
+  var VIDEO_MAX_BYTES = 200 * 1024 * 1024;
+  var VIDEO_FAILED_KEY = 'photonmap.videoThumbFailed';
+  var VIDEO_TIMEOUT_MS = 15000;
+
+  function videoFailedList() {
+    try {
+      var list = JSON.parse(localStorage.getItem(VIDEO_FAILED_KEY) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function rememberVideoFailure(key) {
+    try {
+      var list = videoFailedList();
+      if (list.indexOf(key) < 0) {
+        list.push(key);
+        if (list.length > 500) list = list.slice(list.length - 500);
+        localStorage.setItem(VIDEO_FAILED_KEY, JSON.stringify(list));
+      }
+    } catch (e) {}
+  }
+
+  /* photos 里只挑 kind==="video" 且还没有缩略图的；并发 2。
+     onThumb(key, thumbUrl, markerUrl) 由页面负责替换所有该 key 的图片。 */
+  function VideoThumb(photos, options) {
+    options = options || {};
+    this.session = options.session || '';
+    this.onThumb = options.onThumb || function () {};
+    this.maxConcurrent = options.maxConcurrent || 2;
+    this.failed = videoFailedList();
+    this.seen = {};
+    this.queue = [];
+    this.running = 0;
+    this.setPhotos(photos || []);
+  }
+
+  VideoThumb.prototype.placeholder = function () { return VIDEO_PLACEHOLDER; };
+
+  VideoThumb.prototype.setPhotos = function (photos) {
+    var self = this;
+    photos.forEach(function (p) {
+      if (!p || p.kind !== 'video' || p.thumb) return;
+      if (self.failed.indexOf(p.key) >= 0 || self.seen[p.key]) return;
+      self.seen[p.key] = true;
+      self.queue.push(p);
+    });
+    this.pump();
+  };
+
+  VideoThumb.prototype.pump = function () {
+    var self = this;
+    while (this.running < this.maxConcurrent && this.queue.length) {
+      var photo = this.queue.shift();
+      this.running++;
+      this.extract(photo, function () {
+        self.running--;
+        self.pump();
+      });
+    }
+  };
+
+  VideoThumb.prototype.extract = function (photo, done) {
+    var self = this;
+    var finished = false;
+    var video = document.createElement('video');
+    var timer = null;
+    function finish(ok) {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      video.removeAttribute('src');
+      try { video.load(); } catch (e) {}
+      if (!ok) {
+        rememberVideoFailure(photo.key);
+        if (self.failed.indexOf(photo.key) < 0) self.failed.push(photo.key);
+      }
+      done();
+    }
+    if (!photo.media || (photo.size && photo.size > VIDEO_MAX_BYTES)) {
+      finish(false);
+      return;
+    }
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.addEventListener('error', function () { finish(false); });
+    video.addEventListener('loadeddata', function () {
+      try {
+        var target = isFinite(video.duration) && video.duration > 0.2
+          ? Math.min(0.1, video.duration / 2)
+          : 0;
+        if (target <= 0) { self.grab(video, photo, finish); return; }
+        video.currentTime = target;
+      } catch (e) { finish(false); }
+    });
+    video.addEventListener('seeked', function () { self.grab(video, photo, finish); });
+    timer = setTimeout(function () { finish(false); }, VIDEO_TIMEOUT_MS);
+    video.src = photo.media;
+  };
+
+  VideoThumb.prototype.grab = function (video, photo, finish) {
+    var self = this;
+    try {
+      var w = video.videoWidth;
+      var h = video.videoHeight;
+      if (!w || !h) { finish(false); return; }
+      var scale = Math.min(1, 640 / Math.max(w, h));
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob(function (blob) {
+        if (!blob) { finish(false); return; }
+        self.upload(photo.key, blob, finish);
+      }, 'image/jpeg', 0.8);
+    } catch (e) {
+      finish(false);
+    }
+  };
+
+  VideoThumb.prototype.upload = function (key, blob, finish) {
+    var self = this;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      var comma = text.indexOf(',');
+      var data = comma >= 0 ? text.slice(comma + 1) : text;
+      fetch('/api/thumb', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: self.session, key: key, data: data })
+      }).then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }).then(function (body) {
+        if (body && body.ok) {
+          self.onThumb(key, body.thumb, body.marker);
+          finish(true);
+        } else {
+          finish(false);
+        }
+      }).catch(function () { finish(false); });
+    };
+    reader.onerror = function () { finish(false); };
+    reader.readAsDataURL(blob);
+  };
+
   function Lightbox(photos, options) {
     options = options || {};
     this.allPhotos = photos || [];
@@ -1092,9 +1251,12 @@
       var el = document.createElement('div');
       el.className = 'item';
       el.dataset.index = String(i);
+      var thumbSrc = p.thumb || (p.kind === 'video' ? VIDEO_PLACEHOLDER : '');
+      var imgHtml = thumbSrc
+        ? '<img src="' + esc(thumbSrc) + '" data-pm-key="' + esc(p.key || '') + '" loading="lazy" decoding="async" alt="" />'
+        : '<span class="noimg"></span>';
       el.innerHTML =
-        (p.thumb ? '<img src="' + esc(p.thumb) + '" alt="" />' : '<span class="noimg"></span>') +
-        '<span class="nm">' + esc(p.name) + '</span>';
+        imgHtml + '<span class="nm">' + esc(p.name) + '</span>';
       el.addEventListener('click', function () {
         Array.prototype.forEach.call(container.children, function (child) {
           child.classList.toggle('active', child === el);
@@ -1235,6 +1397,8 @@
     ContextMenu: ContextMenu,
     toast: toast,
     Lightbox: Lightbox,
+    VideoThumb: VideoThumb,
+    VIDEO_PLACEHOLDER: VIDEO_PLACEHOLDER,
     renderList: renderList,
     highlight: highlight,
     coordCount: coordCount,
