@@ -17,6 +17,8 @@ from PIL import ExifTags
 
 from .imaging import HEIF_AVAILABLE, open_image
 from .models import PhotoRecord
+from .scanner import VIDEO_EXTENSIONS
+from .video_meta import read_video_location
 
 log = logging.getLogger(__name__)
 
@@ -225,8 +227,22 @@ def read_photo(
     """把照片读成 PhotoRecord。
 
     EXIF 里没有 GPS 时，若给了 fallback 就用它代替坐标；两者都没有则返回 None。
+    视频走另一条解析路径：没有 GPS 直接返回 None（不进待确认，也不用 fallback 兜底）。
     """
     path = Path(path)
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        location = read_video_location(path)
+        if location is None:
+            return None
+        return PhotoRecord(
+            path=path,
+            lat=location.lat,
+            lon=location.lon,
+            altitude=location.altitude,
+            taken_at=location.taken_at or filename_timestamp(path),
+            kind="video",
+        )
+
     data = read_exif(path)
     if data.has_gps:
         lat, lon = data.lat, data.lon

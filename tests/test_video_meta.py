@@ -2,7 +2,9 @@
 
 from datetime import datetime
 
-from conftest import write_mov
+from conftest import write_gps_photo, write_mov
+from photonmap.exif_reader import read_photo
+from photonmap.scanner import MEDIA_EXTENSIONS, scan_directory
 from photonmap.video_meta import parse_iso6709, read_video_location
 
 
@@ -58,3 +60,29 @@ def test_read_video_location_bad_file_returns_none(tmp_path):
     path = tmp_path / "broken.mov"
     path.write_bytes(b"not a movie at all")
     assert read_video_location(path) is None
+
+
+def test_scan_default_excludes_video(tmp_path):
+    write_gps_photo(tmp_path / "a.jpg", 30.0, 120.0)
+    write_mov(tmp_path / "b.mov", 30.0, 120.0)
+    assert [p.name for p in scan_directory(tmp_path)] == ["a.jpg"]
+
+
+def test_scan_media_includes_video(tmp_path):
+    write_gps_photo(tmp_path / "a.jpg", 30.0, 120.0)
+    write_mov(tmp_path / "b.mov", 30.0, 120.0)
+    names = sorted(p.name for p in scan_directory(tmp_path, extensions=MEDIA_EXTENSIONS))
+    assert names == ["a.jpg", "b.mov"]
+
+
+def test_read_photo_video(tmp_path):
+    path = write_mov(tmp_path / "b.mov", 30.1234, 120.5678)
+    record = read_photo(path)
+    assert record is not None
+    assert record.kind == "video"
+    assert round(record.lat, 4) == 30.1234
+
+
+def test_read_photo_video_without_gps_is_skipped_even_with_fallback(tmp_path):
+    path = write_mov(tmp_path / "c.mov", 0, 0, with_location=False)
+    assert read_photo(path, fallback=(1.0, 2.0)) is None

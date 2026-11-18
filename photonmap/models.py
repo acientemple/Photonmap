@@ -40,6 +40,8 @@ class PhotoRecord:
     marker: Path | None = None
     # 坐标的来源：exif（相机 GPS）/ sidecar（人工标定）/ fallback（命令行兜底）
     source: str = "exif"
+    # "photo" 或 "video"：视频没有真正的缩略图，前端据此走截帧与播放
+    kind: str = "photo"
 
     @property
     def name(self) -> str:
