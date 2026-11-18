@@ -692,6 +692,9 @@ class PhotoLibrary:
                 prefix=ASSET_PREFIX,
             )
             row["key"] = name
+            # 照片所在文件夹：导入对话框拿它当默认目标目录，
+            # 让新照片落进这一簇本来就在的那个相册
+            row["folder"] = self._folder_label(record)
             # 大图由服务端按需转码，不落盘
             row["full"] = f"{ASSET_PREFIX}/full/{name}"
             row["original"] = f"api/original/{name}"
@@ -713,6 +716,7 @@ class PhotoLibrary:
             )
             row["key"] = name
             row["status"] = "pending"
+            row["folder"] = self._folder_label(record)
             row["full"] = f"{ASSET_PREFIX}/full/{name}"
             row["original"] = f"api/original/{name}"
             # 候选给的是 WGS-84，跟同一行的 lat/lon 一样要换算到库基准，

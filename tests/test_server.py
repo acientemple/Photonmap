@@ -1398,6 +1398,32 @@ def test_groups_expose_folder(photo_dir, tmp_path):
     assert "albums/trip" in folders
 
 
+def test_rows_include_folder(photo_dir, tmp_path):
+    """每行带上照片所在文件夹：导入对话框要拿它当默认目标目录。"""
+    album = photo_dir / "trip"
+    write_gps_photo(album / "IMG_1000.jpg", 31.3, 121.7, datetime(2024, 5, 4, 9, 0, 0))
+    write_timed_photo(album / "nogps.jpg", datetime(2024, 5, 4, 9, 5, 0))
+    library = _library(photo_dir, tmp_path)
+    library.refresh()
+
+    rows = {row["name"]: row for row in library.rows()["photos"]}
+    assert rows["IMG_1000.jpg"]["folder"] == "trip"
+    assert rows["IMG_0001.jpg"]["folder"] == ""
+    pending = {row["name"]: row for row in library.rows()["pending"]}
+    assert pending["nogps.jpg"]["folder"] == "trip"
+
+
+def test_rows_keep_folder_across_coord_systems(photo_dir, tmp_path):
+    """前端总是带 ?system= 取照片，换算基准时不能把 folder 弄丢。"""
+    album = photo_dir / "trip"
+    write_gps_photo(album / "IMG_1000.jpg", 31.3, 121.7, datetime(2024, 5, 4, 9, 0, 0))
+    library = _library(photo_dir, tmp_path)
+    library.refresh()
+
+    rows = {row["name"]: row for row in library.rows("gcj02")["photos"]}
+    assert rows["IMG_1000.jpg"]["folder"] == "trip"
+
+
 def test_rejects_dns_rebinding_host(photo_dir, tmp_path):
     """Host 不是本机地址时一律 403（防 DNS rebinding）。"""
     server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
