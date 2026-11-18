@@ -37,7 +37,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from . import coords
 from .exif_reader import filename_timestamp, read_exif, read_photo
 from .exporters.html_base import COORD_LABELS, TEMPLATE_DIR, photo_row
-from .fsutil import copy_with_retry, write_text_atomic
+from .fsutil import copy_with_retry, replace_with_retry, write_text_atomic
 from .geocode import Geocoder
 from .geo import prepare_timeline, suggest_sorted
 from .groups import build_groups, infer
@@ -849,14 +849,40 @@ class PhotoLibrary:
 
     def _thumb_url(self, record: PhotoRecord) -> str:
         """缩略图在页面上的 URL。"""
-        if not record.thumbnail:
+        return self._asset_url(record.thumbnail) if record.thumbnail else ""
+
+    def _asset_url(self, path: Path | None) -> str:
+        """把派生资源路径转成页面里的 URL（/files/...）。"""
+        if not path:
             return ""
         try:
-            relative = Path(record.thumbnail).relative_to(self.assets_dir.parent).as_posix()
+            relative = Path(path).relative_to(self.assets_dir.parent).as_posix()
         except ValueError:
-            return Path(record.thumbnail).as_posix()
+            return Path(path).as_posix()
         _, _, rest = relative.partition("/")
         return f"{ASSET_PREFIX}/{rest}" if rest else ""
+
+    def record_for(self, key: str) -> PhotoRecord | None:
+        with self._lock:
+            return self._records_by_key.get(key)
+
+    def set_video_thumb(self, key: str, thumb: Path, marker: Path) -> bool:
+        """前端截帧上传后更新内存里的缩略图；不动 version（避免触发分组重算）。"""
+        with self._lock:
+            record = self._records_by_key.get(key)
+            if record is None:
+                return False
+            updated = replace(record, thumbnail=thumb, marker=marker)
+            self._records_by_key[key] = updated
+            self._located_records = [
+                updated if item.path == updated.path else item
+                for item in self._located_records
+            ]
+            for row in self._rows:
+                if row.get("key") == key:
+                    row["thumb"] = self._asset_url(thumb)
+                    row["marker"] = self._asset_url(marker)
+            return True
 
 
 def _shift_candidate(candidate: dict, target: str, source: str = coords.WGS84) -> dict:
@@ -1134,6 +1160,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._handle_locate_batch()
             elif path == "/api/locate/clear":
                 self._handle_locate_clear()
+            elif path == "/api/thumb":
+                self._handle_thumb()
             elif path == "/api/photos/import":
                 self._handle_import()
             elif path == "/api/photos/trash":
@@ -1548,6 +1576,60 @@ class LiveHandler(BaseHTTPRequestHandler):
         if system not in coords.SYSTEMS:
             system = coords.WGS84
         return coords.convert(lat, lon, coords.WGS84, source=system)
+
+    def _handle_thumb(self) -> None:
+        """前端截取视频首帧后上传，缓存成缩略图与标记图。
+
+        只接受视频 key：这是给「Pillow 解不了视频帧」兜底的通路，
+        照片走服务端正常的缩略图生成，不该经由这里。
+        """
+        payload = self._read_json(max_bytes=4 * 1024 * 1024)
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+        key = payload.get("key")
+        if not isinstance(key, str) or not key:
+            self.send_error(400, "Bad Request")
+            return
+
+        library = self.server.library
+        record = library.record_for(key)
+        if record is None or record.kind != "video":
+            self.send_error(400, "Not a video")
+            return
+
+        try:
+            data = base64.b64decode(str(payload.get("data") or ""), validate=False)
+        except (binascii.Error, ValueError):
+            self.send_error(400, "Bad Request")
+            return
+        if not data.startswith(b"\xff\xd8\xff"):
+            self.send_error(400, "Not a JPEG")
+            return
+        if len(data) > 2 * 1024 * 1024:
+            self.send_error(413, "Payload Too Large")
+            return
+
+        thumbs = library.assets_dir / "thumbs"
+        markers = library.assets_dir / "markers"
+        thumbs.mkdir(parents=True, exist_ok=True)
+        markers.mkdir(parents=True, exist_ok=True)
+        thumb_path = thumbs / f"{key}.jpg"
+        marker_path = markers / f"{key}.jpg"
+        part = thumbs / f"{key}.part"
+        part.write_bytes(data)
+        replace_with_retry(part, thumb_path)
+        make_square_thumbnail(thumb_path, marker_path)
+        library.set_video_thumb(key, thumb_path, marker_path)
+        self._send_json(
+            {
+                "ok": True,
+                "thumb": library._asset_url(thumb_path),
+                "marker": library._asset_url(marker_path),
+            }
+        )
 
     def _handle_import(self) -> None:
         """把用户上传的图片落进照片目录，并按需写上坐标。

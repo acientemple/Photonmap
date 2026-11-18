@@ -2195,3 +2195,60 @@ def test_media_route_404_for_photo_key(tmp_path):
         photo = _get_json(base, "/api/photos")["photos"][0]
         status, _, _ = _raw_get(base, "/api/media/" + photo["key"])
         assert status == 404
+
+
+def _post_thumb(base, session, key, data):
+    return _post_json(base, "/api/thumb", {"session": session, "key": key, "data": data})
+
+
+def _video_root(tmp_path: Path) -> Path:
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    return root
+
+
+def test_thumb_upload_writes_cache_and_keeps_version(tmp_path):
+    root = _video_root(tmp_path)
+    with _running(root, tmp_path) as (server, base):
+        before = _get_json(base, "/api/photos")
+        video = next(p for p in before["photos"] if p["kind"] == "video")
+        with _post_thumb(base, before["session"], video["key"], _jpeg_b64()) as res:
+            body = json.loads(res.read().decode("utf-8"))
+        assert body["ok"]
+        after = _get_json(base, "/api/photos")
+        assert after["version"] == before["version"]
+        again = next(p for p in after["photos"] if p["key"] == video["key"])
+        assert again["thumb"].endswith(".jpg")
+        assert again["marker"].endswith(".jpg")
+
+
+def test_thumb_rejects_photo_key(tmp_path):
+    root = tmp_path / "media"
+    write_gps_photo(root / "a.jpg", 30.0, 120.0)
+    with _running(root, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        photo = next(p for p in data["photos"] if p["kind"] == "photo")
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_thumb(base, data["session"], photo["key"], _jpeg_b64())
+        assert excinfo.value.code == 400
+
+
+def test_thumb_rejects_bad_session(tmp_path):
+    root = _video_root(tmp_path)
+    with _running(root, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        video = next(p for p in data["photos"] if p["kind"] == "video")
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_thumb(base, "wrong", video["key"], _jpeg_b64())
+        assert excinfo.value.code == 409
+
+
+def test_thumb_rejects_non_jpeg(tmp_path):
+    root = _video_root(tmp_path)
+    with _running(root, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        video = next(p for p in data["photos"] if p["kind"] == "video")
+        bad = base64.b64encode(b"not a jpeg").decode("ascii")
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_thumb(base, data["session"], video["key"], bad)
+        assert excinfo.value.code == 400
