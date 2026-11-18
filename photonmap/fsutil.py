@@ -40,12 +40,22 @@ def copy_with_retry(
     dst: Path,
     attempts: int = DEFAULT_ATTEMPTS,
     delay: float = DEFAULT_DELAY,
+    preserve_mtime: bool = False,
 ) -> None:
-    """复制文件，遇到临时锁定就退避重试。"""
+    """复制文件，遇到临时锁定就退避重试。
+
+    preserve_mtime=True 时保留 mtime（回收站的移入/还原要用，
+    否则文件在资源管理器里的「修改日期」会变成被删的那天）。
+
+    默认不保留：locate.restore_backup() 依赖这个默认值——
+    还原原文件时若保留备份的旧 mtime，server._file_stamp() 有可能算出
+    与索引缓存相同的戳，轮询就会误判「文件没变」而跳过重新解析。
+    """
+    copy = shutil.copy2 if preserve_mtime else shutil.copyfile
     last: Exception | None = None
     for attempt in range(attempts):
         try:
-            shutil.copyfile(src, dst)
+            copy(src, dst)
             return
         except PermissionError as exc:
             last = exc
