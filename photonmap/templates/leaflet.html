@@ -119,7 +119,7 @@ const adapter = {
     const ll = map.containerPointToLatLng([x, y]);
     return { lat: ll.lat, lon: ll.lng };
   },
-  createMarker: function (lat, lon, photo, onClick, zIndexOffset) {
+  createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
     const icon = L.divIcon({
       className: 'pm-marker',
       html: '<img class="pm-marker-img" loading="lazy" decoding="async" src="' + PhotoMap.esc(photo.marker) + '" alt="" />',
@@ -130,6 +130,15 @@ const adapter = {
       icon: icon, riseOnHover: true, zIndexOffset: zIndexOffset || 0
     });
     marker.on('click', onClick);
+    /* Leaflet 的 marker 默认不把鼠标事件冒泡到 map（胶卷靠这条才不会被
+       「点地图收起」立刻关掉），所以容器上的原生 contextmenu 收不到标记上的右键。
+       抑制窗口只是跨引擎的兜底。 */
+    if (onContextMenu) {
+      marker.on('contextmenu', function (event) {
+        const original = event.originalEvent || {};
+        onContextMenu(original.clientX || 0, original.clientY || 0);
+      });
+    }
     marker.addTo(map);
     return marker;
   },
@@ -167,6 +176,86 @@ const adapter = {
 
 let currentCluster = null;
 
+/* ---------------------------------------------------------------- 右键菜单
+   只有 live 模式有写盘的通路：菜单画在 iframe 里（贴着鼠标，坐标天然准确），
+   动作一律 postToParent 交给壳页面执行——session 与一次性令牌只在那边。 */
+let suppressMapMenuUntil = 0;
+const menu = LIVE ? new PhotoMap.ContextMenu() : null;
+
+function copyCoord(lat, lon) {
+  const text = Number(lat).toFixed(6) + ', ' + Number(lon).toFixed(6);
+  /* clipboard 在非安全上下文里可能不存在，失败就把坐标直接显示出来 */
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(
+      function () { PhotoMap.toast('已复制坐标 ' + text); },
+      function () { PhotoMap.toast('坐标 ' + text); }
+    );
+  } else {
+    PhotoMap.toast('坐标 ' + text);
+  }
+}
+
+/* 一组照片的中心点：取中位数而不是均值，抗离群点
+   （实测有照片带着 -74.7° 的坏 EXIF，均值会被拖到南极） */
+function medianPoint(indices) {
+  const rows = indices.map(function (i) { return PHOTOS[i]; })
+    .filter(function (p) { return p && isFinite(p.lat) && isFinite(p.lon); });
+  if (!rows.length) return null;
+  function median(list) {
+    const sorted = list.slice().sort(function (a, b) { return a - b; });
+    const mid = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  return {
+    lat: median(rows.map(function (p) { return p.lat; })),
+    lon: median(rows.map(function (p) { return p.lon; }))
+  };
+}
+
+/* 单张照片的右键菜单。待确认的照片措辞不同：位置还没定，是「定位」不是「改位置」。 */
+function photoMenu(clientX, clientY, photo, pending) {
+  if (!menu || !photo || !photo.key) return;
+  suppressMapMenuUntil = Date.now() + 250;
+  const point = pending ? photo.candidate : photo;
+  menu.open(clientX, clientY, [
+    { label: pending ? '定位到这里…' : '改动位置', onSelect: function () {
+        postToParent({ type: 'photonmap:edit-location', key: photo.key });
+      } },
+    { label: '复制坐标',
+      disabled: !(point && isFinite(point.lat) && isFinite(point.lon)),
+      onSelect: function () { copyCoord(point.lat, point.lon); } },
+    { label: '删除照片', danger: true, onSelect: function () {
+        postToParent({ type: 'photonmap:trash-photos', keys: [photo.key] });
+      } }
+  ]);
+}
+
+if (LIVE) {
+  const container = document.getElementById('map');
+  /* 地图级右键用容器的原生 contextmenu + adapter.fromPixel()，不用 Leaflet 的
+     contextmenu 事件：fromPixel 本来就是聚类在用的契约项，三家地图行为一致，
+     省掉一层各家事件对象的差异。 */
+  container.addEventListener('contextmenu', function (event) {
+    event.preventDefault();
+    /* 标记上的右键已经处理过了（百度不保证不冒泡，靠这个窗口兜底） */
+    if (Date.now() < suppressMapMenuUntil) return;
+    const rect = container.getBoundingClientRect();
+    const point = adapter.fromPixel(event.clientX - rect.left, event.clientY - rect.top);
+    if (!point) return;
+    menu.open(event.clientX, event.clientY, [
+      { label: '在这里添加照片', onSelect: function () {
+          postToParent({
+            type: 'photonmap:add-photos',
+            lat: point.lat, lon: point.lon, system: currentSystem
+          });
+        } },
+      { label: '复制坐标', onSelect: function () { copyCoord(point.lat, point.lon); } }
+    ]);
+  });
+  /* 地图一动菜单就该收：跟着漂没有意义，坐标也不再是原来那一点 */
+  map.on('movestart zoomstart baselayerchange', function () { menu.close(); });
+}
+
 /* 就地改位置用的标记 */
 let editMarker = null;
 function removeEditMarker() {
@@ -182,13 +271,30 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
     lightbox.setPhotos(subset, at >= 0 ? at : 0);
   },
   onClose: function () { currentCluster = null; },
-  /* 胶卷多选后交给壳页面开「移动到…」浮层，只有 live 模式能写盘 */
-  canMove: LIVE,
+  /* 胶卷里改这个库的能力，只有 live 模式有写盘的通路 */
+  canEdit: LIVE,
   onMoveSelected: LIVE ? function (indices) {
     const keys = indices.map(function (i) { return PHOTOS[i] && PHOTOS[i].key; })
                         .filter(Boolean);
     if (!keys.length) return;
     postToParent({ type: 'photonmap:move-photos', keys: keys });
+  } : null,
+  /* 「+ 添加照片」：导入点用这一簇的中心，目标文件夹用这一簇照片所在的相册 */
+  onAddPhotos: LIVE ? function (indices) {
+    const point = medianPoint(indices);
+    if (!point) return;
+    const first = PHOTOS[indices[0]] || {};
+    postToParent({
+      type: 'photonmap:add-photos',
+      lat: point.lat, lon: point.lon, system: currentSystem,
+      folder: first.folder || ''
+    });
+  } : null,
+  onTrashSelected: LIVE ? function (indices) {
+    const keys = indices.map(function (i) { return PHOTOS[i] && PHOTOS[i].key; })
+                        .filter(Boolean);
+    if (!keys.length) return;
+    postToParent({ type: 'photonmap:trash-photos', keys: keys });
   } : null
 });
 
@@ -207,7 +313,10 @@ const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
     strip.open(group);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条，不直接写盘 */
-  onDrag: LIVE ? onPhotoDragged : null
+  onDrag: LIVE ? onPhotoDragged : null,
+  onMarkerContext: LIVE ? function (index, cx, cy) {
+    photoMenu(cx, cy, PHOTOS[index], false);
+  } : null
 });
 
 /* 待确认定位的照片：按候选位置显示一个带「?」角标的标记 */
@@ -216,7 +325,10 @@ const pendingView = new PhotoMap.PendingView(PENDING, adapter, {
     if (window.parent && window.parent !== window) {
       postToParent({ type: 'photonmap:pending-click', key: photo.key });
     }
-  }
+  },
+  onMarkerContext: LIVE ? function (index, cx, cy) {
+    photoMenu(cx, cy, PENDING[index], true);
+  } : null
 });
 
 function fitAll() {

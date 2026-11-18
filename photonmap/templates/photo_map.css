@@ -414,6 +414,28 @@
 .pm-menu-item.pm-menu-danger { color: #ff8f85; }
 .pm-menu-item.pm-menu-danger:hover:not(:disabled) { background: #4a211d; }
 
+/* 一句话的轻提示（复制坐标等）。放顶部中间：左下角是缩放控件、
+   右上角是图层控件、底部是胶卷与拖动确认条，只有这里是空的。 */
+.pm-toast {
+  position: fixed;
+  left: 50%;
+  top: 16px;
+  transform: translateX(-50%) translateY(-8px);
+  z-index: 950;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-family: system-ui, "Microsoft YaHei", sans-serif;
+  color: #e8eaed;
+  background: rgba(16, 20, 24, .96);
+  border: 1px solid #2f3740;
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .15s ease-out, transform .15s ease-out;
+}
+
+.pm-toast.pm-open { opacity: 1; transform: translateX(-50%) translateY(0); }
+
 /* 拖动标记后的确认条 */
 .pm-drag-bar {
   position: fixed;

@@ -861,6 +861,24 @@
     window.removeEventListener('scroll', this._onViewport, true);
   };
 
+  /* 一句话的轻提示：复制坐标这类操作需要反馈，但 alert() 会挡住地图 */
+  var toastTimer = null;
+  function toast(text) {
+    var el = document.querySelector('.pm-toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'pm-toast';
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.classList.add('pm-open');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.classList.remove('pm-open');
+      toastTimer = null;
+    }, 1400);
+  }
+
   function Lightbox(photos, options) {
     options = options || {};
     this.allPhotos = photos || [];
@@ -1215,6 +1233,7 @@
     PendingView: PendingView,
     Filmstrip: Filmstrip,
     ContextMenu: ContextMenu,
+    toast: toast,
     Lightbox: Lightbox,
     renderList: renderList,
     highlight: highlight,
