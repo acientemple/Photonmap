@@ -29,7 +29,7 @@ from uuid import uuid4
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from PIL import Image, ImageOps
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -297,6 +297,7 @@ def _record_to_json(record: PhotoRecord) -> dict:
         "altitude": finite_or_none(record.altitude),
         "taken_at": record.taken_at.isoformat() if record.taken_at else None,
         "source": record.source,
+        "kind": record.kind,
         "thumbnail": str(record.thumbnail) if record.thumbnail else None,
         "marker": str(record.marker) if record.marker else None,
     }
@@ -330,6 +331,7 @@ def _entry_from_json(raw) -> dict | None:
             thumbnail=Path(record_raw["thumbnail"]) if record_raw.get("thumbnail") else None,
             marker=Path(record_raw["marker"]) if record_raw.get("marker") else None,
             source=record_raw.get("source", "exif"),
+            kind=record_raw.get("kind", "photo"),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -588,6 +590,11 @@ class PhotoLibrary:
             exif = read_exif(path)
             return replace(record, source="exif" if exif.has_gps else "fallback"), None
 
+        # 视频没有 GPS 就彻底跳过：它本来也不该用 fallback 兜底，
+        # 更不能像照片那样进待确认队列
+        if path.suffix.lower() in VIDEO_EXTENSIONS:
+            return None, None
+
         if fallback is None:
             # 既没有坐标也没法推断 → 进入待确认队列
             exif = read_exif(path)
@@ -728,6 +735,10 @@ class PhotoLibrary:
             row["original"] = f"api/original/{name}"
             # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
             row["media"] = f"/api/media/{name}"
+            try:
+                row["size"] = record.path.stat().st_size
+            except OSError:
+                row["size"] = 0
             rows.append(row)
 
         # 已定位照片按时间排一次序，给所有待确认照片复用，
@@ -751,6 +762,10 @@ class PhotoLibrary:
             row["original"] = f"api/original/{name}"
             # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
             row["media"] = f"/api/media/{name}"
+            try:
+                row["size"] = record.path.stat().st_size
+            except OSError:
+                row["size"] = 0
             # 候选给的是 WGS-84，跟同一行的 lat/lon 一样要换算到库基准，
             # 否则照片坐标和候选坐标会落在两个基准上。
             row["candidates"] = [
@@ -904,6 +919,11 @@ class PhotoLibrary:
                 if row.get("key") == key:
                     row["thumb"] = self._asset_url(thumb)
                     row["marker"] = self._asset_url(marker)
+            # 索引缓存里的记录也要同步，否则下次 _rebuild 复用旧 entry，
+            # 缩略图又会从行里消失（文件还在，只是记录不知道）
+            entry = self._entries.get(str(updated.path))
+            if entry is not None:
+                entry["record"] = updated
             return True
 
 
@@ -2141,7 +2161,10 @@ class LiveHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Disposition", f'inline; filename="{source.name}"')
+        # 文件名可能是中文，而 send_header 只认 latin-1；用 RFC 5987 编码
+        self.send_header(
+            "Content-Disposition", f"inline; filename*=UTF-8''{quote(source.name)}"
+        )
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()

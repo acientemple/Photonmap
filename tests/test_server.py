@@ -2283,3 +2283,82 @@ def test_videos_excluded_from_groups(tmp_path):
             for key in group["members"] + group["located_members"] + group["pending_members"]
         }
         assert video_key not in members
+
+
+def test_record_json_roundtrip_keeps_kind(tmp_path):
+    from photonmap.models import PhotoRecord
+    from photonmap.server import _entry_from_json, _record_to_json
+
+    record = PhotoRecord(path=tmp_path / "clip.mov", lat=1.0, lon=2.0, kind="video")
+    raw = {
+        "name": "k",
+        "stamp": [1, 2.0, str(record.path)],
+        "pending": False,
+        "record": _record_to_json(record),
+    }
+    back = _entry_from_json(raw)
+    assert back is not None
+    assert back["record"].kind == "video"
+
+
+def test_video_kind_survives_index_restart(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    workdir = tmp_path / "work"
+    first = PhotoLibrary(root, workdir / "files")
+    first.refresh()
+    key = first.rows()["photos"][0]["key"]
+    for sub in ("thumbs", "markers"):
+        directory = workdir / "files" / sub
+        directory.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (16, 16), (10, 20, 30)).save(directory / f"{key}.jpg")
+    first.refresh()
+    second = PhotoLibrary(root, workdir / "files")
+    second.refresh()
+    assert second.rows()["photos"][0]["kind"] == "video"
+
+
+def test_media_route_handles_non_ascii_filename(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "视频.mov", 31.0, 121.0)
+    with _running(root, tmp_path) as (server, base):
+        video = _get_json(base, "/api/photos")["photos"][0]
+        status, headers, body = _raw_get(base, video["media"])
+        assert status == 200
+        assert headers.get("Content-Type") in ("video/quicktime", "video/mp4")
+
+
+def test_video_thumb_survives_directory_change(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    with _running(root, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        video = data["photos"][0]
+        _post_thumb(base, data["session"], video["key"], _jpeg_b64())
+        write_gps_photo(root / "b.jpg", 30.0, 120.0)
+        server.library.refresh()
+        again = next(
+            p for p in server.library.rows()["photos"] if p["key"] == video["key"]
+        )
+        assert again["thumb"].endswith(".jpg")
+
+
+def test_photo_row_has_size(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    with _running(root, tmp_path) as (server, base):
+        row = _get_json(base, "/api/photos")["photos"][0]
+        assert row["size"] > 0
+
+
+def test_no_gps_video_not_pending_even_with_stale_thumb(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 0, 0, with_location=False)
+    workdir = tmp_path / "work"
+    key = asset_key(root / "clip.mov")
+    for sub in ("thumbs", "markers"):
+        directory = workdir / "files" / sub
+        directory.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (16, 16), (5, 5, 5)).save(directory / f"{key}.jpg")
+    with _running(root, tmp_path) as (server, base):
+        assert _get_json(base, "/api/photos")["pending"] == []

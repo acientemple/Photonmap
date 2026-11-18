@@ -521,6 +521,8 @@ body.pm-hide-video-markers .pm-video-layer { display: none !important; }
   position: absolute;
   top: 84px;
   left: 10px;
+  right: auto;
+  bottom: auto;
   z-index: 1000;
   padding: 3px 7px;
   font-size: 11px;

@@ -220,6 +220,7 @@ hideVideosButton.type = 'button';
 hideVideosButton.className = 'pm-tool';
 hideVideosButton.textContent = '视频';
 hideVideosButton.title = '隐藏/显示地图上的视频标记';
+hideVideosButton.style.top = '118px';   // 排在「照片」按钮下面，不能叠在一起
 hideVideosButton.addEventListener('click', function () {
   videosHidden = !videosHidden;
   document.body.classList.toggle('pm-hide-video-markers', videosHidden);

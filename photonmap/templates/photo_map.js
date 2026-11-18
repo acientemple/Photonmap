@@ -981,8 +981,36 @@
       if (!p || p.kind !== 'video' || p.thumb) return;
       if (self.failed.indexOf(p.key) >= 0 || self.seen[p.key]) return;
       self.seen[p.key] = true;
-      self.queue.push(p);
+      self.watch(p);
     });
+  };
+
+  /* 只截视口附近的视频：几百个视频同时预载会把磁盘和网络打满 */
+  VideoThumb.prototype.watch = function (photo) {
+    var self = this;
+    var img = this.findThumb(photo.key);
+    if (!window.IntersectionObserver || !img) {
+      this.enqueue(photo);
+      return;
+    }
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        self.enqueue(photo);
+      });
+    }, { rootMargin: '200px' });
+    observer.observe(img);
+  };
+
+  VideoThumb.prototype.findThumb = function (key) {
+    var selector = 'img[data-pm-key="' +
+      (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]';
+    return document.querySelector(selector);
+  };
+
+  VideoThumb.prototype.enqueue = function (photo) {
+    this.queue.push(photo);
     this.pump();
   };
 

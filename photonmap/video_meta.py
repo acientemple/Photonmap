@@ -89,16 +89,22 @@ def _xyz_text(fp, start: int, end: int) -> str | None:
     return None
 
 
-def _collect_data_texts(fp, start: int, end: int) -> list[str]:
-    """递归收集容器里的 data 文本（用于 meta/ilst）。"""
+def _collect_data_texts(fp, start: int, end: int, depth: int = 0) -> list[str]:
+    """递归收集容器里的 data 文本（用于 meta/ilst）。
+
+    ilst 下面是「编号 item box」，盒子类型不是固定名字，所以对未知容器也向下
+    走一层。限制深度，免得构造出来的文件把解析器递归到爆栈。
+    """
     texts: list[str] = []
+    if depth > 4:
+        return texts
     for typ, inner_start, inner_end in _iter_boxes(fp, start, end):
         if typ == b"data":
             text = _data_text(fp, inner_start, inner_end)
             if text:
                 texts.append(text)
-        elif typ in (b"ilst", b"keys", b"udta"):
-            texts.extend(_collect_data_texts(fp, inner_start, inner_end))
+        else:
+            texts.extend(_collect_data_texts(fp, inner_start, inner_end, depth + 1))
     return texts
 
 
