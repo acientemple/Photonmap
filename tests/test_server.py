@@ -240,6 +240,16 @@ def _get_json(base: str, path: str) -> dict:
         return json.loads(res.read().decode("utf-8"))
 
 
+def _raw_get(base: str, path: str, headers: dict | None = None):
+    """发一个 GET，返回 (status, headers, body)，不因 4xx/5xx 抛异常。"""
+    request = urllib.request.Request(base + path, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request) as res:
+            return res.status, dict(res.headers), res.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
 def _open_token(base: str, key: str, session: str) -> str:
     """模拟用户打开确认浮层：服务端这时才发放一次性令牌。"""
     with _post_json(base, "/api/locate/open", {"key": key, "session": session}) as res:
@@ -2150,3 +2160,38 @@ def test_photo_row_has_kind(photo_dir):
 
     record = read_photo(next(Path(photo_dir).glob("*.jpg")))
     assert photo_row(record, Path(photo_dir))["kind"] == "photo"
+
+
+def test_media_route_streams_with_range(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    with _running(root, tmp_path) as (server, base):
+        video = _get_json(base, "/api/photos")["photos"][0]
+        status, headers, body = _raw_get(base, video["media"])
+        assert status == 200
+        assert headers["Accept-Ranges"] == "bytes"
+        assert headers["Content-Type"] in ("video/quicktime", "video/mp4")
+
+        status, headers, body = _raw_get(base, video["media"], {"Range": "bytes=0-9"})
+        assert status == 206
+        assert len(body) == 10
+        assert headers["Content-Range"].startswith("bytes 0-9/")
+
+
+def test_media_route_rejects_bad_range(tmp_path):
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0)
+    with _running(root, tmp_path) as (server, base):
+        video = _get_json(base, "/api/photos")["photos"][0]
+        status, headers, _ = _raw_get(base, video["media"], {"Range": "bytes=999999999-"})
+        assert status == 416
+        assert headers["Content-Range"].startswith("bytes */")
+
+
+def test_media_route_404_for_photo_key(tmp_path):
+    root = tmp_path / "media"
+    write_gps_photo(root / "a.jpg", 30.0, 120.0)
+    with _running(root, tmp_path) as (server, base):
+        photo = _get_json(base, "/api/photos")["photos"][0]
+        status, _, _ = _raw_get(base, "/api/media/" + photo["key"])
+        assert status == 404

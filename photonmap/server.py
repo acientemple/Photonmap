@@ -1106,6 +1106,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._send_full(path[len("/files/full/"):])
             elif path.startswith("/files/"):
                 self._send_file(path[len("/files/"):])
+            elif path.startswith("/api/media/"):
+                self._send_media(path[len("/api/media/"):])
             elif path.startswith("/api/original/"):
                 self._send_original(path[len("/api/original/"):])
             else:
@@ -1993,6 +1995,86 @@ class LiveHandler(BaseHTTPRequestHandler):
             cached = encode_full_image(source)
             self.server.full_cache.put(name, cached)
         self._send_bytes(cached, MIME_TYPES[".jpg"])
+
+    def _send_media(self, name: str) -> None:
+        """给 <video> 用的视频流：支持 Range、按块写出，绝不整读进内存。"""
+        source = self.server.library.source_of(name)
+        if source is None or not source.is_file():
+            self.send_error(404, "Not Found")
+            return
+        mime = {
+            ".mov": "video/quicktime",
+            ".mp4": "video/mp4",
+            ".m4v": "video/mp4",
+        }.get(source.suffix.lower())
+        if mime is None:
+            self.send_error(404, "Not Found")
+            return
+
+        size = source.stat().st_size
+        start, end = 0, size - 1
+        partial = False
+        range_header = self.headers.get("Range")
+        if range_header:
+            parsed = self._parse_range(range_header, size)
+            if parsed is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = parsed
+            partial = True
+
+        length = end - start + 1
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Disposition", f'inline; filename="{source.name}"')
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+
+        with source.open("rb") as fp:
+            fp.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fp.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    @staticmethod
+    def _parse_range(header: str, size: int) -> tuple[int, int] | None:
+        """解析 `bytes=a-b` / `bytes=a-` / `bytes=-n`；不支持多段与非法值。"""
+        if not header.startswith("bytes="):
+            return None
+        spec = header[len("bytes="):].strip()
+        if "," in spec:
+            return None
+        if "-" not in spec:
+            return None
+        start_text, end_text = spec.split("-", 1)
+        try:
+            if start_text:
+                start = int(start_text)
+                end = int(end_text) if end_text else size - 1
+            else:
+                if not end_text:
+                    return None
+                suffix = int(end_text)
+                if suffix <= 0:
+                    return None
+                start = max(0, size - suffix)
+                end = size - 1
+        except ValueError:
+            return None
+        if start < 0 or start >= size or start > end:
+            return None
+        return start, min(end, size - 1)
 
     def _send_original(self, name: str) -> None:
         source = self.server.library.source_of(name)
