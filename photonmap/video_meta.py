@@ -1,0 +1,186 @@
+"""从 MOV/MP4 里读地理坐标与拍摄时间，只用标准库。
+
+只按 box 的 size 跳读，绝不读 `mdat`（视频正文可能上 GB）：
+
+- GPS 常见位置：`moov/udta/©xyz`，值是一个 ISO 6709 字符串；
+- iOS 还会写在 `moov/meta/ilst` 的 `com.apple.quicktime.location.ISO6709`；
+- 拍摄时间取 `moov/mvhd` 的 creation_time（1904 纪元）。
+"""
+
+from __future__ import annotations
+
+import re
+import struct
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+# 1904-01-01 到 1970-01-01 之间的秒数
+_QT_EPOCH_OFFSET = 2082844800
+
+# ±DD.DDDD±DDD.DDDD[±AAA.AAA]/  —— 纬度在前、经度在后、海拔可选
+_ISO6709_RE = re.compile(
+    r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)(?:([+-]\d+(?:\.\d+)?))?/?$"
+)
+
+
+@dataclass(frozen=True)
+class VideoLocation:
+    lat: float
+    lon: float
+    altitude: float | None = None
+    taken_at: datetime | None = None
+
+
+def parse_iso6709(text: str) -> tuple[float, float, float | None] | None:
+    """解析 ISO 6709 坐标串；格式不对或超出范围返回 None。"""
+    if not text:
+        return None
+    match = _ISO6709_RE.match(text.strip())
+    if not match:
+        return None
+    lat = float(match.group(1))
+    lon = float(match.group(2))
+    altitude = float(match.group(3)) if match.group(3) else None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    return lat, lon, altitude
+
+
+def _iter_boxes(fp, start: int, end: int):
+    """逐个产出 (type, payload_start, payload_end)，按 size 跳过不关心的内容。"""
+    pos = start
+    while pos + 8 <= end:
+        fp.seek(pos)
+        header = fp.read(8)
+        if len(header) < 8:
+            return
+        size, typ = struct.unpack(">I4s", header)
+        header_len = 8
+        if size == 1:
+            large = fp.read(8)
+            if len(large) < 8:
+                return
+            size = struct.unpack(">Q", large)[0]
+            header_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < header_len or pos + size > end:
+            return
+        yield typ, pos + header_len, pos + size
+        pos += size
+
+
+def _data_text(fp, start: int, end: int) -> str | None:
+    """从一个 data box 的 payload 里取字符串（前 8 字节是类型标志与 locale）。"""
+    length = end - start
+    if length <= 8 or length > 4096:
+        return None
+    fp.seek(start + 8)
+    raw = fp.read(length - 8)
+    return raw.decode("utf-8", "ignore").strip("\x00")
+
+
+def _xyz_text(fp, start: int, end: int) -> str | None:
+    """`©xyz` 的 payload 是一个 data box。"""
+    for typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+        if typ == b"data":
+            return _data_text(fp, inner_start, inner_end)
+    return None
+
+
+def _collect_data_texts(fp, start: int, end: int) -> list[str]:
+    """递归收集容器里的 data 文本（用于 meta/ilst）。"""
+    texts: list[str] = []
+    for typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+        if typ == b"data":
+            text = _data_text(fp, inner_start, inner_end)
+            if text:
+                texts.append(text)
+        elif typ in (b"ilst", b"keys", b"udta"):
+            texts.extend(_collect_data_texts(fp, inner_start, inner_end))
+    return texts
+
+
+def _search_udta(fp, start: int, end: int) -> str | None:
+    for typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+        if typ == b"\xa9xyz":
+            text = _xyz_text(fp, inner_start, inner_end)
+            if text:
+                return text
+    return None
+
+
+def _search_meta(fp, start: int, end: int) -> str | None:
+    """meta 是 FullBox，子 box 从 4 字节 version/flags 之后开始。"""
+    for typ, inner_start, inner_end in _iter_boxes(fp, start + 4, end):
+        if typ in (b"ilst", b"keys"):
+            for text in _collect_data_texts(fp, inner_start, inner_end):
+                if parse_iso6709(text):
+                    return text
+    return None
+
+
+def _read_creation_time(fp, start: int, end: int) -> datetime | None:
+    fp.seek(start)
+    version_flags = fp.read(4)
+    if len(version_flags) < 4:
+        return None
+    if version_flags[0] == 1:
+        raw = fp.read(8)
+        if len(raw) < 8:
+            return None
+        value = struct.unpack(">Q", raw)[0]
+    else:
+        raw = fp.read(4)
+        if len(raw) < 4:
+            return None
+        value = struct.unpack(">I", raw)[0]
+    # 0 与 1904 纪元本身都表示「没有时间」
+    unix = value - _QT_EPOCH_OFFSET
+    if unix <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(unix)  # 转成本地 naive 时间，与 EXIF 对齐
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _scan(path: Path) -> tuple[str | None, datetime | None]:
+    size = path.stat().st_size
+    with path.open("rb") as fp:
+        for typ, start, end in _iter_boxes(fp, 0, size):
+            if typ != b"moov":
+                continue
+            coords: str | None = None
+            created: datetime | None = None
+            for inner_typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+                if inner_typ == b"mvhd":
+                    created = _read_creation_time(fp, inner_start, inner_end)
+                elif inner_typ == b"udta":
+                    text = _search_udta(fp, inner_start, inner_end)
+                    if text:
+                        coords = text
+                elif inner_typ == b"meta":
+                    if coords is None:
+                        text = _search_meta(fp, inner_start, inner_end)
+                        if text:
+                            coords = text
+            return coords, created
+    return None, None
+
+
+def read_video_location(path: Path) -> VideoLocation | None:
+    """读视频的坐标与拍摄时间；读不出来返回 None，从不抛异常。"""
+    path = Path(path)
+    try:
+        coords, created = _scan(path)
+    except (OSError, struct.error, ValueError):
+        return None
+    if not coords:
+        return None
+    parsed = parse_iso6709(coords)
+    if not parsed:
+        return None
+    lat, lon, altitude = parsed
+    return VideoLocation(lat=lat, lon=lon, altitude=altitude, taken_at=created)

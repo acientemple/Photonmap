@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from datetime import datetime
 from pathlib import Path
 
@@ -67,6 +68,56 @@ def write_timed_photo(
         "Exif": {piexif.ExifIFD.DateTimeOriginal: stamp.encode()},
     }
     img.save(path, exif=piexif.dump(exif))
+    return path
+
+
+def _qt_box(typ: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + typ + payload
+
+
+def write_mov(
+    path: Path,
+    lat: float,
+    lon: float,
+    taken_at: datetime | None = None,
+    altitude: float | None = None,
+    with_location: bool = True,
+    extra_mdat_bytes: int = 0,
+    mdat_64bit: bool = False,
+) -> Path:
+    """写一个最小的 MOV：ftyp + moov(mvhd + udta/©xyz)，可选大 mdat。
+
+    构造的是足以让解析器工作的最小结构，不是可播放的真实视频。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    parts = []
+    if taken_at is not None:
+        creation = int(taken_at.timestamp()) + 2082844800  # 1904 纪元
+        parts.append(_qt_box(b"mvhd", b"\x00\x00\x00\x00" + struct.pack(">I", creation)))
+    if with_location:
+        iso = f"{lat:+.4f}{lon:+.4f}"
+        if altitude is not None:
+            iso += f"{altitude:+.3f}"
+        iso += "/"
+        data = _qt_box(
+            b"data", b"\x00\x00\x00\x01" + b"\x00\x00\x00\x00" + iso.encode("ascii")
+        )
+        parts.append(_qt_box(b"udta", _qt_box(b"\xa9xyz", data)))
+    moov = _qt_box(b"moov", b"".join(parts))
+
+    blob = _qt_box(b"ftyp", b"qt  \x00\x00\x00\x00") + moov
+    if extra_mdat_bytes:
+        if mdat_64bit:
+            blob += (
+                struct.pack(">I", 1)
+                + b"mdat"
+                + struct.pack(">Q", 16 + extra_mdat_bytes)
+                + b"\x00" * extra_mdat_bytes
+            )
+        else:
+            blob += _qt_box(b"mdat", b"\x00" * extra_mdat_bytes)
+    path.write_bytes(blob)
     return path
 
 

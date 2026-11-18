@@ -1,0 +1,60 @@
+"""视频元数据解析：ISO 6709 坐标与 QuickTime box 遍历。"""
+
+from datetime import datetime
+
+from conftest import write_mov
+from photonmap.video_meta import parse_iso6709, read_video_location
+
+
+def test_parse_iso6709_basic():
+    assert parse_iso6709("+30.1234+120.5678/") == (30.1234, 120.5678, None)
+
+
+def test_parse_iso6709_with_altitude():
+    lat, lon, alt = parse_iso6709("+30.1234+120.5678+005.000/")
+    assert round(lat, 4) == 30.1234
+    assert round(lon, 4) == 120.5678
+    assert round(alt, 3) == 5.0
+
+
+def test_parse_iso6709_rejects_garbage():
+    assert parse_iso6709("not a location") is None
+    assert parse_iso6709("+999.0+120.0/") is None
+
+
+def test_read_video_location_from_xyz(tmp_path):
+    path = write_mov(
+        tmp_path / "a.mov", 30.1234, 120.5678, taken_at=datetime(2024, 5, 1, 12, 0, 0)
+    )
+    loc = read_video_location(path)
+    assert loc is not None
+    assert round(loc.lat, 4) == 30.1234
+    assert round(loc.lon, 4) == 120.5678
+    assert loc.taken_at is not None
+
+
+def test_read_video_location_none_when_no_coords(tmp_path):
+    path = write_mov(tmp_path / "b.mov", 0, 0, with_location=False)
+    assert read_video_location(path) is None
+
+
+def test_read_video_location_skips_huge_mdat(tmp_path):
+    path = write_mov(
+        tmp_path / "c.mov", 30.1234, 120.5678, extra_mdat_bytes=2_000_000
+    )
+    loc = read_video_location(path)
+    assert loc is not None and round(loc.lat, 4) == 30.1234
+
+
+def test_read_video_location_handles_64bit_box_size(tmp_path):
+    path = write_mov(
+        tmp_path / "d.mov", 30.1234, 120.5678, extra_mdat_bytes=1024, mdat_64bit=True
+    )
+    loc = read_video_location(path)
+    assert loc is not None and round(loc.lat, 4) == 30.1234
+
+
+def test_read_video_location_bad_file_returns_none(tmp_path):
+    path = tmp_path / "broken.mov"
+    path.write_bytes(b"not a movie at all")
+    assert read_video_location(path) is None
