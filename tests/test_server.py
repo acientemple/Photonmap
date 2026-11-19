@@ -2152,7 +2152,7 @@ def test_video_appears_as_located_without_thumb(tmp_path):
         video = next(p for p in payload["photos"] if p["name"] == "clip.mov")
         assert video["kind"] == "video"
         assert video["thumb"] == ""
-        assert video["media"] == "/api/media/" + video["key"]
+        assert video["media"] == "/api/transcode/" + video["key"]
 
 
 def test_photo_row_has_kind(photo_dir):
@@ -2167,12 +2167,14 @@ def test_media_route_streams_with_range(tmp_path):
     write_mov(root / "clip.mov", 31.0, 121.0)
     with _running(root, tmp_path) as (server, base):
         video = _get_json(base, "/api/photos")["photos"][0]
-        status, headers, body = _raw_get(base, video["media"])
+        status, headers, body = _raw_get(base, "/api/media/" + video["key"])
         assert status == 200
         assert headers["Accept-Ranges"] == "bytes"
         assert headers["Content-Type"] in ("video/quicktime", "video/mp4")
 
-        status, headers, body = _raw_get(base, video["media"], {"Range": "bytes=0-9"})
+        status, headers, body = _raw_get(
+            base, "/api/media/" + video["key"], {"Range": "bytes=0-9"}
+        )
         assert status == 206
         assert len(body) == 10
         assert headers["Content-Range"].startswith("bytes 0-9/")
@@ -2183,7 +2185,9 @@ def test_media_route_rejects_bad_range(tmp_path):
     write_mov(root / "clip.mov", 31.0, 121.0)
     with _running(root, tmp_path) as (server, base):
         video = _get_json(base, "/api/photos")["photos"][0]
-        status, headers, _ = _raw_get(base, video["media"], {"Range": "bytes=999999999-"})
+        status, headers, _ = _raw_get(
+            base, "/api/media/" + video["key"], {"Range": "bytes=999999999-"}
+        )
         assert status == 416
         assert headers["Content-Range"].startswith("bytes */")
 
@@ -2323,7 +2327,7 @@ def test_media_route_handles_non_ascii_filename(tmp_path):
     write_mov(root / "视频.mov", 31.0, 121.0)
     with _running(root, tmp_path) as (server, base):
         video = _get_json(base, "/api/photos")["photos"][0]
-        status, headers, body = _raw_get(base, video["media"])
+        status, headers, body = _raw_get(base, "/api/media/" + video["key"])
         assert status == 200
         assert headers.get("Content-Type") in ("video/quicktime", "video/mp4")
 
@@ -2387,3 +2391,41 @@ def test_video_thumbnail_generated_by_ffmpeg(tmp_path):
     library.refresh()
     row = next(p for p in library.rows()["photos"] if p["name"] == "v.mp4")
     assert row["thumb"].endswith(".jpg")
+
+
+def test_transcode_route_serves_h264_directly(tmp_path):
+    import subprocess
+
+    from photonmap.ffmpeg_tools import get_ffmpeg
+
+    ffmpeg = get_ffmpeg()
+    if not ffmpeg:
+        pytest.skip("no ffmpeg")
+    root = tmp_path / "media"
+    root.mkdir()
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+            "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(root / "v.mp4"),
+        ],
+        check=True, timeout=120, capture_output=True,
+    )
+    write_sidecar(root / "v.mp4", 30.0, 120.0)
+    with _running(root, tmp_path) as (server, base):
+        video = _get_json(base, "/api/photos")["photos"][0]
+        assert video["media"].startswith("/api/transcode/")
+        status, headers, body = _raw_get(base, video["media"])
+        assert status == 200
+        assert headers.get("Content-Type") in ("video/mp4", "video/quicktime")
+        transcoded = tmp_path / "work" / "files" / "transcoded"
+        assert not transcoded.exists() or not list(transcoded.iterdir())
+
+
+def test_transcode_route_503_when_ffmpeg_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr("photonmap.ffmpeg_tools.get_ffmpeg", lambda: None)
+    root = tmp_path / "media"
+    write_mov(root / "clip.mov", 31.0, 121.0, codec=b"hvc1")
+    with _running(root, tmp_path) as (server, base):
+        video = _get_json(base, "/api/photos")["photos"][0]
+        status, _, _ = _raw_get(base, video["media"])
+        assert status == 503

@@ -37,7 +37,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from . import coords
 from .exif_reader import filename_timestamp, read_exif, read_photo
 from .exporters.html_base import COORD_LABELS, TEMPLATE_DIR, photo_row
-from .ffmpeg_tools import extract_frame
+from .ffmpeg_tools import extract_frame, transcode_h264
 from .fsutil import copy_with_retry, replace_with_retry, write_text_atomic
 from .geocode import Geocoder
 from .geo import prepare_timeline, suggest_sorted
@@ -54,7 +54,7 @@ from .locate import (
 )
 from .models import PhotoRecord, finite_or_none
 from .scanner import MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, scan_directory
-from .video_meta import read_video_location
+from .video_meta import read_video_location, video_codec
 from .thumbnail import make_square_thumbnail, make_thumbnail, safe_stem
 from .trash import TrashStore
 
@@ -737,7 +737,7 @@ class PhotoLibrary:
             row["full"] = f"{ASSET_PREFIX}/full/{name}"
             row["original"] = f"api/original/{name}"
             # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
-            row["media"] = f"/api/media/{name}"
+            row["media"] = f"/api/transcode/{name}"
             try:
                 row["size"] = record.path.stat().st_size
             except OSError:
@@ -764,7 +764,7 @@ class PhotoLibrary:
             row["full"] = f"{ASSET_PREFIX}/full/{name}"
             row["original"] = f"api/original/{name}"
             # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
-            row["media"] = f"/api/media/{name}"
+            row["media"] = f"/api/transcode/{name}"
             try:
                 row["size"] = record.path.stat().st_size
             except OSError:
@@ -928,6 +928,17 @@ class PhotoLibrary:
             if entry is not None:
                 entry["record"] = updated
             return True
+
+
+_VIDEO_MIME = {
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+}
+
+
+def _video_mime(path: Path) -> str | None:
+    return _VIDEO_MIME.get(path.suffix.lower())
 
 
 def _shift_candidate(candidate: dict, target: str, source: str = coords.WGS84) -> dict:
@@ -1177,6 +1188,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._send_full(path[len("/files/full/"):])
             elif path.startswith("/files/"):
                 self._send_file(path[len("/files/"):])
+            elif path.startswith("/api/transcode/"):
+                self._send_transcode(path[len("/api/transcode/"):])
             elif path.startswith("/api/media/"):
                 self._send_media(path[len("/api/media/"):])
             elif path.startswith("/api/original/"):
@@ -2129,20 +2142,44 @@ class LiveHandler(BaseHTTPRequestHandler):
         self._send_bytes(cached, MIME_TYPES[".jpg"])
 
     def _send_media(self, name: str) -> None:
-        """给 <video> 用的视频流：支持 Range、按块写出，绝不整读进内存。"""
+        """给 <video> 用的原始视频流：支持 Range、按块写出，绝不整读进内存。"""
         source = self.server.library.source_of(name)
         if source is None or not source.is_file():
             self.send_error(404, "Not Found")
             return
-        mime = {
-            ".mov": "video/quicktime",
-            ".mp4": "video/mp4",
-            ".m4v": "video/mp4",
-        }.get(source.suffix.lower())
+        mime = _video_mime(source)
         if mime is None:
             self.send_error(404, "Not Found")
             return
+        self._stream_file(source, mime)
 
+    def _send_transcode(self, name: str) -> None:
+        """播放用：H.264 直接流式原文件；其它编码按需转码成 H.264 后缓存播放。"""
+        source = self.server.library.source_of(name)
+        if source is None or not source.is_file():
+            self.send_error(404, "Not Found")
+            return
+        mime = _video_mime(source)
+        if mime is None:
+            self.send_error(404, "Not Found")
+            return
+        codec = video_codec(source)
+        if codec in ("avc1", "mp4v"):
+            self._stream_file(source, mime)
+            return
+        library = self.server.library
+        cached = library.assets_dir / "transcoded" / f"{name}.mp4"
+        if not cached.exists():
+            with self.server.transcode_lock(name):
+                if not cached.exists():
+                    cached.parent.mkdir(parents=True, exist_ok=True)
+                    if not transcode_h264(source, cached):
+                        self.send_error(503, "Transcode Failed")
+                        return
+        self._stream_file(cached, "video/mp4")
+
+    def _stream_file(self, source: Path, mime: str) -> None:
+        """按 Range 流式发送一个文件。"""
         size = source.stat().st_size
         start, end = 0, size - 1
         partial = False
@@ -2295,6 +2332,17 @@ class LiveServer(ThreadingHTTPServer):
         # 回收站属于工作目录、不属于某一组照片目录，所以 switch_roots 不动它
         # （assets_dir 就是 <workdir>/files，与 PhotoLibrary._index_file 同一套推法）
         self.trash = TrashStore(Path(assets_dir).parent)
+        # 转码缓存：同一个视频的并发请求只让一个真正转码，其余等它
+        self._transcode_locks: dict[str, threading.Lock] = {}
+        self._transcode_guard = threading.Lock()
+
+    def transcode_lock(self, name: str) -> threading.Lock:
+        with self._transcode_guard:
+            lock = self._transcode_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._transcode_locks[name] = lock
+            return lock
 
     def switch_roots(self, roots: list[Path]) -> None:
         """换一组照片目录：重建库，端口和页面都不用变。"""
