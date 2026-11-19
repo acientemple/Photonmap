@@ -173,21 +173,21 @@ ENGINES = {
         "tiles": None,
     },
     "google": {
-        "label": "Google Maps",
+        "label": "Google",
         "template": "leaflet.html",
         "coord_system": "gcj02",
         "option": None,  # 走官方瓦片，不需要密钥
         "tiles": GOOGLE_TILES,
     },
     "amap": {
-        "label": "高德地图",
+        "label": "高德",
         "template": "leaflet.html",
         "coord_system": "gcj02",
         "option": None,  # 走公开瓦片，不需要密钥
         "tiles": AMAP_TILES,
     },
     "baidu": {
-        "label": "百度地图",
+        "label": "百度",
         "template": "baidu_maps.html",
         "coord_system": "bd09",
         "option": "ak",
