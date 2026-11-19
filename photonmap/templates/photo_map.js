@@ -1254,6 +1254,7 @@
       this.video.hidden = false;
       this.video.src = p.media || '';
       this.watchVideoSize();
+      this.tryPlay();
     } else {
       this.img.hidden = false;
       this.img.src = p.full || p.thumb || '';
@@ -1333,6 +1334,15 @@
     this.videoError.hidden = true;
   };
 
+  /* 打开视频（或 livp 的 LIVE）后直接播，不用再点播放键。
+     浏览器可能因自动播放策略拒绝（非用户手势时），忽略即可，用户仍可手动点。 */
+  Lightbox.prototype.tryPlay = function () {
+    var video = this.video;
+    if (!video) return;
+    var result = video.play();
+    if (result && result.catch) result.catch(function () {});
+  };
+
   /* livp：在灯箱里切换到内嵌视频；关掉灯箱再打开会回到静态图 */
   Lightbox.prototype.playLivp = function () {
     var p = this.photos[this.index];
@@ -1343,6 +1353,7 @@
     this.video.hidden = false;
     this.video.src = p.livp_media;
     this.watchVideoSize();
+    this.tryPlay();
   };
 
   Lightbox.prototype.showVideoError = function () {    var p = this.photos[this.index];
