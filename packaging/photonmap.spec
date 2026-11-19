@@ -6,13 +6,16 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 ROOT = Path(SPECPATH).parent
 
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "photonmap" / "templates"), "photonmap/templates")],
-    hiddenimports=["piexif", "pillow_heif"],
+    datas=[(str(ROOT / "photonmap" / "templates"), "photonmap/templates")]
+    + collect_data_files("imageio_ffmpeg"),
+    hiddenimports=["piexif", "pillow_heif", "imageio_ffmpeg"],
     excludes=["anthropic", "pytest", "_pytest"],
 )
 
