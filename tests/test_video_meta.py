@@ -94,6 +94,21 @@ def test_video_codec_none_when_absent(tmp_path):
     assert video_codec(write_mov(tmp_path / "c.mov", 1, 2)) is None
 
 
+def test_video_dimensions(tmp_path):
+    from photonmap.video_meta import video_dimensions
+
+    path = write_mov(
+        tmp_path / "dim.mov", 1, 2, codec=b"avc1", width=3840, height=2160
+    )
+    assert video_dimensions(path) == (3840, 2160)
+
+
+def test_video_dimensions_none_without_video(tmp_path):
+    from photonmap.video_meta import video_dimensions
+
+    assert video_dimensions(write_mov(tmp_path / "nodim.mov", 1, 2)) is None
+
+
 def test_video_filename_time_overrides_container(tmp_path):
     """转存后的容器时间可能被改错，时间格式的文件名优先。"""
     path = write_mov(

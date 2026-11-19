@@ -54,7 +54,7 @@ from .locate import (
 )
 from .models import PhotoRecord, finite_or_none
 from .scanner import MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, scan_directory
-from .video_meta import read_video_location, video_codec
+from .video_meta import read_video_location, video_codec, video_dimensions
 from .thumbnail import make_square_thumbnail, make_thumbnail, safe_stem
 from .trash import TrashStore
 
@@ -2170,7 +2170,9 @@ class LiveHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Not Found")
             return
         codec = video_codec(source)
-        if codec in ("avc1", "mp4v"):
+        dims = video_dimensions(source)
+        too_large = dims is not None and max(dims) > 1920
+        if codec in ("avc1", "mp4v") and not too_large:
             self._stream_file(source, mime)
             return
         library = self.server.library

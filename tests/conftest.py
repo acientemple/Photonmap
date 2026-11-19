@@ -84,6 +84,8 @@ def _mov_bytes(
     via_meta: bool = False,
     meta_fullbox: bool = False,
     codec: bytes | None = None,
+    width: int = 0,
+    height: int = 0,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
 ) -> bytes:
@@ -110,7 +112,11 @@ def _mov_bytes(
             parts.append(_qt_box(b"udta", _qt_box(b"\xa9xyz", data)))
     if codec is not None:
         # 最小 stsd：FullBox(4) + entry_count(4) + 一个样本描述（type 即编码）
-        entry = _qt_box(codec, b"\x00" * 8)
+        # VisualSampleEntry 的 width/height 在 payload 偏移 24/26
+        entry_payload = (
+            b"\x00" * 24 + struct.pack(">HH", width or 0, height or 0) + b"\x00" * 4
+        )
+        entry = _qt_box(codec, entry_payload)
         stsd = _qt_box(b"stsd", b"\x00\x00\x00\x00" + struct.pack(">I", 1) + entry)
         stbl = _qt_box(b"stbl", stsd)
         minf = _qt_box(b"minf", stbl)
@@ -142,6 +148,8 @@ def write_mov(
     via_meta: bool = False,
     meta_fullbox: bool = False,
     codec: bytes | None = None,
+    width: int = 0,
+    height: int = 0,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
 ) -> Path:
@@ -151,7 +159,7 @@ def write_mov(
         _mov_bytes(
             lat, lon, taken_at=taken_at, altitude=altitude,
             with_location=with_location, via_meta=via_meta,
-            meta_fullbox=meta_fullbox, codec=codec,
+            meta_fullbox=meta_fullbox, codec=codec, width=width, height=height,
             extra_mdat_bytes=extra_mdat_bytes, mdat_64bit=mdat_64bit,
         )
     )

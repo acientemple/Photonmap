@@ -106,7 +106,11 @@ def transcode_h264(src: Path, dst: Path) -> bool:
     part = _part_name(dst)
     ok = _run(
         [
-            "-y", "-i", str(src), "-c:v", "libx264", "-preset", "veryfast",
+            "-y", "-i", str(src),
+            # 缩到 1920x1920 以内：4K 高码率视频浏览器解不动，降分辨率才播得起来
+            "-vf",
+            "scale=w=min(iw\\,1920):h=min(ih\\,1920):force_original_aspect_ratio=decrease",
+            "-c:v", "libx264", "-preset", "veryfast",
             "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac",
             "-movflags", "+faststart", str(part),
         ],

@@ -2431,6 +2431,25 @@ def test_transcode_route_503_when_ffmpeg_missing(tmp_path, monkeypatch):
         assert status == 503
 
 
+def test_transcode_route_transcodes_large_avc1(tmp_path, monkeypatch):
+    root = tmp_path / "media"
+    write_mov(root / "big.mov", 31.0, 121.0, codec=b"avc1", width=3840, height=2160)
+    calls = []
+
+    def fake_transcode(src, dst):
+        calls.append(src)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"\x00\x00\x00\x08mdat")
+        return True
+
+    monkeypatch.setattr("photonmap.server.transcode_h264", fake_transcode)
+    with _running(root, tmp_path) as (server, base):
+        video = _get_json(base, "/api/photos")["photos"][0]
+        status, _headers, _body = _raw_get(base, video["media"])
+        assert status == 200
+        assert calls, "4K 的 avc1 也应该走转码"
+
+
 def test_livp_row_and_video_route(tmp_path):
     root = tmp_path / "media"
     write_livp(root / "live.livp", 30.0, 120.0)
