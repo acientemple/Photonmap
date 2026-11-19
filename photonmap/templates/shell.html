@@ -54,6 +54,9 @@
                      background: #1d4e86; border: 1px solid #6ea8fe; color: #fff; border-radius: 4px;
                      cursor: pointer; }
   #settings .hint { font-size: 11px; color: #6ea8fe; margin-top: 8px; line-height: 1.5; }
+  #settings .check { display: flex; align-items: flex-start; gap: 6px; margin: 12px 0;
+                     font-size: 12px; color: #c3c9d0; line-height: 1.5; }
+  #settings .check input { width: auto; margin-top: 2px; flex: none; }
 
   /* 地址搜索 */
   .search-bar { display: flex; gap: 6px; padding: 0 12px 8px; }
@@ -305,6 +308,11 @@
     <div class="hint" id="settings-hint"></div>
     <div class="hint">Google Maps 与高德地图用的是官方公开瓦片，不需要密钥。</div>
 
+    <label class="check">
+      <input type="checkbox" id="write-exif" />
+      定位后直接写入照片 EXIF（会先备份原图；不勾选则只写旁车 json）
+    </label>
+
     <div class="section">照片文件夹</div>
     <div id="folder-list"></div>
     <div class="folder-actions">
@@ -439,6 +447,9 @@ const SERVER_KEYS = {{ keys|tojson }};
 let PHOTOS = [];
 let PENDING = [];
 let GROUPS = [];
+/* 定位后是否直接改写照片 EXIF（设置里的开关，存 localStorage） */
+let writeExif = false;
+try { writeExif = localStorage.getItem('photonmap.writeExif') === '1'; } catch (e) {}
 /* 服务端返回的坐标基准：照片与候选位置都在这个基准上 */
 let PHOTO_SYSTEM = 'wgs84';
 let version = -1;
@@ -540,6 +551,16 @@ function toggleSettings() {
   }
 }
 
+/* 「定位后直接写入 EXIF」开关：仅影响本机浏览器，存 localStorage */
+const writeExifBox = document.getElementById('write-exif');
+if (writeExifBox) {
+  writeExifBox.checked = writeExif;
+  writeExifBox.addEventListener('change', function () {
+    writeExif = writeExifBox.checked;
+    try { localStorage.setItem('photonmap.writeExif', writeExif ? '1' : '0'); } catch (e) {}
+  });
+}
+
 document.getElementById('settings-save').addEventListener('click', function () {
   storeKey('baidu', document.getElementById('key-baidu').value.trim());
   refreshTabs();
@@ -624,7 +645,8 @@ async function saveDraggedPhoto(msg) {
         lon: msg.lon,
         system: msg.system || 'wgs84',
         session: SESSION,
-        token: token
+        token: token,
+        write_exif: writeExif
       })
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -817,6 +839,7 @@ async function postBatch(payload) {
     session: SESSION,
     system: PHOTO_SYSTEM,
     mode: payload.mode,
+    write_exif: writeExif,
     items: payload.items
   };
   if (payload.target) body.target = payload.target;
@@ -1978,7 +2001,8 @@ document.getElementById('locate-ok').addEventListener('click', async function ()
           lon: point.lon,
           system: overlayEngine,
           session: SESSION,
-          token: locateToken
+          token: locateToken,
+          write_exif: writeExif
         })
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -2041,7 +2065,8 @@ document.getElementById('locate-clear').addEventListener('click', async function
       body: JSON.stringify({
         key: locateTarget.key,
         token: token,
-        session: SESSION
+        session: SESSION,
+        write_exif: writeExif
       })
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);

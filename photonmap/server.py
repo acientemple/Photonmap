@@ -1423,7 +1423,8 @@ class LiveHandler(BaseHTTPRequestHandler):
         lat, lon = coords.convert(lat, lon, "wgs84", source=system)
 
         write_sidecar(source, lat, lon)
-        if library.write_exif:
+        use_exif = bool(payload.get("write_exif", library.write_exif))
+        if use_exif:
             write_exif_gps(source, lat, lon, backup_dir=library.backup_dir)
         if not library.apply_sidecars([source]):
             library.refresh()
@@ -1439,8 +1440,8 @@ class LiveHandler(BaseHTTPRequestHandler):
         - ``same``：整簇钉在同一个点；
         - ``shift``：整簇平移，保留组内相对位置。
 
-        写盘只写旁车文件（原图一个字节不动）；要连 EXIF 一起改写的话
-        用单张的 /api/locate——批量改 EXIF 又慢又容易出错。
+        默认写旁车文件；请求带 write_exif=true（页面上勾选了「定位后直接
+        写入 EXIF」）时，每张也改写原图 EXIF，会先备份。批量大时较慢。
         """
         payload = self._read_json()
         if payload is None:
@@ -1502,6 +1503,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             shift_delta = (target_point[0] - anchor[0], target_point[1] - anchor[1])
 
         library = self.server.library
+        use_exif = bool(payload.get("write_exif", library.write_exif))
         # 令牌在写盘**之前**统一作废：写失败的项也不能在 5 分钟内
         # 被拿来重复提交（一次性令牌得真的是一次性的）。
         for item in items:
@@ -1539,6 +1541,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                     errors.append({"key": key, "error": "找不到这张照片"})
                     continue
                 write_sidecar(source, lat, lon)
+                if use_exif:
+                    write_exif_gps(source, lat, lon, backup_dir=library.backup_dir)
                 written_paths.append(source)
                 written.append({"key": key, "lat": round(lat, 7), "lon": round(lon, 7)})
             except (TypeError, ValueError) as exc:
@@ -1582,7 +1586,8 @@ class LiveHandler(BaseHTTPRequestHandler):
             return
 
         restored = False
-        if library.write_exif:
+        use_exif = bool(payload.get("write_exif", library.write_exif))
+        if use_exif:
             restored = restore_backup(source, library.backup_dir)
         removed = remove_sidecar(source)
         if not library.apply_sidecars([source]):

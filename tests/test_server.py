@@ -2450,6 +2450,35 @@ def test_transcode_route_transcodes_large_avc1(tmp_path, monkeypatch):
         assert calls, "4K 的 avc1 也应该走转码"
 
 
+def test_locate_writes_exif_when_requested(photo_dir, tmp_path):
+    from photonmap.exif_reader import read_exif
+
+    with _running(photo_dir, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        row = data["photos"][0]
+        token = _open_token(base, row["key"], data["session"])
+        _post_json(base, "/api/locate", {
+            "key": row["key"], "lat": 31.5, "lon": 120.5, "system": "wgs84",
+            "session": data["session"], "token": token, "write_exif": True,
+        })
+    assert round(read_exif(photo_dir / row["name"]).lat, 4) == 31.5
+
+
+def test_locate_without_write_exif_keeps_original(photo_dir, tmp_path):
+    from photonmap.exif_reader import read_exif
+
+    original = read_exif(photo_dir / "IMG_0001.jpg").lat
+    with _running(photo_dir, tmp_path) as (server, base):
+        data = _get_json(base, "/api/photos")
+        row = next(p for p in data["photos"] if p["name"] == "IMG_0001.jpg")
+        token = _open_token(base, row["key"], data["session"])
+        _post_json(base, "/api/locate", {
+            "key": row["key"], "lat": 31.5, "lon": 120.5, "system": "wgs84",
+            "session": data["session"], "token": token,
+        })
+    assert read_exif(photo_dir / "IMG_0001.jpg").lat == original
+
+
 def test_livp_row_and_video_route(tmp_path):
     root = tmp_path / "media"
     write_livp(root / "live.livp", 30.0, 120.0)
