@@ -336,16 +336,20 @@ let videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
 
 const clusterView = new PhotoMap.ClusterView(photosOnly, adapter, {
   gap: 80,
-  onSelect: function (photoIndex, group) {
-    /* photosOnly 的下标要换回 PHOTOS 的下标：侧栏与灯箱都按全量列表编号 */
+  onSelect: function (photoIndex, indices) {
+    /* indices 是 photosOnly 的下标，而胶片栏按 PHOTOS 的下标取照片，
+       视频穿插进来后两者会错位，必须先换回去 */
     const index = PHOTOS.indexOf(photosOnly[photoIndex]);
     if (list && index >= 0) PhotoMap.highlight(list, index);
-    if (group.length < 2) {
+    if (indices.length < 2) {
       lightbox.open(index);
       return;
     }
-    currentCluster = group;
-    strip.open(group);
+    const mapped = indices
+      .map(function (i) { return PHOTOS.indexOf(photosOnly[i]); })
+      .filter(function (i) { return i >= 0; });
+    currentCluster = mapped;
+    strip.open(mapped);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条，不直接写盘 */
   onDrag: LIVE ? function (photoIndex, point) {

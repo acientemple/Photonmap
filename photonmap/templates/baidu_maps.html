@@ -360,16 +360,19 @@ let videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
 
 const clusterView = new PhotoMap.ClusterView(photosOnly, adapter, {
   gap: 80,
-  onSelect: function (photoIndex, group) {
-    /* photosOnly 的下标要换回 PHOTOS 的下标 */
+  onSelect: function (photoIndex, indices) {
+    /* indices 是 photosOnly 的下标，胶片栏按 PHOTOS 的下标取照片，要先换回去 */
     const index = PHOTOS.indexOf(photosOnly[photoIndex]);
     if (list && index >= 0) PhotoMap.highlight(list, index);
-    if (group.length < 2) {
+    if (indices.length < 2) {
       lightbox.open(index);
       return;
     }
-    currentCluster = group;
-    strip.open(group);
+    const mapped = indices
+      .map(function (i) { return PHOTOS.indexOf(photosOnly[i]); })
+      .filter(function (i) { return i >= 0; });
+    currentCluster = mapped;
+    strip.open(mapped);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条 */
   onDrag: LIVE ? function (photoIndex, point) {
