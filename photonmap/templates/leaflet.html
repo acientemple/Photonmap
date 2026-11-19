@@ -305,6 +305,19 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
     lightbox.setPhotos(subset, at >= 0 ? at : 0);
   },
   onClose: function () { currentCluster = null; },
+  /* 「返回」：把地图移回这一簇所在的位置 */
+  onReturn: function () {
+    if (!currentCluster || !currentCluster.length) return;
+    const pts = currentCluster.map(function (i) { return PHOTOS[i]; }).filter(Boolean);
+    if (!pts.length) return;
+    if (pts.length === 1) {
+      map.setView([pts[0].lat, pts[0].lon], 17);
+      return;
+    }
+    map.fitBounds(
+      L.latLngBounds(pts.map(function (p) { return [p.lat, p.lon]; })).pad(0.2)
+    );
+  },
   /* 胶卷里改这个库的能力，只有 live 模式有写盘的通路 */
   canEdit: LIVE,
   onMoveSelected: LIVE ? function (indices) {

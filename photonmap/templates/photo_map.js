@@ -503,6 +503,8 @@
     this.onMoveSelected = options.onMoveSelected || null;
     this.onAddPhotos = options.onAddPhotos || null;
     this.onTrashSelected = options.onTrashSelected || null;
+    /* 「返回」：把地图移回这一簇所在的位置 */
+    this.onReturn = options.onReturn || null;
     this.canEdit = !!options.canEdit &&
       !!(this.onMoveSelected || this.onAddPhotos || this.onTrashSelected);
     this.indices = [];
@@ -523,10 +525,10 @@
     var entries = [];
     if (this.canEdit) {
       if (this.onMoveSelected) {
-        entries.push('<button type="button" class="pm-strip-btn pm-strip-move">改变位置</button>');
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-move">移位</button>');
       }
       if (this.onAddPhotos) {
-        entries.push('<button type="button" class="pm-strip-btn pm-strip-add">+ 添加照片</button>');
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-add">添加</button>');
       }
       if (this.onTrashSelected) {
         entries.push('<button type="button" class="pm-strip-btn pm-strip-del">删除</button>');
@@ -537,9 +539,10 @@
       '  <span class="pm-strip-info"></span>',
       entries.join(''),
       '  <button type="button" class="pm-strip-btn pm-strip-all" hidden>全选</button>',
-      '  <button type="button" class="pm-strip-btn pm-strip-apply" hidden>移动到…</button>',
-      '  <button type="button" class="pm-strip-btn pm-strip-trash pm-strip-danger" hidden>删除所选</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-apply" hidden>移位</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-trash pm-strip-danger" hidden>删除</button>',
       '  <button type="button" class="pm-strip-btn pm-strip-cancel" hidden>取消</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-return">返回</button>',
       '</div>'
     ].join('') : '';
     root.innerHTML = [
@@ -558,6 +561,7 @@
     this.applyBtn = root.querySelector('.pm-strip-apply');
     this.trashBtn = root.querySelector('.pm-strip-trash');
     this.cancelBtn = root.querySelector('.pm-strip-cancel');
+    this.returnBtn = root.querySelector('.pm-strip-return');
   };
 
   Filmstrip.prototype.bind = function () {
@@ -577,6 +581,7 @@
     on(this.applyBtn, function () { self.applyMove(); });
     on(this.trashBtn, function () { self.applyTrash(); });
     on(this.cancelBtn, function () { self.exitSelect(); });
+    on(this.returnBtn, function () { self.applyReturn(); });
 
     this.track.addEventListener('click', function (event) {
       var node = event.target;
@@ -773,6 +778,10 @@
     var handler = this.onTrashSelected;
     this.exitSelect();
     handler(indices);
+  };
+
+  Filmstrip.prototype.applyReturn = function () {
+    if (this.onReturn) this.onReturn();
   };
 
   /* 右键菜单：和角标、胶卷一样是 body 级 fixed DOM 层，
