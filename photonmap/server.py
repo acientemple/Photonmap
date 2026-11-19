@@ -950,6 +950,37 @@ def _video_mime(path: Path) -> str | None:
     return _VIDEO_MIME.get(path.suffix.lower())
 
 
+# 转码/解压缓存的总大小上限；超了按修改时间删旧的（刚生成的 keep 不动）
+TRANSCODE_CACHE_BYTES = 2 * 1024**3
+
+
+def _prune_cache(directory: Path, max_bytes: int, keep: Path | None = None) -> None:
+    """缓存目录超过上限时，从最旧的开始删，避免无限增长。"""
+    try:
+        files = [p for p in directory.iterdir() if p.is_file()]
+    except OSError:
+        return
+    sizes = {}
+    for path in files:
+        try:
+            sizes[path] = path.stat().st_size
+        except OSError:
+            sizes[path] = 0
+    total = sum(size for path, size in sizes.items() if path != keep)
+    if total <= max_bytes:
+        return
+    for path in sorted(files, key=lambda p: p.stat().st_mtime if p.exists() else 0):
+        if total <= max_bytes:
+            break
+        if path == keep:
+            continue
+        try:
+            path.unlink()
+            total -= sizes.get(path, 0)
+        except OSError:
+            pass
+
+
 def _shift_candidate(candidate: dict, target: str, source: str = coords.WGS84) -> dict:
     """把一个候选位置的坐标换算到目标基准。"""
     moved = dict(candidate)
@@ -2194,6 +2225,7 @@ class LiveHandler(BaseHTTPRequestHandler):
                     if not transcode_h264(source, cached):
                         self.send_error(503, "Transcode Failed")
                         return
+        _prune_cache(cached.parent, TRANSCODE_CACHE_BYTES, keep=cached)
         self._stream_file(cached, "video/mp4")
 
     def _send_livp(self, name: str) -> None:
@@ -2225,6 +2257,7 @@ class LiveHandler(BaseHTTPRequestHandler):
                     if not transcode_h264(cached, transcoded):
                         self.send_error(503, "Transcode Failed")
                         return
+        _prune_cache(transcoded.parent, TRANSCODE_CACHE_BYTES, keep=transcoded)
         self._stream_file(transcoded, "video/mp4")
 
     def _stream_file(self, source: Path, mime: str) -> None:

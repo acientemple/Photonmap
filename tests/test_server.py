@@ -2479,6 +2479,26 @@ def test_locate_without_write_exif_keeps_original(photo_dir, tmp_path):
     assert read_exif(photo_dir / "IMG_0001.jpg").lat == original
 
 
+def test_prune_cache_removes_oldest(tmp_path):
+    import os
+
+    from photonmap.server import _prune_cache
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    paths = []
+    for i in range(5):
+        p = cache / f"f{i}.mp4"
+        p.write_bytes(b"x" * 100)
+        os.utime(p, (1000 + i, 1000 + i))
+        paths.append(p)
+    keep = paths[-1]
+    _prune_cache(cache, 250, keep=keep)
+    remaining = sorted(p.name for p in cache.iterdir())
+    assert keep.name in remaining
+    assert len(remaining) <= 3
+
+
 def test_livp_row_and_video_route(tmp_path):
     root = tmp_path / "media"
     write_livp(root / "live.livp", 30.0, 120.0)

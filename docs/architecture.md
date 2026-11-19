@@ -1,0 +1,115 @@
+# PhotonMap 架构细节
+
+> 这份文档承接 `CLAUDE.md` 省略的实现细节。需要深入某一块时再读对应章节，
+> 不要一次性全读（它比 CLAUDE.md 长得多）。
+
+## 两种运行形态
+
+- **export**：一次性产出静态文件，照片列表内嵌在 HTML 里。
+- **serve**：本地服务，后台轮询照片目录，页面按版本号增量拉 `/api/photos`。
+
+两者共用 `templates/photo_map.js`，差别只在照片列表从哪来。
+
+## 模块地图
+
+| 模块 | 职责 |
+|---|---|
+| `scanner.py` | 目录遍历（`os.scandir`），`IMAGE_EXTENSIONS` / `VIDEO_EXTENSIONS` / `MEDIA_EXTENSIONS` |
+| `models.py` | `PhotoRecord`（`kind` 为 photo/video，`livp` 标记 Live Photo） |
+| `exif_reader.py` | EXIF GPS/时间；视频走 `video_meta`；文件名时间优先 |
+| `video_meta.py` | 纯标准库解析 MOV/MP4：ISO6709 坐标、mvhd 时间、stsd 编码/宽高、PCM 音频检测 |
+| `ffmpeg_tools.py` | ffmpeg 抽帧、转码 H.264；`CREATE_NO_WINDOW` 避免弹窗；不可用时全部降级 |
+| `imaging.py` | `open_image()` 统一入口；`.livp` 解压静态图/视频 |
+| `geo.py` / `groups.py` | 候选推断、时间簇与簇级推断 |
+| `locate.py` | 旁车读写、写 EXIF（按文件内容判断 JPEG/MPO/HEIF）、备份 |
+| `importer.py` / `trash.py` | 导入照片、回收站（移入/还原/彻底删除） |
+| `server.py` | `PhotoLibrary`（扫描/缓存/行数据）、`LiveHandler`（HTTP）、`LiveServer` |
+| `geocode.py` | 地址搜索，数据源跟随引擎，坐标折回 WGS-84 |
+| `ai.py` | 可选：AI 识别地名（只出地名，不出坐标） |
+| `launcher.py` | tkinter 启动器（exe 入口） |
+| `exporters/` | KML / GeoJSON / Leaflet / Google / 百度导出（见该目录 CLAUDE.md） |
+| `templates/` | 壳页面 + 三套地图模板 + 共享前端 JS/CSS（见该目录 CLAUDE.md） |
+
+## 定位
+
+- `geo.suggest()`：按时间找最近的已定位照片；夹在两张已定位之间时给时间插值点（跨度 ≤2h、距离 ≤50km）。
+- 置信度：≤30min 很可能 / ≤3h 可能 / 同一天 存疑；跨天不给。
+- 存储默认写旁车 `<照片名>.photonmap.json`；`--write-exif` 或页面开关「定位后直接写入照片 EXIF」时改写原图（先备份）。
+- 备份按路径哈希命名（`locate.backup_name()`），只备份第一次，避免把带人工坐标的版本当成原文件。
+- 改写 EXIF 按**文件内容**判断格式：iPhone 的 `.heic` 实际是 MPO（JPEG 基底），走 piexif；真 HEIF 走 pillow_heif；`.livp` 只写旁车。
+- 一次性令牌：`/api/locate/open` 签发（绑定 key、5 分钟过期），确认必须带；`TokenStore` 用掉即作废。
+- 批量 `/api/locate/batch` 三种模式：`assign` / `same` / `shift`。批量写旁车，请求带 `write_exif=true` 时也写 EXIF。
+
+## 时间簇
+
+- `groups.build_groups()`：已定位与待确认混排，相邻 >2h 才分簇；无时间单独一簇。
+- `groups.infer()`：时间插值 → 簇内中位数（彼此 ≤5km）→ 最近邻 → 全库最近邻（≤24h）。
+- 侧栏只列 `pending_count > 0` 的簇；支持按文件夹合并、手动合并、多簇同点。
+- **视频不参与定位推断**（时间口径不同，避免污染照片候选）。
+
+## 视频与 livp
+
+- 扫描纳入 `.mov/.mp4/.m4v`（仅 serve）。
+- 坐标：`moov/udta/©xyz` 或 `moov/meta/ilst`（meta 有无 version/flags 两种布局都支持）。
+- 缩略图：服务端 ffmpeg 抽首帧；前端截帧作为兜底。
+- 播放：`/api/transcode/<key>`——H.264 且 ≤1080p 且非 PCM 音频时直接流式；否则转码成 H.264 并缓存到 `assets/transcoded/`（超过 2GB 按 mtime 清理）。
+- `/api/media/<key>` 仍是原始文件流式（供「打开原文件」）。
+- livp：静态图为主显示，灯箱有 LIVE 按钮播放内嵌视频（`/api/livp/<key>`，解压到 `assets/livp/` 后按需转码）。
+- 视频和照片一起聚类；「照片标记/视频标记」开关控制是否参与聚类。
+
+## 地图引擎
+
+| 引擎 | 底图 | 密钥 | 坐标基准 |
+|---|---|---|---|
+| Leaflet | `--tile` 瓦片（默认 OSM） | 不需要 | WGS-84 |
+| Google | 官方瓦片 `mt1.google.com/vt/lyrs=m\|s\|y` | 不需要 | 逐层不同（路网 GCJ-02 / 卫星·混合 WGS-84） |
+| 高德 | `webrd0*`（路网）/ `webst0*`（卫星·混合） | 不需要 | GCJ-02 |
+| 百度 | 百度 JS API | 要 AK | BD-09 |
+
+- 壳页面默认高德（`PREFERRED_ENGINE='amap'`），`AMAP_TILES` 混合层排第一。
+- Google/高德都用 `leaflet.html` 渲染；切换底图必须按新基准重新取坐标并重建标记。
+- 高德「混合」= 卫星瓦片 + 透明路网叠加（`overlay` 字段）。
+- `--tile "名称=URL@gcj02"` 可带基准。
+- 百度无 AK 时置灰；齿轮里可填 AK。
+
+## 页面与前端
+
+- 三套 SDK iframe 隔离，postMessage 通信，只认同源消息。
+- 消息：`pending-click`、`goto`、`move-photos`、`drag-move`、`move-result`、`thumb-ready`。
+- 侧栏宽度可拖、单击吸边；`#mapframe` 宽度自己算（`calc(100% - var(--side-w) - 6px)`）。
+- 模板变量：`asset_prefix`、`coord_system`、`tiles`、`pending`、`version`、`poll_ms`。
+
+## 服务端要点
+
+- `PhotoLibrary`：按 `(mtime, size, 旁车 mtime)` 判变化；`asset_key()` 路径哈希；`index.json` 缓存（`_INDEX_VERSION` 变了整份重扫）。
+- 大图 `/files/full/<key>` 按需转码，内存缓存 32 项 + 64MB 双封顶。
+- 静态资源复制到工作目录 `%LOCALAPPDATA%\photonmap\<hash>`。
+- 安全：目录穿越防护、Host/Origin/Sec-Fetch-Site 校验、POST 只收 JSON、安全响应头、iframe 不向不透明 origin 发消息、`/api/bye` 带 session。
+- 响应 gzip（≥1KB 文本）；`request_queue_size=128`；分组结果按版本缓存；`/api/photos?system=` 按引擎换基准。
+- 定位接口的 `write_exif` 可由请求覆盖（页面开关）。
+
+## 坐标系
+
+- `PhotoRecord.lat/lon` 永远 WGS-84；转换只在展示时（`coords.py`）。
+- GCJ-02 只在中国境内生效（境外原样返回）；GCJ→WGS 用 30 步迭代。
+- BD-09 偏移常量：正向 `+0.006`（lat）/ `+0.0065`（lon），逆向反之。
+
+## 容器格式与 EXIF
+
+- `open_image()` 统一入口；`.livp` 是 zip（含 HEIC + MOV）。
+- 拍摄时间：文件名时间优先（`2026-10-01 100701` 等格式），其次 EXIF/容器。
+- `read_exif()` 不抛异常；`read_photo()` 无 GPS 且无 fallback 返回 None（视频无 GPS 直接跳过）。
+- 派生资源原子写（`.part` → 改名）；写入/改名遇同步软件锁定用 `fsutil` 重试。
+
+## 缩略图与导出
+
+- `thumbnail.ensure_thumbnails()` 序号命名（导出用）；serve 用路径哈希（照片增删不漂移）。
+- 导出器契约见 `photonmap/exporters/CLAUDE.md`。
+- 前端聚类/adapter/胶卷/灯箱细节见 `photonmap/templates/CLAUDE.md`。
+
+## CLI
+
+- 子命令：`scan` / `export` / `serve` / `locate`。
+- 密钥走环境变量：`GOOGLE_MAPS_API_KEY`、`BAIDU_MAP_AK`。
+- `--location` / `--locations` 兜底坐标；`locate` 支持 `--apply-candidates/--set/--clear/--embed-sidecars`。
+- 退出码：0 成功、1 没有带 GPS 的照片、2 路径不存在。
