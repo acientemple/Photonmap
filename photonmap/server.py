@@ -287,7 +287,7 @@ def _sort_key(record: PhotoRecord) -> tuple:
     return (0, stamp, str(record.path))
 
 
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2
 
 
 def _record_to_json(record: PhotoRecord) -> dict:
@@ -566,8 +566,8 @@ class PhotoLibrary:
                         lat=sidecar[0],
                         lon=sidecar[1],
                         altitude=location.altitude if location else None,
-                        taken_at=(location.taken_at if location else None)
-                        or filename_timestamp(path),
+                        taken_at=filename_timestamp(path)
+                        or (location.taken_at if location else None),
                         source="sidecar",
                         kind="video",
                     ),
@@ -580,7 +580,7 @@ class PhotoLibrary:
                     lat=sidecar[0],
                     lon=sidecar[1],
                     altitude=exif.altitude,
-                    taken_at=exif.taken_at or filename_timestamp(path),
+                    taken_at=filename_timestamp(path) or exif.taken_at,
                     source="sidecar",
                 ),
                 None,
@@ -604,7 +604,7 @@ class PhotoLibrary:
                 lat=0.0,
                 lon=0.0,
                 altitude=exif.altitude,
-                taken_at=exif.taken_at or filename_timestamp(path),
+                taken_at=filename_timestamp(path) or exif.taken_at,
                 source="none",
             )
         return None, None

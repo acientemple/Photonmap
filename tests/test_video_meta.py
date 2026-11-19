@@ -94,6 +94,18 @@ def test_video_codec_none_when_absent(tmp_path):
     assert video_codec(write_mov(tmp_path / "c.mov", 1, 2)) is None
 
 
+def test_video_filename_time_overrides_container(tmp_path):
+    """转存后的容器时间可能被改错，时间格式的文件名优先。"""
+    path = write_mov(
+        tmp_path / "2026-08-25 133534.mov",
+        30.0,
+        120.0,
+        taken_at=datetime(2020, 1, 1, 0, 0, 0),
+    )
+    record = read_photo(path)
+    assert record.taken_at == datetime(2026, 8, 25, 13, 35, 34)
+
+
 def test_scan_default_excludes_video(tmp_path):
     write_gps_photo(tmp_path / "a.jpg", 30.0, 120.0)
     write_mov(tmp_path / "b.mov", 30.0, 120.0)

@@ -239,7 +239,8 @@ def read_photo(
             lat=location.lat,
             lon=location.lon,
             altitude=location.altitude,
-            taken_at=location.taken_at or filename_timestamp(path),
+            # 文件名是时间格式时以它为准：转存后的容器时间常被改错
+            taken_at=filename_timestamp(path) or location.taken_at,
             kind="video",
         )
 
@@ -251,7 +252,8 @@ def read_photo(
     else:
         return None
 
-    taken_at = data.taken_at or filename_timestamp(path)
+    # 文件名是时间格式时以它为准：转存后的 EXIF 时间常被改错
+    taken_at = filename_timestamp(path) or data.taken_at
     return PhotoRecord(
         path=path,
         lat=lat,

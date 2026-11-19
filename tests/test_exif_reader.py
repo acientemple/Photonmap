@@ -89,3 +89,23 @@ def test_to_float_rejects_non_finite():
     assert _to_float(float("inf")) is None
     assert _to_float("nan") is None
     assert _to_float((float("nan"), 1)) is None
+
+
+def test_filename_time_overrides_exif_time(tmp_path):
+    """转存后 EXIF 时间可能被改错，文件名里的时间更可信。"""
+    path = write_gps_photo(
+        tmp_path / "2026-10-01 100701.jpg",
+        30.0,
+        120.0,
+        taken_at=datetime(2020, 1, 1, 0, 0, 0),
+    )
+    record = read_photo(path)
+    assert record.taken_at == datetime(2026, 10, 1, 10, 7, 1)
+
+
+def test_exif_time_used_when_filename_has_no_time(tmp_path):
+    path = write_gps_photo(
+        tmp_path / "IMG_0001.jpg", 30.0, 120.0, taken_at=datetime(2024, 5, 1, 12, 30, 0)
+    )
+    record = read_photo(path)
+    assert record.taken_at == datetime(2024, 5, 1, 12, 30, 0)
