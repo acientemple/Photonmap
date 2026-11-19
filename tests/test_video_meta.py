@@ -81,6 +81,19 @@ def test_read_video_location_from_apple_meta_fullbox(tmp_path):
     assert round(loc.lat, 4) == 22.5431
 
 
+def test_video_codec_reads_stsd(tmp_path):
+    from photonmap.video_meta import video_codec
+
+    assert video_codec(write_mov(tmp_path / "a.mov", 1, 2, codec=b"hvc1")) == "hvc1"
+    assert video_codec(write_mov(tmp_path / "b.mov", 1, 2, codec=b"avc1")) == "avc1"
+
+
+def test_video_codec_none_when_absent(tmp_path):
+    from photonmap.video_meta import video_codec
+
+    assert video_codec(write_mov(tmp_path / "c.mov", 1, 2)) is None
+
+
 def test_scan_default_excludes_video(tmp_path):
     write_gps_photo(tmp_path / "a.jpg", 30.0, 120.0)
     write_mov(tmp_path / "b.mov", 30.0, 120.0)

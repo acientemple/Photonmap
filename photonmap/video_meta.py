@@ -192,3 +192,42 @@ def read_video_location(path: Path) -> VideoLocation | None:
         return None
     lat, lon, altitude = parsed
     return VideoLocation(lat=lat, lon=lon, altitude=altitude, taken_at=created)
+
+
+def _read_stsd(fp, start: int, end: int) -> str | None:
+    """stsd 是 FullBox：跳过 4 字节 version/flags + 4 字节 entry_count，
+    第一个样本描述 box 的 4 字节 type 就是编码。"""
+    if end - start < 8:
+        return None
+    for typ, _inner_start, _inner_end in _iter_boxes(fp, start + 8, end):
+        return typ.decode("ascii", "ignore").lower()
+    return None
+
+
+def _find_stsd(fp, start: int, end: int, depth: int = 0) -> str | None:
+    if depth > 8:
+        return None
+    for typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+        if typ == b"stsd":
+            codec = _read_stsd(fp, inner_start, inner_end)
+            if codec:
+                return codec
+            continue
+        codec = _find_stsd(fp, inner_start, inner_end, depth + 1)
+        if codec:
+            return codec
+    return None
+
+
+def video_codec(path: Path) -> str | None:
+    """读视频的编码（如 "avc1" / "hvc1"）；读不到返回 None。"""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fp:
+            for typ, start, end in _iter_boxes(fp, 0, size):
+                if typ == b"moov":
+                    return _find_stsd(fp, start, end)
+    except (OSError, struct.error, ValueError):
+        return None
+    return None

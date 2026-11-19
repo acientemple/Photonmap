@@ -84,6 +84,7 @@ def write_mov(
     with_location: bool = True,
     via_meta: bool = False,
     meta_fullbox: bool = False,
+    codec: bytes | None = None,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
 ) -> Path:
@@ -115,6 +116,14 @@ def write_mov(
             parts.append(_qt_box(b"meta", prefix + ilst))
         else:
             parts.append(_qt_box(b"udta", _qt_box(b"\xa9xyz", data)))
+    if codec is not None:
+        # 最小 stsd：FullBox(4) + entry_count(4) + 一个样本描述（type 即编码）
+        entry = _qt_box(codec, b"\x00" * 8)
+        stsd = _qt_box(b"stsd", b"\x00\x00\x00\x00" + struct.pack(">I", 1) + entry)
+        stbl = _qt_box(b"stbl", stsd)
+        minf = _qt_box(b"minf", stbl)
+        mdia = _qt_box(b"mdia", minf)
+        parts.append(_qt_box(b"trak", mdia))
     moov = _qt_box(b"moov", b"".join(parts))
 
     blob = _qt_box(b"ftyp", b"qt  \x00\x00\x00\x00") + moov
