@@ -1333,7 +1333,9 @@
   };
 
   /* 不支持的编码不一定触发 error：浏览器会把时间轴走完，但 videoWidth 一直是 0，
-     表现就是黑屏。所以元数据就绪后量一下画面尺寸，为 0 就当不支持。 */
+     表现就是黑屏。所以元数据就绪后量一下画面尺寸，为 0 就当不支持。
+     注意：HEVC 视频首次点开要等服务端转码几秒，这期间 readyState 还是 0，
+     不能因此判成「不支持」——必须等真正拿到元数据（readyState >= 1）再判断。 */
   Lightbox.prototype.watchVideoSize = function () {
     var self = this;
     var video = this.video;
@@ -1341,6 +1343,7 @@
     var checked = false;
     function check() {
       if (checked || !video.getAttribute('src')) return;
+      if (video.readyState < 1) return;
       checked = true;
       if (video.videoWidth === 0) self.showVideoError();
     }

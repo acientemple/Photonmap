@@ -16,6 +16,10 @@ log = logging.getLogger(__name__)
 
 _TIMEOUT = 300
 
+# Windows 上每次拉起 ffmpeg 都会闪一个控制台窗口；抽帧/转码量大时就是一片弹窗。
+# CREATE_NO_WINDOW 让子进程不建控制台（非 Windows 上为 0，无影响）。
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 # False 表示还没探测过；None 表示探测过但不可用
 _ffmpeg_path: str | None | bool = False
 
@@ -52,7 +56,12 @@ def _run(args: list[str], part: Path) -> bool:
         return False
     part.parent.mkdir(parents=True, exist_ok=True)
     try:
-        result = subprocess.run([ffmpeg, *args], capture_output=True, timeout=_TIMEOUT)
+        result = subprocess.run(
+            [ffmpeg, *args],
+            capture_output=True,
+            timeout=_TIMEOUT,
+            creationflags=_CREATE_NO_WINDOW,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("ffmpeg 执行失败：%s", exc)
         _cleanup(part)

@@ -2210,12 +2210,14 @@ document.getElementById('trash-confirm-ok').addEventListener('click', async func
     const data = await res.json();
     const errors = data.errors || [];
     closeTrashConfirm();
-    let message = '已把 ' + (data.moved || []).length + ' 张照片移到回收站';
+    const moved = (data.moved || []).length;
+    /* 删除已经生效，别再用 alert 让人再按一次确定；失败原因也放进轻提示里 */
     if (errors.length) {
-      message += '，' + errors.length + ' 张没成功：\n' +
-        errors.map(function (item) { return item.key + '：' + item.error; }).join('\n');
+      PhotoMap.toast('已移到回收站 ' + moved + ' 张，' + errors.length + ' 张失败');
+      console.warn('移到回收站失败：', errors);
+    } else {
+      PhotoMap.toast('已移到回收站 ' + moved + ' 张');
     }
-    alert(message);
     version = -1;
     await refreshNow();
     await renderTrash();
