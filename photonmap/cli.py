@@ -221,12 +221,54 @@ def cmd_locate(args) -> int:
 
     dry_run = bool(args.dry_run)
 
-    if not (args.apply_candidates or args.set or args.clear or args.embed_sidecars):
+    if not (
+        args.apply_candidates
+        or args.set
+        or args.clear
+        or args.embed_sidecars
+        or args.prune_sidecars
+    ):
         print(
-            "错误: 至少要指定一种动作：--apply-candidates / --set / --clear / --embed-sidecars",
+            "错误: 至少要指定一种动作：--apply-candidates / --set / --clear / "
+            "--embed-sidecars / --prune-sidecars",
             file=sys.stderr,
         )
         return 2
+
+    if args.prune_sidecars:
+        selected = _select_files(files, args.files, args.all or not args.files)
+        if not selected:
+            print("没有匹配到照片", file=sys.stderr)
+            return 1
+        removed = 0
+        kept = 0
+        for path in selected:
+            sidecar = read_sidecar(path)
+            if sidecar is None:
+                continue
+            exif = read_exif(path)
+            if not exif.has_gps:
+                kept += 1
+                if dry_run:
+                    print(f"[dry-run] 保留旁车 {path.name}（EXIF 里没有坐标）")
+                continue
+            if abs(exif.lat - sidecar[0]) > 1e-5 or abs(exif.lon - sidecar[1]) > 1e-5:
+                kept += 1
+                if dry_run:
+                    print(f"[dry-run] 保留旁车 {path.name}（EXIF 与旁车坐标不一致）")
+                continue
+            if dry_run:
+                print(f"[dry-run] 删除旁车 {path.name}")
+                removed += 1
+                continue
+            if remove_sidecar(path):
+                removed += 1
+            else:
+                kept += 1
+        verb = "将删除" if dry_run else "已删除"
+        extra = f"，保留 {kept} 个（EXIF 没有坐标或不一致）" if kept else ""
+        print(f"{verb}旁车 {removed} 个{extra}")
+        return 0
 
     if args.embed_sidecars:
         selected = _select_files(files, args.files, args.all or not args.files)
@@ -539,6 +581,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--delete-sidecar",
         action="store_true",
         help="与 --embed-sidecars 配合：写入成功后删掉旁车文件",
+    )
+    p_locate.add_argument(
+        "--prune-sidecars",
+        action="store_true",
+        help="删除「EXIF 坐标与旁车一致」的照片的旁车文件（不改原图）",
     )
     p_locate.add_argument(
         "--backup-dir",
