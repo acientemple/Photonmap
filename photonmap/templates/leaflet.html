@@ -87,7 +87,10 @@ const baseNames = Object.keys(baseLayers);
 if (baseNames.length) {
   baseLayers[baseNames[0]].addTo(map);
 }
-/* 「照片标记」「视频标记」作为图层控件里的两项：取消勾选就隐藏对应的一层 */
+/* 「照片标记」「视频标记」两个开关控制「是否参与地图」：
+   关掉一类就从聚类输入里排除、重新算簇，而不是只把标记藏起来 */
+let showPhotos = true;
+let showVideos = true;
 const photoMarkersLayer = L.layerGroup();
 photoMarkersLayer.addTo(map);
 const videoMarkersLayer = L.layerGroup();
@@ -98,12 +101,14 @@ L.control.layers(
   { position: 'topright' }
 ).addTo(map);
 map.on('overlayadd', function (event) {
-  if (event.name === '照片标记') document.body.classList.remove('pm-hide-markers');
-  if (event.name === '视频标记') document.body.classList.remove('pm-hide-video-markers');
+  if (event.name === '照片标记') showPhotos = true;
+  if (event.name === '视频标记') showVideos = true;
+  refreshClusters();
 });
 map.on('overlayremove', function (event) {
-  if (event.name === '照片标记') document.body.classList.add('pm-hide-markers');
-  if (event.name === '视频标记') document.body.classList.add('pm-hide-video-markers');
+  if (event.name === '照片标记') showPhotos = false;
+  if (event.name === '视频标记') showVideos = false;
+  refreshClusters();
 });
 
 /* 当前照片坐标所用的基准。切换底图时基准可能变（Google 三层就不一样），
@@ -330,42 +335,40 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
 /* 点地图空白处自动收起胶卷 */
 map.on('click', function () { strip.close(); });
 
-/* 视频与照片分开渲染：视频独立成层，可单独开关，也不参与照片聚类 */
-let photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
-let videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
+/* 照片和视频一起聚类：同一地点的内容合成一个标记，点开在胶片里统一浏览。
+   两个开关只决定哪一类参与聚类，关掉的那一类完全不出现。 */
+let activePhotos = PHOTOS.slice();
 
-const clusterView = new PhotoMap.ClusterView(photosOnly, adapter, {
+function refreshClusters() {
+  activePhotos = PHOTOS.filter(function (p) {
+    return p.kind === 'video' ? showVideos : showPhotos;
+  });
+  clusterView.setPhotos(activePhotos);
+  pendingView.setPhotos(showPhotos ? PENDING : []);
+}
+
+const clusterView = new PhotoMap.ClusterView(activePhotos, adapter, {
   gap: 80,
   onSelect: function (photoIndex, indices) {
-    /* indices 是 photosOnly 的下标，而胶片栏按 PHOTOS 的下标取照片，
-       视频穿插进来后两者会错位，必须先换回去 */
-    const index = PHOTOS.indexOf(photosOnly[photoIndex]);
+    /* 聚类用的是可能被过滤的 activePhotos，胶片栏按 PHOTOS 下标取照片 */
+    const index = PHOTOS.indexOf(activePhotos[photoIndex]);
     if (list && index >= 0) PhotoMap.highlight(list, index);
     if (indices.length < 2) {
       lightbox.open(index);
       return;
     }
     const mapped = indices
-      .map(function (i) { return PHOTOS.indexOf(photosOnly[i]); })
+      .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
       .filter(function (i) { return i >= 0; });
     currentCluster = mapped;
     strip.open(mapped);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条，不直接写盘 */
   onDrag: LIVE ? function (photoIndex, point) {
-    onPhotoDragged(PHOTOS.indexOf(photosOnly[photoIndex]), point);
+    onPhotoDragged(PHOTOS.indexOf(activePhotos[photoIndex]), point);
   } : null,
   onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, photosOnly[index], false);
-  } : null
-});
-
-const videoView = new PhotoMap.VideoMarkers(videosOnly, adapter, {
-  onSelect: function (index) {
-    lightbox.setPhotos(videosOnly, index);
-  },
-  onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, videosOnly[index], false);
+    photoMenu(cx, cy, activePhotos[index], false);
   } : null
 });
 
@@ -405,11 +408,7 @@ function applyPhotos(rows, pendingRows) {
     });
     list.scrollTop = scroll;
   }
-  photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
-  videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
-  clusterView.setPhotos(photosOnly);
-  videoView.setPhotos(videosOnly);
-  pendingView.setPhotos(pendingRows || []);
+  refreshClusters();
   if (!fitted && PHOTOS.length) {
     fitted = true;
     fitAll();

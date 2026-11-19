@@ -199,32 +199,31 @@ if (typeof map.setTilt === 'function') {
   map.getContainer().appendChild(tiltButton);
 }
 
-/* 隐藏照片标记：有时需要看清底图细节 */
-let markersHidden = false;
+/* 「照片」「视频」两个开关控制「是否参与地图」：关掉一类就从聚类输入里排除 */
+let showPhotos = true;
+let showVideos = true;
 const hidePhotosButton = document.createElement('button');
 hidePhotosButton.type = 'button';
 hidePhotosButton.className = 'pm-tool';
 hidePhotosButton.textContent = '照片';
-hidePhotosButton.title = '隐藏/显示地图上的照片标记';
+hidePhotosButton.title = '显示/隐藏地图上的照片（关闭后照片不参与聚类）';
 hidePhotosButton.addEventListener('click', function () {
-  markersHidden = !markersHidden;
-  document.body.classList.toggle('pm-hide-markers', markersHidden);
-  hidePhotosButton.classList.toggle('pm-tool-on', markersHidden);
+  showPhotos = !showPhotos;
+  hidePhotosButton.classList.toggle('pm-tool-on', !showPhotos);
+  refreshClusters();
 });
 map.getContainer().appendChild(hidePhotosButton);
 
-/* 视频标记单独一个按钮：和照片标记互不影响 */
-let videosHidden = false;
 const hideVideosButton = document.createElement('button');
 hideVideosButton.type = 'button';
 hideVideosButton.className = 'pm-tool';
 hideVideosButton.textContent = '视频';
-hideVideosButton.title = '隐藏/显示地图上的视频标记';
+hideVideosButton.title = '显示/隐藏地图上的视频（关闭后视频不参与聚类）';
 hideVideosButton.style.top = '118px';   // 排在「照片」按钮下面，不能叠在一起
 hideVideosButton.addEventListener('click', function () {
-  videosHidden = !videosHidden;
-  document.body.classList.toggle('pm-hide-video-markers', videosHidden);
-  hideVideosButton.classList.toggle('pm-tool-on', videosHidden);
+  showVideos = !showVideos;
+  hideVideosButton.classList.toggle('pm-tool-on', !showVideos);
+  refreshClusters();
 });
 map.getContainer().appendChild(hideVideosButton);
 
@@ -354,41 +353,39 @@ map.addEventListener('click', function (event) {
   strip.close();
 });
 
-/* 视频与照片分开渲染：视频独立成层，可单独开关，也不参与照片聚类 */
-let photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
-let videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
+/* 照片和视频一起聚类：同一地点的内容合成一个标记，点开在胶片里统一浏览。 */
+let activePhotos = PHOTOS.slice();
 
-const clusterView = new PhotoMap.ClusterView(photosOnly, adapter, {
+function refreshClusters() {
+  activePhotos = PHOTOS.filter(function (p) {
+    return p.kind === 'video' ? showVideos : showPhotos;
+  });
+  clusterView.setPhotos(activePhotos);
+  pendingView.setPhotos(showPhotos ? PENDING : []);
+}
+
+const clusterView = new PhotoMap.ClusterView(activePhotos, adapter, {
   gap: 80,
   onSelect: function (photoIndex, indices) {
-    /* indices 是 photosOnly 的下标，胶片栏按 PHOTOS 的下标取照片，要先换回去 */
-    const index = PHOTOS.indexOf(photosOnly[photoIndex]);
+    /* 聚类用的是可能被过滤的 activePhotos，胶片栏按 PHOTOS 下标取照片 */
+    const index = PHOTOS.indexOf(activePhotos[photoIndex]);
     if (list && index >= 0) PhotoMap.highlight(list, index);
     if (indices.length < 2) {
       lightbox.open(index);
       return;
     }
     const mapped = indices
-      .map(function (i) { return PHOTOS.indexOf(photosOnly[i]); })
+      .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
       .filter(function (i) { return i >= 0; });
     currentCluster = mapped;
     strip.open(mapped);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条 */
   onDrag: LIVE ? function (photoIndex, point) {
-    onPhotoDragged(PHOTOS.indexOf(photosOnly[photoIndex]), point);
+    onPhotoDragged(PHOTOS.indexOf(activePhotos[photoIndex]), point);
   } : null,
   onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, photosOnly[index], false);
-  } : null
-});
-
-const videoView = new PhotoMap.VideoMarkers(videosOnly, adapter, {
-  onSelect: function (index) {
-    lightbox.setPhotos(videosOnly, index);
-  },
-  onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, videosOnly[index], false);
+    photoMenu(cx, cy, activePhotos[index], false);
   } : null
 });
 
@@ -428,11 +425,7 @@ function applyPhotos(rows, pendingRows) {
     });
     list.scrollTop = scroll;
   }
-  photosOnly = PHOTOS.filter(function (p) { return p.kind !== 'video'; });
-  videosOnly = PHOTOS.filter(function (p) { return p.kind === 'video'; });
-  clusterView.setPhotos(photosOnly);
-  videoView.setPhotos(videosOnly);
-  pendingView.setPhotos(pendingRows || []);
+  refreshClusters();
   if (!fitted && PHOTOS.length) {
     fitted = true;
     fitAll();
