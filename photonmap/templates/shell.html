@@ -58,6 +58,17 @@
                      font-size: 12px; color: #c3c9d0; line-height: 1.5; }
   #settings .check input { width: auto; margin-top: 2px; flex: none; }
 
+  /* 已定位照片按文件夹折叠 */
+  .photo-folder { margin: 1px 0; }
+  .photo-folder > summary { cursor: pointer; font-size: 12px; color: #c3c9d0;
+                            padding: 4px 8px; list-style: none; user-select: none;
+                            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .photo-folder > summary::-webkit-details-marker { display: none; }
+  .photo-folder > summary::before { content: '▸ '; color: #9aa0a6; }
+  .photo-folder[open] > summary::before { content: '▾ '; }
+  .photo-folder[open] > summary { color: #8ab4f8; }
+  .photo-folder-items { padding-left: 6px; }
+
   /* 地址搜索 */
   .search-bar { display: flex; gap: 6px; padding: 0 12px 8px; }
   .search-bar input { flex: 1; min-width: 0; padding: 6px 8px; font-size: 12px; font-family: inherit;
@@ -302,6 +313,9 @@
   </div>
   <div id="groups-list"></div>
   <div id="settings" hidden>
+    <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span></div>
+    <div id="trash-list" hidden></div>
+
     <label>百度地图 AK</label>
     <input id="key-baidu" type="password" placeholder="没有 AK 时无法使用百度地图" />
     <button type="button" id="settings-save">保存并应用</button>
@@ -320,9 +334,6 @@
       <button type="button" id="folder-apply">应用</button>
     </div>
     <div class="hint" id="folder-hint">可以添加多个文件夹一起看；应用后页面会重新加载。</div>
-
-    <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span></div>
-    <div id="trash-list" hidden></div>
   </div>
   <div class="section" id="count">正在载入…</div>
   <div class="section" id="pending-head" hidden>待确认定位 <span id="pending-count">0</span>
@@ -688,7 +699,11 @@ async function geoSearch() {
     row.innerHTML =
       '<div class="nm">' + PhotoMap.esc(item.label) + '</div>' +
       '<div class="hint">' + PhotoMap.esc(item.detail || '') + '</div>';
-    row.addEventListener('click', function () { gotoPoint(item.lat, item.lon); });
+    /* 选中后收起结果，别一直挂在那里 */
+    row.addEventListener('click', function () {
+      geoResults.innerHTML = '';
+      gotoPoint(item.lat, item.lon);
+    });
     geoResults.appendChild(row);
   });
 }
@@ -741,15 +756,35 @@ function renderLists() {
     pendingList.appendChild(row);
   });
 
-  /* 点侧栏里的照片：直接跳到它在地图上的位置（不再弹灯箱） */
-  PhotoMap.renderList(list, PHOTOS, function (index) {
-    const photo = PHOTOS[index];
-    if (!photo) return;
-    const wgs = PhotoMap.coord.convert(photo.lat, photo.lon, 'wgs84', PHOTO_SYSTEM);
-    gotoPoint(wgs.lat, wgs.lon, 17);
-  }, function (index, photo) {
-    /* 已定位的照片也能随时改位置 */
-    openLocate(photo.key);
+  /* 已定位照片按文件夹分组、默认收起：照片多时平铺太长 */
+  list.innerHTML = '';
+  const groups = new Map();
+  PHOTOS.forEach(function (photo, index) {
+    const folder = photo.folder || '（根目录）';
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push({ photo: photo, index: index });
+  });
+  groups.forEach(function (items, folder) {
+    const details = document.createElement('details');
+    details.className = 'photo-folder';
+    const summary = document.createElement('summary');
+    summary.textContent = folder + '（' + items.length + ' 张）';
+    summary.title = folder;
+    details.appendChild(summary);
+    const inner = document.createElement('div');
+    inner.className = 'photo-folder-items';
+    PhotoMap.renderList(inner, items.map(function (x) { return x.photo; }), function (i) {
+      /* i 是分组内的下标；PHOTOS 的全局下标存在 items 里 */
+      const photo = items[i] && items[i].photo;
+      if (!photo) return;
+      const wgs = PhotoMap.coord.convert(photo.lat, photo.lon, 'wgs84', PHOTO_SYSTEM);
+      gotoPoint(wgs.lat, wgs.lon, 17);
+    }, function (i, photo) {
+      /* 已定位的照片也能随时改位置 */
+      openLocate(photo.key);
+    });
+    details.appendChild(inner);
+    list.appendChild(details);
   });
 }
 
