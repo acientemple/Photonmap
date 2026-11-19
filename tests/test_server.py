@@ -2362,3 +2362,28 @@ def test_no_gps_video_not_pending_even_with_stale_thumb(tmp_path):
         Image.new("RGB", (16, 16), (5, 5, 5)).save(directory / f"{key}.jpg")
     with _running(root, tmp_path) as (server, base):
         assert _get_json(base, "/api/photos")["pending"] == []
+
+
+def test_video_thumbnail_generated_by_ffmpeg(tmp_path):
+    import subprocess
+
+    from photonmap.ffmpeg_tools import get_ffmpeg
+
+    ffmpeg = get_ffmpeg()
+    if not ffmpeg:
+        pytest.skip("no ffmpeg")
+    root = tmp_path / "media"
+    root.mkdir()
+    src = root / "v.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+            "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src),
+        ],
+        check=True, timeout=120, capture_output=True,
+    )
+    write_sidecar(src, 30.0, 120.0)
+    library = PhotoLibrary(root, tmp_path / "work" / "files")
+    library.refresh()
+    row = next(p for p in library.rows()["photos"] if p["name"] == "v.mp4")
+    assert row["thumb"].endswith(".jpg")

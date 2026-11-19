@@ -37,6 +37,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from . import coords
 from .exif_reader import filename_timestamp, read_exif, read_photo
 from .exporters.html_base import COORD_LABELS, TEMPLATE_DIR, photo_row
+from .ffmpeg_tools import extract_frame
 from .fsutil import copy_with_retry, replace_with_retry, write_text_atomic
 from .geocode import Geocoder
 from .geo import prepare_timeline, suggest_sorted
@@ -684,8 +685,10 @@ class PhotoLibrary:
         thumb = thumbs / f"{name}.jpg"
         marker = markers / f"{name}.jpg"
         if record.kind == "video":
-            # 视频没有 Pillow 能解的帧：缩略图由前端截首帧经 /api/thumb 缓存。
-            # 缓存还没来时也要照常返回记录，绝不能像解码失败那样丢掉它。
+            # 视频没有 Pillow 能解的帧：先用 ffmpeg 抽首帧；抽不出来就保留占位，
+            # 记录本身照常返回（不能像照片解码失败那样丢掉）
+            if not thumb.exists():
+                extract_frame(record.path, thumb)
             if thumb.exists():
                 if not marker.exists():
                     make_square_thumbnail(thumb, marker)
