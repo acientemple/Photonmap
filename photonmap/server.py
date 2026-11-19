@@ -54,7 +54,12 @@ from .locate import (
 )
 from .models import PhotoRecord, finite_or_none
 from .scanner import MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, scan_directory
-from .video_meta import read_video_location, video_codec, video_dimensions
+from .video_meta import (
+    has_pcm_audio,
+    read_video_location,
+    video_codec,
+    video_dimensions,
+)
 from .thumbnail import make_square_thumbnail, make_thumbnail, safe_stem
 from .trash import TrashStore
 
@@ -2172,7 +2177,7 @@ class LiveHandler(BaseHTTPRequestHandler):
         codec = video_codec(source)
         dims = video_dimensions(source)
         too_large = dims is not None and max(dims) > 1920
-        if codec in ("avc1", "mp4v") and not too_large:
+        if codec in ("avc1", "mp4v") and not too_large and not has_pcm_audio(source):
             self._stream_file(source, mime)
             return
         library = self.server.library
@@ -2204,7 +2209,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             part.write_bytes(data)
             replace_with_retry(part, cached)
         codec = video_codec(cached)
-        if codec in ("avc1", "mp4v"):
+        if codec in ("avc1", "mp4v") and not has_pcm_audio(cached):
             self._stream_file(cached, "video/quicktime")
             return
         transcoded = library.assets_dir / "transcoded" / f"livp-{name}.mp4"

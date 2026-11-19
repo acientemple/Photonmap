@@ -251,3 +251,38 @@ def video_dimensions(path: Path) -> tuple[int, int] | None:
     if not info or not info[1] or not info[2]:
         return None
     return info[1], info[2]
+
+
+# 未压缩 PCM 音频：浏览器对「MP4 + PCM」这种组合支持很差，往往只出声不出画
+_PCM_CODECS = {b"lpcm", b"sowt", b"twos", b"in24", b"in32", b"fl32", b"fl64"}
+
+
+def _collect_stsd_codecs(fp, start: int, end: int, depth: int = 0, out=None) -> list[bytes]:
+    if out is None:
+        out = []
+    if depth > 8:
+        return out
+    for typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+        if typ == b"stsd":
+            if inner_end - inner_start >= 8:
+                for codec, _s, _e in _iter_boxes(fp, inner_start + 8, inner_end):
+                    out.append(codec)
+                    break
+            continue
+        _collect_stsd_codecs(fp, inner_start, inner_end, depth + 1, out)
+    return out
+
+
+def has_pcm_audio(path: Path) -> bool:
+    """音频轨是未压缩 PCM 时返回 True（这种视频交给浏览器多半只有声音）。"""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fp:
+            for typ, start, end in _iter_boxes(fp, 0, size):
+                if typ == b"moov":
+                    codecs = _collect_stsd_codecs(fp, start, end)
+                    return any(codec in _PCM_CODECS for codec in codecs)
+    except (OSError, struct.error, ValueError):
+        return False
+    return False

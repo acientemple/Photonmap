@@ -109,6 +109,20 @@ def test_video_dimensions_none_without_video(tmp_path):
     assert video_dimensions(write_mov(tmp_path / "nodim.mov", 1, 2)) is None
 
 
+def test_has_pcm_audio(tmp_path):
+    from photonmap.video_meta import has_pcm_audio
+
+    pcm = write_mov(
+        tmp_path / "pcm.mov", 1, 2, codec=b"avc1", audio_codec=b"lpcm"
+    )
+    assert has_pcm_audio(pcm) is True
+    aac = write_mov(
+        tmp_path / "aac.mov", 1, 2, codec=b"avc1", audio_codec=b"mp4a"
+    )
+    assert has_pcm_audio(aac) is False
+    assert has_pcm_audio(write_mov(tmp_path / "silent.mov", 1, 2, codec=b"avc1")) is False
+
+
 def test_video_filename_time_overrides_container(tmp_path):
     """转存后的容器时间可能被改错，时间格式的文件名优先。"""
     path = write_mov(
