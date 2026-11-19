@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import io
 import re
 import struct
 from dataclasses import dataclass
@@ -154,37 +155,29 @@ def _read_creation_time(fp, start: int, end: int) -> datetime | None:
         return None
 
 
-def _scan(path: Path) -> tuple[str | None, datetime | None]:
-    size = path.stat().st_size
-    with path.open("rb") as fp:
-        for typ, start, end in _iter_boxes(fp, 0, size):
-            if typ != b"moov":
-                continue
-            coords: str | None = None
-            created: datetime | None = None
-            for inner_typ, inner_start, inner_end in _iter_boxes(fp, start, end):
-                if inner_typ == b"mvhd":
-                    created = _read_creation_time(fp, inner_start, inner_end)
-                elif inner_typ == b"udta":
-                    text = _search_udta(fp, inner_start, inner_end)
+def _scan_stream(fp, size: int) -> tuple[str | None, datetime | None]:
+    for typ, start, end in _iter_boxes(fp, 0, size):
+        if typ != b"moov":
+            continue
+        coords: str | None = None
+        created: datetime | None = None
+        for inner_typ, inner_start, inner_end in _iter_boxes(fp, start, end):
+            if inner_typ == b"mvhd":
+                created = _read_creation_time(fp, inner_start, inner_end)
+            elif inner_typ == b"udta":
+                text = _search_udta(fp, inner_start, inner_end)
+                if text:
+                    coords = text
+            elif inner_typ == b"meta":
+                if coords is None:
+                    text = _search_meta(fp, inner_start, inner_end)
                     if text:
                         coords = text
-                elif inner_typ == b"meta":
-                    if coords is None:
-                        text = _search_meta(fp, inner_start, inner_end)
-                        if text:
-                            coords = text
-            return coords, created
+        return coords, created
     return None, None
 
 
-def read_video_location(path: Path) -> VideoLocation | None:
-    """读视频的坐标与拍摄时间；读不出来返回 None，从不抛异常。"""
-    path = Path(path)
-    try:
-        coords, created = _scan(path)
-    except (OSError, struct.error, ValueError):
-        return None
+def _build_location(coords: str | None, created: datetime | None) -> VideoLocation | None:
     if not coords:
         return None
     parsed = parse_iso6709(coords)
@@ -192,6 +185,26 @@ def read_video_location(path: Path) -> VideoLocation | None:
         return None
     lat, lon, altitude = parsed
     return VideoLocation(lat=lat, lon=lon, altitude=altitude, taken_at=created)
+
+
+def read_video_location(path: Path) -> VideoLocation | None:
+    """读视频的坐标与拍摄时间；读不出来返回 None，从不抛异常。"""
+    path = Path(path)
+    try:
+        with path.open("rb") as fp:
+            coords, created = _scan_stream(fp, path.stat().st_size)
+    except (OSError, struct.error, ValueError):
+        return None
+    return _build_location(coords, created)
+
+
+def read_video_location_bytes(data: bytes) -> VideoLocation | None:
+    """同上，但直接读内存里的字节（livp 内嵌视频用）。"""
+    try:
+        coords, created = _scan_stream(io.BytesIO(data), len(data))
+    except (struct.error, ValueError):
+        return None
+    return _build_location(coords, created)
 
 
 def _read_stsd_info(fp, start: int, end: int):

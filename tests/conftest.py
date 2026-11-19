@@ -179,13 +179,20 @@ def write_livp(
     lat: float,
     lon: float,
     taken_at: datetime | None = None,
+    static_gps: bool = True,
 ) -> Path:
-    """写一个 .livp：zip 里是带 GPS 的静态图 + 一段 mov。"""
+    """写一个 .livp：zip 里是静态图 + 一段 mov。
+
+    static_gps=False 时静态图不带 GPS（只在内嵌视频里有），用于验证回退。
+    """
     import zipfile
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.stem + ".tmp.jpg")
-    write_gps_photo(tmp, lat, lon, taken_at=taken_at)
+    if static_gps:
+        write_gps_photo(tmp, lat, lon, taken_at=taken_at)
+    else:
+        write_timed_photo(tmp, taken_at=taken_at)
     jpeg = tmp.read_bytes()
     tmp.unlink()
     with zipfile.ZipFile(path, "w") as archive:
