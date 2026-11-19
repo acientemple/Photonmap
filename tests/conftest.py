@@ -75,8 +75,7 @@ def _qt_box(typ: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", 8 + len(payload)) + typ + payload
 
 
-def write_mov(
-    path: Path,
+def _mov_bytes(
     lat: float,
     lon: float,
     taken_at: datetime | None = None,
@@ -87,15 +86,8 @@ def write_mov(
     codec: bytes | None = None,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
-) -> Path:
-    """写一个最小的 MOV：ftyp + moov(mvhd + udta/©xyz)，可选大 mdat。
-
-    构造的是足以让解析器工作的最小结构，不是可播放的真实视频。
-    via_meta=True 时把坐标放进 iOS 风格的 moov/meta/ilst；
-    meta_fullbox=True 时 meta 带 4 字节 version/flags（ISO 风格），否则直接是子 box（QuickTime/vivo 风格）。
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-
+) -> bytes:
+    """构造一个最小 MOV 的字节：ftyp + moov(mvhd + udta/©xyz)，可选大 mdat。"""
     parts = []
     if taken_at is not None:
         creation = int(taken_at.timestamp()) + 2082844800  # 1904 纪元
@@ -137,7 +129,52 @@ def write_mov(
             )
         else:
             blob += _qt_box(b"mdat", b"\x00" * extra_mdat_bytes)
-    path.write_bytes(blob)
+    return blob
+
+
+def write_mov(
+    path: Path,
+    lat: float,
+    lon: float,
+    taken_at: datetime | None = None,
+    altitude: float | None = None,
+    with_location: bool = True,
+    via_meta: bool = False,
+    meta_fullbox: bool = False,
+    codec: bytes | None = None,
+    extra_mdat_bytes: int = 0,
+    mdat_64bit: bool = False,
+) -> Path:
+    """写一个最小的 MOV（不是可播放的真实视频）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        _mov_bytes(
+            lat, lon, taken_at=taken_at, altitude=altitude,
+            with_location=with_location, via_meta=via_meta,
+            meta_fullbox=meta_fullbox, codec=codec,
+            extra_mdat_bytes=extra_mdat_bytes, mdat_64bit=mdat_64bit,
+        )
+    )
+    return path
+
+
+def write_livp(
+    path: Path,
+    lat: float,
+    lon: float,
+    taken_at: datetime | None = None,
+) -> Path:
+    """写一个 .livp：zip 里是带 GPS 的静态图 + 一段 mov。"""
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + ".tmp.jpg")
+    write_gps_photo(tmp, lat, lon, taken_at=taken_at)
+    jpeg = tmp.read_bytes()
+    tmp.unlink()
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("IMG.LIVE.jpg", jpeg)
+        archive.writestr("IMG.LIVE.mov", _mov_bytes(lat, lon, taken_at, codec=b"avc1"))
     return path
 
 

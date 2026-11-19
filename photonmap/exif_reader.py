@@ -260,4 +260,5 @@ def read_photo(
         lon=lon,
         altitude=data.altitude,
         taken_at=taken_at,
+        livp=path.suffix.lower() == ".livp",
     )

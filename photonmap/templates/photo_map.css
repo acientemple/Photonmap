@@ -94,6 +94,23 @@
 
 .pm-stage.pm-dragging { cursor: grabbing; }
 
+/* livp 的 LIVE 按钮：叠在静态图左下角，点了播放内嵌视频 */
+.pm-live-btn {
+  position: absolute;
+  left: 18px;
+  bottom: 18px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-family: inherit;
+  color: #fff;
+  background: rgba(0, 0, 0, .6);
+  border: 1px solid #6ea8fe;
+  border-radius: 14px;
+  cursor: pointer;
+}
+.pm-live-btn:hover { background: rgba(29, 78, 134, .9); }
+.pm-live-btn[hidden] { display: none; }
+
 .pm-full {
   max-width: 92%;
   max-height: 92%;

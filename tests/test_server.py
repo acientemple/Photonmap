@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from conftest import write_gps_photo, write_mov, write_timed_photo
+from conftest import write_gps_photo, write_livp, write_mov, write_timed_photo
 from PIL import Image
 
 from photonmap import coords
@@ -2429,3 +2429,17 @@ def test_transcode_route_503_when_ffmpeg_missing(tmp_path, monkeypatch):
         video = _get_json(base, "/api/photos")["photos"][0]
         status, _, _ = _raw_get(base, video["media"])
         assert status == 503
+
+
+def test_livp_row_and_video_route(tmp_path):
+    root = tmp_path / "media"
+    write_livp(root / "live.livp", 30.0, 120.0)
+    with _running(root, tmp_path) as (server, base):
+        row = _get_json(base, "/api/photos")["photos"][0]
+        assert row["kind"] == "photo"
+        assert row["livp"] is True
+        assert row["livp_media"] == "/api/livp/" + row["key"]
+        status, headers, body = _raw_get(base, row["livp_media"])
+        assert status == 200
+        assert headers.get("Content-Type") in ("video/quicktime", "video/mp4")
+        assert b"moov" in body

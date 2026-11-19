@@ -1132,7 +1132,8 @@
     root.innerHTML = [
       '<div class="pm-stage"><img class="pm-full" alt="" />' +
       '<video class="pm-video" controls playsinline preload="metadata" hidden></video>' +
-      '<div class="pm-video-error" hidden></div></div>',
+      '<div class="pm-video-error" hidden></div>' +
+      '<button type="button" class="pm-live-btn" hidden>LIVE</button></div>',
       '<div class="pm-panel">',
       '  <div class="pm-info"></div>',
       '  <div class="pm-tools">',
@@ -1153,6 +1154,7 @@
     this.img = root.querySelector('.pm-full');
     this.video = root.querySelector('.pm-video');
     this.videoError = root.querySelector('.pm-video-error');
+    this.liveBtn = root.querySelector('.pm-live-btn');
     this.info = root.querySelector('.pm-info');
     this.actions = root.querySelector('.pm-actions');
     this.counter = root.querySelector('.pm-counter');
@@ -1162,6 +1164,11 @@
     var self = this;
 
     this.el.querySelector('.pm-close').addEventListener('click', function () { self.close(); });
+    /* livp：静态图上的 LIVE 按钮，点了播放内嵌视频 */
+    this.liveBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      self.playLivp();
+    });
     /* 视频编码不受支持时（常见于 HEVC），<video> 只会静默失败 */
     this.video.addEventListener('error', function () {
       if (!self.video.getAttribute('src')) return;
@@ -1243,6 +1250,7 @@
     if (p.kind === 'video') {
       this.img.hidden = true;
       this.img.removeAttribute('src');
+      this.liveBtn.hidden = true;
       this.video.hidden = false;
       this.video.src = p.media || '';
       this.watchVideoSize();
@@ -1250,6 +1258,7 @@
       this.img.hidden = false;
       this.img.src = p.full || p.thumb || '';
       this.img.alt = p.name || '';
+      this.liveBtn.hidden = !p.livp_media;
     }
     this.scale = 1;
     this.panX = 0;
@@ -1324,8 +1333,19 @@
     this.videoError.hidden = true;
   };
 
-  Lightbox.prototype.showVideoError = function () {
+  /* livp：在灯箱里切换到内嵌视频；关掉灯箱再打开会回到静态图 */
+  Lightbox.prototype.playLivp = function () {
     var p = this.photos[this.index];
+    if (!p || !p.livp_media) return;
+    this.resetVideo();
+    this.img.hidden = true;
+    this.liveBtn.hidden = true;
+    this.video.hidden = false;
+    this.video.src = p.livp_media;
+    this.watchVideoSize();
+  };
+
+  Lightbox.prototype.showVideoError = function () {    var p = this.photos[this.index];
     this.video.hidden = true;
     this.videoError.hidden = false;
     this.videoError.innerHTML = '浏览器不支持该视频编码（无法显示画面），可 ' +

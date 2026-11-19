@@ -42,6 +42,8 @@ class PhotoRecord:
     source: str = "exif"
     # "photo" 或 "video"：视频没有真正的缩略图，前端据此走截帧与播放
     kind: str = "photo"
+    # vivo 的 Live Photo：静态图之外还内嵌一段视频，可单独播放
+    livp: bool = False
 
     @property
     def name(self) -> str:

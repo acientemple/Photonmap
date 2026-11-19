@@ -42,7 +42,7 @@ from .fsutil import copy_with_retry, replace_with_retry, write_text_atomic
 from .geocode import Geocoder
 from .geo import prepare_timeline, suggest_sorted
 from .groups import build_groups, infer
-from .imaging import open_image
+from .imaging import extract_livp_video, open_image
 from .importer import MAX_IMPORT_BYTES, import_photo, resolve_subfolder
 from .locate import (
     read_sidecar,
@@ -287,7 +287,7 @@ def _sort_key(record: PhotoRecord) -> tuple:
     return (0, stamp, str(record.path))
 
 
-_INDEX_VERSION = 2
+_INDEX_VERSION = 3
 
 
 def _record_to_json(record: PhotoRecord) -> dict:
@@ -299,6 +299,7 @@ def _record_to_json(record: PhotoRecord) -> dict:
         "taken_at": record.taken_at.isoformat() if record.taken_at else None,
         "source": record.source,
         "kind": record.kind,
+        "livp": record.livp,
         "thumbnail": str(record.thumbnail) if record.thumbnail else None,
         "marker": str(record.marker) if record.marker else None,
     }
@@ -333,6 +334,7 @@ def _entry_from_json(raw) -> dict | None:
             marker=Path(record_raw["marker"]) if record_raw.get("marker") else None,
             source=record_raw.get("source", "exif"),
             kind=record_raw.get("kind", "photo"),
+            livp=bool(record_raw.get("livp")),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -738,6 +740,7 @@ class PhotoLibrary:
             row["original"] = f"api/original/{name}"
             # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
             row["media"] = f"/api/transcode/{name}"
+            row["livp_media"] = f"/api/livp/{name}" if record.livp else ""
             try:
                 row["size"] = record.path.stat().st_size
             except OSError:
@@ -765,6 +768,7 @@ class PhotoLibrary:
             row["original"] = f"api/original/{name}"
             # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
             row["media"] = f"/api/transcode/{name}"
+            row["livp_media"] = f"/api/livp/{name}" if record.livp else ""
             try:
                 row["size"] = record.path.stat().st_size
             except OSError:
@@ -1188,6 +1192,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._send_full(path[len("/files/full/"):])
             elif path.startswith("/files/"):
                 self._send_file(path[len("/files/"):])
+            elif path.startswith("/api/livp/"):
+                self._send_livp(path[len("/api/livp/"):])
             elif path.startswith("/api/transcode/"):
                 self._send_transcode(path[len("/api/transcode/"):])
             elif path.startswith("/api/media/"):
@@ -2177,6 +2183,37 @@ class LiveHandler(BaseHTTPRequestHandler):
                         self.send_error(503, "Transcode Failed")
                         return
         self._stream_file(cached, "video/mp4")
+
+    def _send_livp(self, name: str) -> None:
+        """播放 livp 内嵌视频：先解压缓存，再按编码直接流式或转码。"""
+        source = self.server.library.source_of(name)
+        if source is None or source.suffix.lower() != ".livp":
+            self.send_error(404, "Not Found")
+            return
+        library = self.server.library
+        cached = library.assets_dir / "livp" / f"{name}.mov"
+        if not cached.exists():
+            data = extract_livp_video(source)
+            if not data:
+                self.send_error(404, "No Video")
+                return
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            part = cached.with_name(f"{cached.stem}.part{cached.suffix}")
+            part.write_bytes(data)
+            replace_with_retry(part, cached)
+        codec = video_codec(cached)
+        if codec in ("avc1", "mp4v"):
+            self._stream_file(cached, "video/quicktime")
+            return
+        transcoded = library.assets_dir / "transcoded" / f"livp-{name}.mp4"
+        if not transcoded.exists():
+            with self.server.transcode_lock("livp-" + name):
+                if not transcoded.exists():
+                    transcoded.parent.mkdir(parents=True, exist_ok=True)
+                    if not transcode_h264(cached, transcoded):
+                        self.send_error(503, "Transcode Failed")
+                        return
+        self._stream_file(transcoded, "video/mp4")
 
     def _stream_file(self, source: Path, mime: str) -> None:
         """按 Range 流式发送一个文件。"""
