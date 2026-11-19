@@ -1,0 +1,212 @@
+import base64
+import contextlib
+import io
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from conftest import write_gps_photo, write_livp, write_mov, write_timed_photo
+from PIL import Image
+
+from photonmap import coords
+from photonmap import server as server_module
+from photonmap.exif_reader import read_photo
+from photonmap.locate import remove_sidecar, sidecar_path, write_sidecar
+from photonmap.server import (
+    AMAP_TILES,
+    GOOGLE_TILES,
+    PhotoLibrary,
+    asset_key,
+    build_server,
+)
+from test_helpers import (
+    TILES,
+    _get_json,
+    _group_tokens,
+    _import,
+    _jpeg_b64,
+    _library,
+    _open_token,
+    _open_tokens,
+    _post_json,
+    _post_thumb,
+    _post_trash,
+    _raw_get,
+    _running,
+    _shell_engines,
+    _trash_items,
+    _video_root,
+)
+
+
+def test_google_and_amap_need_no_key(photo_dir, tmp_path):
+    """Google 与高德走官方公开瓦片，没有密钥也能用。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        engines = _shell_engines(base)
+        assert engines["google"]["available"] is True
+        assert engines["amap"]["available"] is True
+        # 百度仍然要自己的 AK
+        assert engines["baidu"]["available"] is False
+        assert engines["baidu"]["reason"] == "缺少密钥"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_baidu_available_with_ak(photo_dir, tmp_path):
+    """给了百度 AK 就该能用。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0,
+                          baidu_ak="测试AK")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        engines = _shell_engines(base)
+        assert engines["baidu"]["available"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_google_engine_serves_free_tiles(photo_dir, tmp_path):
+    """Google 引擎用官方瓦片渲染，不需要 api_key。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/google") as res:
+            page = res.read().decode("utf-8")
+        assert "mt1.google.com" in page
+        assert "lyrs=m" in page and "lyrs=s" in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_amap_engine_serves_free_tiles(photo_dir, tmp_path):
+    """高德引擎用公开瓦片渲染。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/amap") as res:
+            page = res.read().decode("utf-8")
+        assert "is.autonavi.com" in page
+        assert '"subdomains"' in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_google_engine_uses_gcj02(photo_dir, tmp_path):
+    """Google / 高德在国内是 GCJ-02 基准，接口要按 gcj02 返回坐标。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/api/photos?system=gcj02") as res:
+            payload = json.loads(res.read().decode("utf-8"))
+        with urllib.request.urlopen(base + "/api/photos") as res:
+            wgs = json.loads(res.read().decode("utf-8"))
+        shifted = payload["photos"][0]
+        origin = wgs["photos"][0]
+        assert shifted["lat"] != origin["lat"] or shifted["lon"] != origin["lon"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rows_convert_from_library_system(photo_dir, tmp_path):
+    """库基准不是 wgs84 时，换算只能做一次。
+
+    行里的坐标已经是库基准了，再换算就得带上 source，
+    否则偏移过的值会被当成 WGS-84 又偏一次。
+    """
+    library = PhotoLibrary(photo_dir, tmp_path / "files", coord_system="gcj02")
+    library.refresh()
+
+    row = library.rows("bd09")["photos"][0]
+    origin = library.rows("wgs84")["photos"][0]
+    expected_lat, expected_lon = coords.convert(origin["wgs_lat"], origin["wgs_lon"], "bd09")
+    assert row["lat"] == pytest.approx(expected_lat, abs=1e-6)
+    assert row["lon"] == pytest.approx(expected_lon, abs=1e-6)
+
+
+def test_pending_candidates_follow_library_system(photo_dir, tmp_path):
+    """待确认照片的候选位置要和照片坐标用同一个基准。"""
+    write_timed_photo(photo_dir / "no_gps.jpg", datetime(2024, 5, 1, 12, 45, 0))
+    library = PhotoLibrary(photo_dir, tmp_path / "files", coord_system="gcj02")
+    library.refresh()
+
+    candidate = library.rows("gcj02")["pending"][0]["candidate"]
+    assert candidate is not None
+    # 候选夹在两张已定位照片之间，WGS-84 下就是两者的中点
+    wgs_lat = (31.2304 + 31.2400) / 2
+    wgs_lon = (121.4737 + 121.4800) / 2
+    expected_lat, expected_lon = coords.convert(wgs_lat, wgs_lon, "gcj02")
+    assert candidate["lat"] == pytest.approx(expected_lat, abs=1e-6)
+    assert candidate["lon"] == pytest.approx(expected_lon, abs=1e-6)
+
+
+def test_sidecar_overrides_exif_gps(photo_dir, tmp_path):
+    """人工标定的旁车位置要盖过相机 GPS。
+
+    否则「随时改一下位置」对已经有 GPS 的照片根本不生效——旁车被忽略了。
+    """
+    library = PhotoLibrary(photo_dir, tmp_path / "files")
+    library.refresh()
+    key = asset_key(photo_dir / "IMG_0001.jpg")
+    before = next(row for row in library.rows()["photos"] if row["key"] == key)
+    assert before["lat"] == pytest.approx(31.2304, abs=1e-4)
+    assert before["source"] == "exif"
+
+    write_sidecar(photo_dir / "IMG_0001.jpg", 22.5, 114.0)
+    library.refresh()
+    after = next(row for row in library.rows()["photos"] if row["key"] == key)
+    assert after["lat"] == pytest.approx(22.5, abs=1e-4)
+    assert after["source"] == "sidecar"
+
+
+def test_engine_tiles_declare_per_layer_system():
+    """每片底图都要声明自己的坐标基准——Google 三层并不一致。"""
+    google = {tile["name"]: tile for tile in GOOGLE_TILES}
+    assert google["路网"]["coord_system"] == "gcj02"
+    assert google["卫星"]["coord_system"] == "wgs84"
+    assert google["混合"]["coord_system"] == "wgs84"
+
+    amap = {tile["name"]: tile for tile in AMAP_TILES}
+    assert set(amap) == {"路网", "卫星", "混合"}
+    assert all(tile["coord_system"] == "gcj02" for tile in AMAP_TILES)
+    # 混合层 = 卫星影像 + 一层透明的路网标注
+    assert amap["混合"]["overlay"]["url"].startswith("https://webst0")
+    assert "style=8" in amap["混合"]["overlay"]["url"]
+
+
+def test_amap_engine_page_has_hybrid_overlay(photo_dir, tmp_path):
+    """高德引擎的页面要带上混合层与逐层基准。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/amap") as res:
+            page = res.read().decode("utf-8")
+        assert '"overlay"' in page
+        assert '"coord_system": "gcj02"' in page
+        assert "baselayerchange" in page
+        assert "layerSystems" in page
+    finally:
+        server.shutdown()
