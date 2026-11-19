@@ -16,7 +16,7 @@ from pathlib import Path
 from . import __version__, coords
 from .exif_reader import filename_timestamp, read_exif, read_photo
 from .geo import prepare_timeline, suggest_sorted
-from .locate import read_sidecar, remove_sidecar, write_sidecar
+from .locate import read_sidecar, remove_sidecar, write_exif_gps, write_sidecar
 from .locations import load_locations, parse_location
 from .models import PhotoRecord
 from .scanner import scan_directory
@@ -221,12 +221,45 @@ def cmd_locate(args) -> int:
 
     dry_run = bool(args.dry_run)
 
-    if not (args.apply_candidates or args.set or args.clear):
+    if not (args.apply_candidates or args.set or args.clear or args.embed_sidecars):
         print(
-            "错误: 至少要指定一种动作：--apply-candidates / --set / --clear",
+            "错误: 至少要指定一种动作：--apply-candidates / --set / --clear / --embed-sidecars",
             file=sys.stderr,
         )
         return 2
+
+    if args.embed_sidecars:
+        selected = _select_files(files, args.files, args.all or not args.files)
+        if not selected:
+            print("没有匹配到照片", file=sys.stderr)
+            return 1
+        if args.backup_dir:
+            backup_dir = Path(args.backup_dir)
+        else:
+            from .server import default_workdir
+
+            backup_dir = default_workdir(src) / "backups"
+        embedded = 0
+        skipped = 0
+        for path in selected:
+            sidecar = read_sidecar(path)
+            if sidecar is None:
+                skipped += 1
+                continue
+            if dry_run:
+                print(f"[dry-run] {path.name}: {sidecar[0]:.6f}, {sidecar[1]:.6f}")
+                embedded += 1
+                continue
+            if write_exif_gps(path, sidecar[0], sidecar[1], backup_dir=backup_dir):
+                embedded += 1
+                if args.delete_sidecar:
+                    remove_sidecar(path)
+            else:
+                skipped += 1
+        verb = "将写入" if dry_run else "已写入"
+        extra = f"，跳过 {skipped} 张（没有旁车或不支持该格式）" if skipped else ""
+        print(f"{verb} EXIF {embedded} 张{extra}")
+        return 0
 
     if args.apply_candidates:
         # --apply-candidates 不指定范围时，默认处理目录里的全部照片
@@ -496,6 +529,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear",
         action="store_true",
         help="清除选中的照片的人工定位（退回相机 GPS 或待确认）",
+    )
+    p_locate.add_argument(
+        "--embed-sidecars",
+        action="store_true",
+        help="把旁车文件里的坐标写进照片 EXIF（会先备份原图）",
+    )
+    p_locate.add_argument(
+        "--delete-sidecar",
+        action="store_true",
+        help="与 --embed-sidecars 配合：写入成功后删掉旁车文件",
+    )
+    p_locate.add_argument(
+        "--backup-dir",
+        default=None,
+        help="改写 EXIF 前的备份目录（默认放在工作目录的 backups 下）",
     )
     p_locate.add_argument(
         "--files",
