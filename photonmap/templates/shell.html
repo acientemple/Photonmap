@@ -2666,7 +2666,8 @@ document.addEventListener('keydown', function (event) {
 const splitter = document.getElementById('splitter');
 
 function applySideWidth(width) {
-  const max = Math.max(220, window.innerWidth - 320);
+  /* 只留 40px 给地图：侧栏可以拉得很宽，但不至于把地图完全挤没 */
+  const max = Math.max(220, window.innerWidth - 40);
   const w = Math.min(Math.max(width, 220), max);
   document.documentElement.style.setProperty('--side-w', w + 'px');
   try { localStorage.setItem('photonmap.sideWidth', String(w)); } catch (e) {}
