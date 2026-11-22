@@ -10,10 +10,11 @@ if %errorlevel% neq 0 (
     echo 未找到 Inno Setup，正在自动下载安装...
 
     echo 下载 Inno Setup 安装程序...
-    powershell -Command "Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is-6.3.2.exe' -OutFile 'inno_setup_installer.exe'"
-
+    rem 官方 GitHub 发布页 + 写死的 SHA-256；校验不过就删掉，绝不执行
+    rem （详见 build_installer.ps1 里同样的校验逻辑）
+    powershell -NoProfile -File "packaging\download_inno_setup.ps1"
     if %errorlevel% neq 0 (
-        echo 下载失败！请手动下载 Inno Setup:
+        echo 下载或校验失败！请手动下载 Inno Setup:
         echo https://jrsoftware.org/isinfo.php
         pause
         exit /b 1
@@ -21,10 +22,10 @@ if %errorlevel% neq 0 (
 
     echo 开始安装 Inno Setup...
     echo 请在安装过程中选择默认选项...
-    start /wait inno_setup_installer.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+    start /wait "%TEMP%\innosetup_install.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
     echo 清理安装文件...
-    del inno_setup_installer.exe
+    del "%TEMP%\innosetup_install.exe" >nul 2>&1
 
     echo 重新检查 Inno Setup...
     where iscc >nul 2>&1

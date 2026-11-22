@@ -43,7 +43,10 @@ VersionInfoProductVersion={#MyAppVersion}
 VersionInfoCopyright=Copyright (C) 2026 {#MyAppPublisher}
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 简体中文语言包随仓库走（packaging\languages\），不联网下载、
+; 也不往编译器安装目录里塞文件——第三方 .isl 里可以写 [Run]，
+; 那是会被安装器执行的，装到编译器目录等于把代码交给第三方。
+Name: "chinesesimp"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]

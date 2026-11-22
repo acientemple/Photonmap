@@ -1,0 +1,123 @@
+"""打包脚本的供应链防护：摘要写死、只用官方源、语言包随仓库走。
+
+这些脚本会下载并**执行**第三方二进制（Inno Setup 安装包），
+一旦下载源被投毒，攻击者就能在打包机上执行任意代码。
+下面的用例把「固定摘要 + 只用官方源」钉死，防止以后被改回去。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGING = ROOT / "packaging"
+
+# 仓库里随附的中文语言包（来自 Inno Setup 官方翻译，与 Inno Setup 6 自带的那份一致）
+ISL_PATH = PACKAGING / "languages" / "ChineseSimplified.isl"
+ISL_SHA256 = "bf0751fa176569c6faa2f6e17ed2734617bef325d5cc06eae030fdd0258ee778"
+
+PY_SCRIPTS = [
+    "create_master_setup.py",
+    "setup_builder.py",
+    "setup_launcher.py",
+]
+ALL_SCRIPTS = PY_SCRIPTS + [
+    "build_installer.ps1",
+    "download_inno_setup.ps1",
+    "build_installer.bat",
+]
+# 自己下载安装包的脚本：必须自己写死摘要
+DOWNLOADERS = PY_SCRIPTS + ["build_installer.ps1", "download_inno_setup.ps1"]
+
+
+def _load(name: str):
+    """按路径加载 packaging 下的脚本（那目录不是包）。"""
+    path = PACKAGING / name
+    spec = importlib.util.spec_from_file_location(f"packaging_{path.stem}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_vendored_language_file_matches_pinned_digest():
+    assert ISL_PATH.exists(), "中文语言包应随仓库走，不要联网下载"
+    actual = hashlib.sha256(ISL_PATH.read_bytes()).hexdigest()
+    assert actual == ISL_SHA256, "语言包内容变了：确认后再更新 ISL_SHA256"
+
+
+def test_iss_references_vendored_language_file():
+    """[Languages] 必须指向仓库内的语言包，而不是编译器的 Languages 目录。"""
+    text = (PACKAGING / "photonmap.iss").read_text(encoding="utf-8")
+    assert 'MessagesFile: "languages\\ChineseSimplified.isl"' in text
+    assert "compiler:Languages\\ChineseSimplified.isl" not in text
+
+
+def test_no_third_party_download_sources():
+    """只允许发行方自己的 GitHub 发布页。"""
+    forbidden = ("download.php", "fastgit", "tsinghua", "tuna")
+    for name in ALL_SCRIPTS:
+        text = (PACKAGING / name).read_text(encoding="utf-8").lower()
+        for token in forbidden:
+            assert token not in text, f"{name} 里还有第三方下载源：{token}"
+
+
+@pytest.mark.parametrize("name", DOWNLOADERS)
+def test_pinned_digests_look_like_sha256(name):
+    """写死的摘要必须是 64 位十六进制。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    digests = re.findall(r"[\"']([0-9a-f]{64})[\"']", text)
+    assert digests, f"{name} 里没有写死 SHA-256"
+    for digest in digests:
+        assert len(digest) == 64
+
+
+def test_bat_delegates_to_verified_download():
+    """bat 自己不下载，交给会校验摘要的 download_inno_setup.ps1。"""
+    text = (PACKAGING / "build_installer.bat").read_text(encoding="utf-8")
+    assert "download_inno_setup.ps1" in text
+    assert "Invoke-WebRequest" not in text
+
+
+@pytest.mark.parametrize("name", PY_SCRIPTS)
+def test_python_scripts_verify_before_executing(name):
+    """下载之后必须先校验摘要，再校验签名，最后才执行。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    assert "sha256" in text.lower(), f"{name} 没有校验 SHA-256"
+    assert "AuthenticodeSignature" in text or "verify_signature" in text, (
+        f"{name} 没有校验数字签名"
+    )
+
+
+def test_verify_digest_deletes_file_on_mismatch(tmp_path):
+    """摘要对不上就把文件删掉——不能留下一个没校验过的可执行文件。"""
+    module = _load("create_master_setup.py")
+    target = tmp_path / "fake.exe"
+    target.write_bytes(b"not the real installer")
+
+    assert module.verify_digest(target, "0" * 64) is False
+    assert not target.exists(), "摘要不符的文件应被删除"
+
+
+def test_verify_digest_accepts_matching_file(tmp_path):
+    module = _load("create_master_setup.py")
+    target = tmp_path / "fake.exe"
+    payload = b"hello"
+    target.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()
+
+    assert module.verify_digest(target, expected) is True
+    assert target.exists()
+
+
+def test_inno_setup_pins_cover_multiple_versions():
+    """create_master_setup.py 要能退到旧版本，每个版本都得有摘要。"""
+    module = _load("create_master_setup.py")
+    assert len(module.INNO_SETUP_FILES) >= 2
+    for url, digest in module.INNO_SETUP_FILES:
+        assert url.startswith("https://github.com/jrsoftware/issrc/releases/download/")
+        assert re.fullmatch(r"[0-9a-f]{64}", digest)

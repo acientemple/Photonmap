@@ -4,6 +4,7 @@ PhotonMap 安装程序启动器
 自包含安装程序的入口点
 """
 
+import hashlib
 import os
 import sys
 import subprocess
@@ -11,43 +12,94 @@ import tempfile
 import shutil
 from pathlib import Path
 
+# Inno Setup 官方安装包：只从发行方自己的 GitHub 发布页取，版本写死，
+# SHA-256 取自 jrsoftware/issrc 的 Release API。
+# 不用第三方镜像：镜像被投毒时，摘要校验这一步就能挡住。
+INNO_SETUP_URL = (
+    "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+)
+INNO_SETUP_SHA256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
+
+# 允许的数字签名发布者：Inno Setup 现在的发布者是 Pyrsys B.V.，旧版本是 JR Software。
+INNO_SIGNER_KEYWORDS = ("Pyrsys", "JR Software")
+
+
+def sha256_of(path) -> str:
+    """文件的 SHA-256（十六进制小写）。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_signature(path) -> bool:
+    """检查 Authenticode 数字签名。非 Windows 或调不动 PowerShell 时放行
+    （摘要校验已经挡住了内容被替换的情况）。"""
+    if os.name != "nt":
+        return True
+    script = (
+        "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
+        "$s.Status + '|' + $s.SignerCertificate.Subject"
+    ) % str(path).replace("'", "''")
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=60,
+        )
+        out = (result.stdout or "").strip()
+    except Exception as exc:
+        print(f"签名检查跳过: {exc}")
+        return True
+    status, _, subject = out.partition("|")
+    if status != "Valid":
+        print(f"数字签名无效: {status}")
+        return False
+    if not any(word.lower() in (subject or "").lower() for word in INNO_SIGNER_KEYWORDS):
+        print(f"签名发布者不对: {subject}")
+        return False
+    return True
+
+
 def download_inno_setup():
-    """下载 Inno Setup"""
+    """下载 Inno Setup 安装包：校验 SHA-256 与数字签名后才返回路径"""
     print("正在下载 Inno Setup...")
 
-    # 使用多个镜像源
-    mirrors = [
-        "https://jrsoftware.org/download.php/is-6.3.2.exe",  # 官方源
-        "https://mirrors.tuna.tsinghua.edu.cn/jrsoftware/is-6.3.2.exe",  # 清华镜像
-        "https://hub.fastgit.xyz/jrsoftware/download.php/is-6.3.2.exe",  # GitHub 镜像
-    ]
+    import requests
 
-    inno_installer = "inno_setup.exe"
+    handle, tmp_name = tempfile.mkstemp(prefix="innosetup_", suffix=".exe")
+    os.close(handle)
+    inno_installer = tmp_name
 
-    for i, url in enumerate(mirrors):
-        print(f"尝试镜像源 {i+1}/{len(mirrors)}: {url}")
-        try:
-            import requests
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
+    try:
+        print(f"下载源: {INNO_SETUP_URL}")
+        response = requests.get(INNO_SETUP_URL, stream=True, timeout=120)
+        response.raise_for_status()
+        with open(inno_installer, "wb") as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+    except Exception as e:
+        print(f"下载失败: {e}")
+        if os.path.exists(inno_installer):
+            os.remove(inno_installer)
+        return None
 
-            with open(inno_installer, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
+    actual = sha256_of(inno_installer)
+    if actual != INNO_SETUP_SHA256:
+        print(f"SHA-256 校验失败：期望 {INNO_SETUP_SHA256}")
+        print(f"             实际 {actual}")
+        os.remove(inno_installer)
+        return None
+    print("SHA-256 校验通过")
 
-            print("下载完成！")
-            return inno_installer
+    if not verify_signature(inno_installer):
+        print("签名校验失败，已删除下载文件")
+        os.remove(inno_installer)
+        return None
 
-        except Exception as e:
-            print(f"下载失败: {e}")
-            if os.path.exists(inno_installer):
-                os.remove(inno_installer)
-            continue
+    print("下载完成！")
+    return inno_installer
 
-    print("所有镜像源都失败了！")
-    print("请手动下载 Inno Setup:")
-    print("https://jrsoftware.org/isinfo.php")
-    return None
 
 def extract_inno_setup(iscc_path):
     """提取 Inno Setup 编译器"""
@@ -63,6 +115,11 @@ def extract_inno_setup(iscc_path):
         # 找到编译器
         compiler_path = temp_path / "compiler" / "iscc.exe"
         if compiler_path.exists():
+            # 提取出来的 iscc.exe 也要验签名：编译器出的安装包是要发给用户的
+            if not verify_signature(compiler_path):
+                print("错误: 提取出的 iscc.exe 签名无效")
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return None, None
             return str(compiler_path), temp_path
         else:
             print("错误: 未找到 iscc.exe")
@@ -71,6 +128,7 @@ def extract_inno_setup(iscc_path):
         print(f"提取失败: {e}")
         shutil.rmtree(temp_dir, ignore_errors=True)
         return None, None
+
 
 def build_setup():
     """构建安装程序"""
@@ -130,6 +188,7 @@ def build_setup():
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+
 def main():
     """主函数"""
     print("=" * 60)
@@ -138,7 +197,7 @@ def main():
     print()
 
     print("这个工具将:")
-    print("1. 自动下载 Inno Setup")
+    print("1. 自动下载 Inno Setup（校验 SHA-256 与数字签名）")
     print("2. 构建 PhotonMap 安装程序")
     print("3. 生成 setup.exe")
     print()
@@ -156,6 +215,7 @@ def main():
         print("构建失败！")
         print("=" * 60)
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

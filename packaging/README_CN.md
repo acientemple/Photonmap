@@ -12,9 +12,9 @@
 - ✅ 所有依赖包都可以在国内下载
 
 ### 国内镜像源配置
-- Python 包管理器使用清华镜像源
-- Inno Setup 提供多个下载镜像
-- 自动重试机制确保下载成功
+- Python 包管理器使用清华镜像源（只影响 pip 装依赖，不影响我们下载可执行文件）
+- Inno Setup 安装包**只从官方 GitHub 发布页下载**，不经过任何第三方镜像
+- 下载后会校验 SHA-256 与数字签名，对不上就直接删掉、不执行
 
 ## 🚀 构建步骤
 
@@ -59,14 +59,22 @@ packaging\build_master_setup.bat
 
 ## 🔧 国内网络优化
 
-### 自动镜像切换
-程序会自动尝试以下镜像源：
-1. 官方源：jrsoftware.org
-2. 清华镜像：mirrors.tuna.tsinghua.edu.cn
-3. GitHub 镜像：hub.fastgit.xyz
+### 下载源与校验
+Inno Setup 安装包只从发行方自己的 GitHub 发布页下载：
+
+1. `https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe`
+2. `https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe`
+3. `https://github.com/jrsoftware/issrc/releases/download/is-6_3_2/innosetup-6.3.2.exe`
+
+每个版本都写死了 SHA-256（取自 jrsoftware/issrc 的 Release API），下载后先校验摘要，
+再校验 Authenticode 数字签名（发布者必须是 Pyrsys B.V. / JR Software），
+**任何一项对不上就把文件删掉、绝不执行**。换版本时记得同步更新摘要。
+
+> 曾经用过的 `jrsoftware.org/download.php/is-6.3.2.exe`、清华镜像、
+> `hub.fastgit.xyz` 代理都已下线或不可信，不再使用。
 
 ### 依赖包加速
-- 使用清华 PyPI 镜像
+- 使用清华 PyPI 镜像（只用于装 Python 依赖）
 - 超时设置：30秒
 - 自动重试机制
 

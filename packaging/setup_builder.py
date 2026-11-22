@@ -4,6 +4,7 @@ PhotonMap 自包含安装程序构建器
 将所有依赖和构建流程打包成一个 setup.exe
 """
 
+import hashlib
 import os
 import sys
 import shutil
@@ -12,11 +13,57 @@ import requests
 import tempfile
 from pathlib import Path
 
-def download_file(url, filename):
-    """下载文件"""
+# Inno Setup 官方安装包：只从发行方自己的 GitHub 发布页取，版本写死，
+# SHA-256 取自 jrsoftware/issrc 的 Release API。
+# 不用第三方镜像：镜像被投毒时，摘要校验这一步就能挡住。
+INNO_SETUP_URL = (
+    "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+)
+INNO_SETUP_SHA256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
+
+# 允许的数字签名发布者：Inno Setup 现在的发布者是 Pyrsys B.V.，旧版本是 JR Software。
+INNO_SIGNER_KEYWORDS = ("Pyrsys", "JR Software")
+
+def sha256_of(path) -> str:
+    """文件的 SHA-256（十六进制小写）。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def verify_signature(path) -> bool:
+    """检查 Authenticode 数字签名。非 Windows 或调不动 PowerShell 时放行
+    （摘要校验已经挡住了内容被替换的情况）。"""
+    if os.name != "nt":
+        return True
+    script = (
+        "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
+        "$s.Status + '|' + $s.SignerCertificate.Subject"
+    ) % str(path).replace("'", "''")
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=60,
+        )
+        out = (result.stdout or "").strip()
+    except Exception as exc:
+        print(f"签名检查跳过: {exc}")
+        return True
+    status, _, subject = out.partition("|")
+    if status != "Valid":
+        print(f"数字签名无效: {status}")
+        return False
+    if not any(word.lower() in (subject or "").lower() for word in INNO_SIGNER_KEYWORDS):
+        print(f"签名发布者不对: {subject}")
+        return False
+    return True
+
+def download_file(url, filename, expected_sha256=None):
+    """下载文件；给了期望摘要就校验，不符就删掉并失败"""
     print(f"正在下载 {filename}...")
     try:
-        response = requests.get(url, stream=True)
+        response = requests.get(url, stream=True, timeout=120)
         response.raise_for_status()
         total_size = int(response.headers.get('content-length', 0))
 
@@ -29,10 +76,22 @@ def download_file(url, filename):
                     percent = (downloaded / total_size) * 100
                     print(f"\r下载进度: {percent:.1f}%", end='')
         print()
-        return True
     except Exception as e:
         print(f"\n下载失败: {e}")
         return False
+
+    if expected_sha256:
+        actual = sha256_of(filename)
+        if actual != expected_sha256:
+            print(f"\nSHA-256 校验失败：期望 {expected_sha256}")
+            print(f"             实际 {actual}")
+            try:
+                os.remove(filename)
+            except OSError:
+                pass
+            return False
+        print("SHA-256 校验通过")
+    return True
 
 def extract_inno_setup(iscc_path, temp_dir):
     """提取 Inno Setup 编译器"""
@@ -51,6 +110,11 @@ def extract_inno_setup(iscc_path, temp_dir):
         print("错误: 未找到 iscc.exe")
         return None
 
+    # 提取出来的编译器也要验签名：它出的安装包是要发给用户的
+    if not verify_signature(compiler_path):
+        print("错误: 提取出的 iscc.exe 签名无效")
+        return None
+
     return str(compiler_path)
 
 def create_setup_exe():
@@ -65,11 +129,13 @@ def create_setup_exe():
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
 
-        # 下载 Inno Setup
-        inno_url = "https://jrsoftware.org/download.php/is-6.3.2.exe"
+        # 下载 Inno Setup（官方发布页 + 摘要校验 + 签名校验）
         inno_installer = temp_path / "inno_setup.exe"
 
-        if not download_file(inno_url, str(inno_installer)):
+        if not download_file(INNO_SETUP_URL, str(inno_installer), INNO_SETUP_SHA256):
+            return False
+        if not verify_signature(inno_installer):
+            print("错误: 下载到的安装包签名无效")
             return False
 
         # 提取 Inno Setup 编译器

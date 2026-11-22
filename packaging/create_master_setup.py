@@ -5,14 +5,14 @@
 流程：
   1. 检查 dist\\PhotonMap 目录版程序是否存在
   2. 检查 Inno Setup 编译器（ISCC.exe），没有就自动下载并静默安装
-  3. 检查中文语言包，没有就自动下载
-  4. 调用 ISCC 编译 packaging\\photonmap.iss
-  5. 输出 dist\\PhotonMap_Setup_<版本>.exe
+  3. 调用 ISCC 编译 packaging\\photonmap.iss
+  4. 输出 dist\\PhotonMap_Setup_<版本>.exe
 
 用法：
   python packaging\\create_master_setup.py
 """
 
+import hashlib
 import os
 import sys
 import shutil
@@ -23,18 +23,30 @@ from pathlib import Path
 
 VERSION = "0.1.0"
 
-# Inno Setup 官方安装包（GitHub 发布页，国内可访问）
-INNO_SETUP_URLS = [
-    "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe",
-    "https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe",
+# Inno Setup 官方安装包：只从发行方自己的 GitHub 发布页取，版本写死，
+# SHA-256 取自 jrsoftware/issrc 的 Release API（发行方发布的摘要）。
+# 不用第三方镜像：镜像被投毒时，摘要校验这一步就能挡住。
+INNO_SETUP_FILES = [
+    (
+        "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe",
+        "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c",
+    ),
+    (
+        "https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe",
+        "fa73bf47a4da250d185d07561c2bfda387e5e20db77e4570004cf6a133cc10b1",
+    ),
+    (
+        "https://github.com/jrsoftware/issrc/releases/download/is-6_3_2/innosetup-6.3.2.exe",
+        "8230c521688841b590d5f62a21dfa1603db1c7c04c8b652ba237e9a248c40cde",
+    ),
 ]
 
-# 非官方简体中文语言包
-CHINESE_ISL_URLS = [
-    "https://raw.githubusercontent.com/kira-96/Inno-Setup-Chinese-Simplified-Translation/master/ChineseSimplified.isl",
-]
+# 允许的数字签名发布者：Inno Setup 现在的发布者是 Pyrsys B.V.，
+# 旧版本是 JR Software。两个都放行，其他一律拒绝。
+INNO_SIGNER_KEYWORDS = ("Pyrsys", "JR Software")
 
-# 常见安装位置
+# 常见安装位置。C:\temp 是任何用户都能写的目录，
+# 所以下面每个候选都要再验一次数字签名（见 find_iscc）。
 ISCC_CANDIDATES = [
     r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
     r"C:\Program Files\Inno Setup 6\ISCC.exe",
@@ -46,47 +58,114 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def download(urls, dest: Path, label: str) -> bool:
-    """依次尝试多个 URL 下载到 dest"""
-    for i, url in enumerate(urls, 1):
-        log(f"  下载 {label} ({i}/{len(urls)}): {url}")
+def sha256_of(path) -> str:
+    """文件的 SHA-256（十六进制小写）。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_digest(path, expected: str) -> bool:
+    """校验 SHA-256；不匹配就删掉文件并返回 False（没校验过的二进制绝不执行）。"""
+    actual = sha256_of(path)
+    if actual == expected:
+        return True
+    log(f"  SHA-256 校验失败：期望 {expected}")
+    log(f"               实际 {actual}")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return False
+
+
+def verify_signature(path) -> bool:
+    """检查 Authenticode 数字签名。非 Windows 或调不动 PowerShell 时放行
+    （摘要校验已经挡住了内容被替换的情况）。"""
+    if os.name != "nt":
+        return True
+    script = (
+        "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
+        "$s.Status + '|' + $s.SignerCertificate.Subject"
+    ) % str(path).replace("'", "''")
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=60,
+        )
+        out = (result.stdout or "").strip()
+    except Exception as exc:  # 没装 PowerShell 等情况
+        log(f"  签名检查跳过：{exc}")
+        return True
+    status, _, subject = out.partition("|")
+    if status != "Valid":
+        log(f"  数字签名无效：{status}")
+        return False
+    if not any(word.lower() in (subject or "").lower() for word in INNO_SIGNER_KEYWORDS):
+        log(f"  签名发布者不对：{subject}")
+        return False
+    return True
+
+
+def download_inno_setup(dest: Path) -> bool:
+    """下载 Inno Setup 安装包到 dest：先校验 SHA-256，再校验数字签名。"""
+    for url, expected in INNO_SETUP_FILES:
+        log(f"  下载 Inno Setup: {url}")
+        handle, tmp_name = tempfile.mkstemp(prefix="innosetup_", suffix=".exe")
+        os.close(handle)
+        tmp = Path(tmp_name)
         try:
-            with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as f:
-                shutil.copyfileobj(resp, f)
-            if dest.stat().st_size > 1024:
-                log(f"  下载完成: {dest.stat().st_size / 1024 / 1024:.1f} MB")
-                return True
-        except Exception as e:
-            log(f"  失败: {e}")
+            with urllib.request.urlopen(url, timeout=120) as resp, open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        except Exception as exc:
+            log(f"  失败：{exc}")
+            tmp.unlink(missing_ok=True)
+            continue
+        if not verify_digest(tmp, expected):
+            log("  摘要不符，已删除，换下一个版本")
+            continue
+        if not verify_signature(tmp):
+            log("  签名不对，已删除，换下一个版本")
+            tmp.unlink(missing_ok=True)
+            continue
+        log(f"  校验通过（SHA-256 + 数字签名），{tmp.stat().st_size / 1024 / 1024:.1f} MB")
+        shutil.move(str(tmp), str(dest))
+        return True
     return False
 
 
 def find_iscc():
-    """查找 ISCC.exe"""
-    # PATH 中
+    """查找 ISCC.exe。找到的每个候选都要验数字签名：
+    C:\\temp 这类公共目录里的可执行文件可能被人替换过。"""
+    candidates = []
     found = shutil.which("ISCC")
     if found:
-        return Path(found)
-    # 常见路径
-    for p in ISCC_CANDIDATES:
-        if Path(p).exists():
-            return Path(p)
-    # 注册表 / 环境变量
+        candidates.append(Path(found))
+    candidates.extend(Path(p) for p in ISCC_CANDIDATES)
     for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
         base = os.environ.get(env)
         if base:
-            p = Path(base) / "Inno Setup 6" / "ISCC.exe"
-            if p.exists():
-                return p
+            candidates.append(Path(base) / "Inno Setup 6" / "ISCC.exe")
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        if not verify_signature(candidate):
+            log(f"  跳过签名无效的编译器：{candidate}")
+            continue
+        return candidate
     return None
 
 
 def install_inno_setup(install_dir: Path):
     """下载并静默安装 Inno Setup，返回 ISCC 路径"""
     log("未检测到 Inno Setup，正在自动下载安装...")
-    installer = Path(tempfile.gettempdir()) / "innosetup_silent.exe"
-    if not download(INNO_SETUP_URLS, installer, "Inno Setup"):
-        log("错误: Inno Setup 下载失败，请检查网络后重试。")
+    handle, tmp_name = tempfile.mkstemp(prefix="innosetup_silent_", suffix=".exe")
+    os.close(handle)
+    installer = Path(tmp_name)
+    if not download_inno_setup(installer):
+        log("错误: Inno Setup 下载或校验失败，请检查网络后重试。")
         log("也可手动安装: https://jrsoftware.org/isdl.php")
         return None
 
@@ -101,6 +180,8 @@ def install_inno_setup(install_dir: Path):
     except Exception as e:
         log(f"  安装失败: {e}")
         return None
+    finally:
+        installer.unlink(missing_ok=True)
 
     iscc = install_dir / "ISCC.exe"
     if iscc.exists():
@@ -108,21 +189,6 @@ def install_inno_setup(install_dir: Path):
         return iscc
     log("  错误: 安装后仍未找到 ISCC.exe")
     return None
-
-
-def ensure_chinese_isl(iscc: Path) -> None:
-    """确保中文语言包存在"""
-    lang_dir = iscc.parent / "Languages"
-    isl = lang_dir / "ChineseSimplified.isl"
-    if isl.exists():
-        return
-    log("  未找到中文语言包，正在下载...")
-    lang_dir.mkdir(parents=True, exist_ok=True)
-    if not download(CHINESE_ISL_URLS, isl, "中文语言包"):
-        log("  警告: 中文语言包下载失败，将回退为英文界面继续编译。")
-        # 删除空/无效文件，避免编译报错
-        if isl.exists() and isl.stat().st_size < 1024:
-            isl.unlink()
 
 
 def main() -> int:
@@ -166,10 +232,8 @@ def main() -> int:
             return 1
     log(f"使用编译器: {iscc}")
 
-    # 3. 中文语言包
-    ensure_chinese_isl(iscc)
-
-    # 4. 编译
+    # 3. 编译（中文语言包随仓库走：packaging\languages\ChineseSimplified.isl，
+    #    不联网下载，也不往编译器安装目录里塞文件）
     log("开始编译安装包...")
     result = subprocess.run(
         [str(iscc), str(iss_file)],
@@ -184,7 +248,7 @@ def main() -> int:
         log(result.stderr[-2000:])
         return 1
 
-    # 5. 报告结果
+    # 4. 报告结果
     output = project_root / "dist" / f"PhotonMap_Setup_{VERSION}.exe"
     if output.exists():
         size = output.stat().st_size / 1024 / 1024
