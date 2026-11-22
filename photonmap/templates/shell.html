@@ -87,9 +87,11 @@
 
   /* 设置里的文件夹管理 */
   #folder-list .folder-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; }
-  #folder-list .folder-row .path { flex: 1; font-size: 11px; color: #c3c9d0;
+  #folder-list .folder-row .path { flex: none; max-width: 55%; font-size: 12px; color: #e8eaed;
                                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #folder-list .folder-row button { flex: none; padding: 2px 8px; font-size: 11px;
+  #folder-list .folder-row .parent { flex: 1; min-width: 0; font-size: 11px; color: #7a828c;
+                                     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #folder-list .folder-row button { flex: none; width: fit-content; padding: 2px 8px; font-size: 11px;
                                     font-family: inherit; background: #1d242b; color: #f0a0a0;
                                     border: 1px solid #7a3b3b; border-radius: 4px; cursor: pointer; }
   .folder-actions { display: flex; gap: 6px; padding: 6px 0 2px; }
@@ -304,14 +306,7 @@
     <button type="button" id="geo-search-go">搜索</button>
   </div>
   <div id="geo-results"></div>
-  <div class="section" id="groups-head" hidden><span id="groups-title">按时间分组</span> <span id="groups-count">0</span>
-    <button type="button" id="groups-merge" hidden>按地点合并</button>
-    <button type="button" id="groups-pick-all" hidden>全选</button>
-    <button type="button" id="groups-merge-picked" hidden>合并所选</button>
-    <button type="button" id="groups-same" hidden>所选同点</button>
-    <button type="button" id="groups-apply" hidden>应用所选</button>
-  </div>
-  <div id="groups-list"></div>
+  <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前 -->
   <div id="settings" hidden>
     <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span></div>
     <div id="trash-list" hidden></div>
@@ -335,6 +330,14 @@
     </div>
     <div class="hint" id="folder-hint">可以添加多个文件夹一起看；应用后页面会重新加载。</div>
   </div>
+  <div class="section" id="groups-head" hidden><span id="groups-title">按时间分组</span> <span id="groups-count">0</span>
+    <button type="button" id="groups-merge" hidden>按地点合并</button>
+    <button type="button" id="groups-pick-all" hidden>全选</button>
+    <button type="button" id="groups-merge-picked" hidden>合并所选</button>
+    <button type="button" id="groups-same" hidden>所选同点</button>
+    <button type="button" id="groups-apply" hidden>应用所选</button>
+  </div>
+  <div id="groups-list"></div>
   <div class="section" id="count">正在载入…</div>
   <div class="section" id="pending-head" hidden>待确认定位 <span id="pending-count">0</span>
     <button type="button" id="pending-pick-all" hidden>全选</button>
@@ -528,7 +531,7 @@ function buildTabs() {
   gear.type = 'button';
   gear.className = 'gear';
   gear.textContent = '⚙';
-  gear.title = '设置地图密钥';
+  gear.title = '设置';
   gear.addEventListener('click', toggleSettings);
   tabs.appendChild(gear);
   refreshTabs();
@@ -539,7 +542,7 @@ function refreshTabs() {
     const engine = ENGINES.find(function (e) { return e.id === button.dataset.engine; });
     const hasKey = engine.available || engineKey(button.dataset.engine);
     button.disabled = !hasKey;
-    button.title = hasKey ? '' : (engine.label + '：缺少密钥，点右上角齿轮填写');
+    button.title = hasKey ? '' : (engine.label + '：缺少密钥，点右上角「设置」填写');
     button.classList.toggle('active', button.dataset.engine === currentEngine);
   });
 }
@@ -559,6 +562,8 @@ function toggleSettings() {
   settingsPanel.hidden = !settingsPanel.hidden;
   if (!settingsPanel.hidden) {
     document.getElementById('key-baidu').value = engineKey('baidu');
+    /* 设置面板排在待确认照片前面：打开时滚到它，别让用户看到的是那堆照片 */
+    settingsPanel.scrollIntoView({ block: 'start' });
   }
 }
 
@@ -1478,6 +1483,16 @@ async function loadFolders() {
   }
 }
 
+/* 完整路径拆成「最后一级目录名 + 上级目录」：
+   列表里显示具体的文件夹名，完整路径留在 title 里备查。 */
+function splitFolderPath(path) {
+  const text = String(path || '');
+  const trimmed = text.replace(/[\\/]+$/, '');
+  const cut = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
+  if (cut <= 0) return { name: trimmed || text, parent: '' };
+  return { name: trimmed.slice(cut + 1), parent: trimmed.slice(0, cut) };
+}
+
 function renderFolders() {
   const host = document.getElementById('folder-list');
   host.innerHTML = '';
@@ -1488,13 +1503,19 @@ function renderFolders() {
   FOLDER_ROOTS.forEach(function (path, index) {
     const row = document.createElement('div');
     row.className = 'folder-row';
+    const parts = splitFolderPath(path);
     const name = document.createElement('span');
     name.className = 'path';
-    name.textContent = path;
+    name.textContent = parts.name;
     name.title = path;
+    const parent = document.createElement('span');
+    parent.className = 'parent';
+    parent.textContent = parts.parent;
+    parent.title = path;
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.textContent = '移除';
+    remove.title = path;
     remove.addEventListener('click', function () {
       if (FOLDER_ROOTS.length <= 1) {
         alert('至少要保留一个文件夹。');
@@ -1504,6 +1525,7 @@ function renderFolders() {
       renderFolders();
     });
     row.appendChild(name);
+    if (parts.parent) row.appendChild(parent);
     row.appendChild(remove);
     host.appendChild(row);
   });
