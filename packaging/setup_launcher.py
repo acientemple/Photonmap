@@ -38,9 +38,11 @@ def verify_signature(path) -> bool:
     （摘要校验已经挡住了内容被替换的情况）。"""
     if os.name != "nt":
         return True
+    # 注意：必须用插值把 Status 转成字符串。写成 $s.Status + '|' + ...
+    # 会被 PowerShell 当成枚举相加（SignatureStatus + '|'），直接报错。
     script = (
         "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
-        "$s.Status + '|' + $s.SignerCertificate.Subject"
+        '"$($s.Status)|$($s.SignerCertificate.Subject)"'
     ) % str(path).replace("'", "''")
     try:
         result = subprocess.run(
@@ -62,31 +64,37 @@ def verify_signature(path) -> bool:
 
 
 def private_temp_dir(prefix: str) -> Path:
-    """本次运行专属的临时目录。
+    """本次运行专属的临时目录，权限收紧到只有当前用户 + SYSTEM + 管理员。
 
-    Windows 上把 ACL 收紧到当前用户 + SYSTEM + 管理员：否则别人能在
-    「校验完、执行前」把里面的文件换掉（TOCTOU）。用 SID 而不是名字，
-    因为内置组名在中文 Windows 上是本地化的。
+    收紧失败就抛异常（调用方必须中止并删掉目录）：权限没收紧的目录里
+    下载来的可执行文件，可能在「校验完、执行前」被人换掉（TOCTOU）。
     """
     path = Path(tempfile.mkdtemp(prefix=prefix))
-    if os.name == "nt":
-        try:
-            whoami = subprocess.run(
-                ["whoami", "/user", "/fo", "csv", "/nh"],
-                capture_output=True, text=True, timeout=30,
-            ).stdout
-            fields = [part.strip().strip('"') for part in whoami.split(",")]
-            sid = fields[1] if len(fields) > 1 else ""
-            if sid:
-                subprocess.run(
-                    ["icacls", str(path), "/inheritance:r",
-                     "/grant:r", f"*{sid}:(OI)(CI)F",
-                     "/grant:r", "*S-1-5-18:(OI)(CI)F",
-                     "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
-                    capture_output=True, timeout=60,
-                )
-        except Exception as exc:
-            print(f"(没能收紧临时目录权限: {exc})")
+    if os.name != "nt":
+        return path
+    try:
+        whoami = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+        fields = [part.strip().strip('"') for part in whoami.split(",")]
+        sid = fields[1] if len(fields) > 1 else ""
+        if not sid:
+            raise RuntimeError("取不到当前用户的 SID")
+        result = subprocess.run(
+            ["icacls", str(path), "/inheritance:r",
+             "/grant:r", f"*{sid}:(OI)(CI)F",
+             "/grant:r", "*S-1-5-18:(OI)(CI)F",
+             "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+            capture_output=True, timeout=60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "icacls 失败：" + (result.stderr or b"").decode("utf-8", "ignore").strip()
+            )
+    except Exception:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
     return path
 
 
@@ -98,7 +106,11 @@ def download_inno_setup():
 
     import requests
 
-    work_dir = private_temp_dir("innosetup_")
+    try:
+        work_dir = private_temp_dir("innosetup_")
+    except Exception as exc:
+        print(f"错误: 没能建权限收紧的临时目录，放弃下载: {exc}")
+        return None, None
     inno_installer = str(work_dir / "innosetup_install.exe")
 
     try:
@@ -134,7 +146,11 @@ def extract_inno_setup(iscc_path):
     """提取 Inno Setup 编译器"""
     print("提取 Inno Setup 编译器...")
 
-    temp_path = private_temp_dir("inno_extract_")
+    try:
+        temp_path = private_temp_dir("inno_extract_")
+    except Exception as exc:
+        print(f"错误: 没能建权限收紧的临时目录，放弃提取: {exc}")
+        return None, None
 
     try:
         # 提取文件

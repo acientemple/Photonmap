@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import re
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -40,7 +42,16 @@ def _load(name: str):
     path = PACKAGING / name
     spec = importlib.util.spec_from_file_location(f"packaging_{path.stem}", path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except ModuleNotFoundError as exc:
+        if exc.name != "requests":
+            raise
+        # 打包脚本会 import requests，但开发环境不一定装了：塞个假的进去
+        stub = ModuleType("requests")
+        stub.get = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+        sys.modules.setdefault("requests", stub)
+        spec.loader.exec_module(module)
     return module
 
 
@@ -135,3 +146,70 @@ def test_inno_setup_pins_cover_multiple_versions():
     for url, digest in module.INNO_SETUP_FILES:
         assert url.startswith("https://github.com/jrsoftware/issrc/releases/download/")
         assert re.fullmatch(r"[0-9a-f]{64}", digest)
+
+
+def _fake_run(whoami_out: str, icacls_rc: int):
+    """造一个假的 subprocess.run：whoami 正常，icacls 返回指定退出码。"""
+
+    class Result:
+        def __init__(self, stdout: str = "", returncode: int = 0):
+            self.stdout = stdout
+            self.stderr = b""
+            self.returncode = returncode
+
+    def run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "whoami":
+            return Result(whoami_out)
+        return Result("", icacls_rc)
+
+    return run
+
+
+def test_private_temp_dir_fails_closed(monkeypatch):
+    """icacls 失败就必须抛异常，不能「警告后继续」。"""
+    module = _load("create_master_setup.py")
+    monkeypatch.setattr(
+        module.subprocess, "run",
+        _fake_run('"user","S-1-5-21-1-2-3-1000","COMPUTER"\n', 5),
+    )
+    with pytest.raises(Exception):
+        module.private_temp_dir("pmtest_")
+
+
+def test_private_temp_dir_needs_sid(monkeypatch):
+    """取不到自己的 SID 也要失败。"""
+    module = _load("create_master_setup.py")
+    monkeypatch.setattr(module.subprocess, "run", _fake_run("", 0))
+    with pytest.raises(Exception):
+        module.private_temp_dir("pmtest_")
+
+
+def test_restrict_acl_fails_closed(monkeypatch):
+    """setup_builder 的 restrict_acl 同理：失败就抛。"""
+    module = _load("setup_builder.py")
+    monkeypatch.setattr(
+        module.subprocess, "run",
+        _fake_run('"user","S-1-5-21-1-2-3-1000","COMPUTER"\n', 5),
+    )
+    with pytest.raises(Exception):
+        module.restrict_acl("/tmp/whatever")
+
+
+def test_signature_check_uses_string_interpolation():
+    """PowerShell 里必须用插值转字符串：$s.Status + '|' 会被当成枚举相加而报错。"""
+    for name in PY_SCRIPTS:
+        text = (PACKAGING / name).read_text(encoding="utf-8")
+        code = "\n".join(
+            line for line in text.split("\n") if not line.lstrip().startswith("#")
+        )
+        assert "$($s.Status)" in code, f"{name} 的签名检查写法有问题"
+        assert "$s.Status + '|'" not in code, f"{name} 还在用会报错的写法"
+
+
+@pytest.mark.parametrize("name", ["build_installer.ps1", "download_inno_setup.ps1"])
+def test_powershell_fails_closed_on_acl_error(name):
+    """权限收紧失败要中止，不能只是警告一句就继续。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    assert "没能收紧临时目录权限" in text
+    assert "警告" not in text.split("没能收紧临时目录权限")[0][-200:], "还在用警告后继续的写法"
+    assert "icacls" in text

@@ -37,9 +37,11 @@ def verify_signature(path) -> bool:
     （摘要校验已经挡住了内容被替换的情况）。"""
     if os.name != "nt":
         return True
+    # 注意：必须用插值把 Status 转成字符串。写成 $s.Status + '|' + ...
+    # 会被 PowerShell 当成枚举相加（SignatureStatus + '|'），直接报错。
     script = (
         "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
-        "$s.Status + '|' + $s.SignerCertificate.Subject"
+        '"$($s.Status)|$($s.SignerCertificate.Subject)"'
     ) % str(path).replace("'", "''")
     try:
         result = subprocess.run(
@@ -94,30 +96,31 @@ def download_file(url, filename, expected_sha256=None):
     return True
 
 def restrict_acl(path) -> None:
-    """把目录权限收紧到当前用户 + SYSTEM + 管理员。
+    """把目录权限收紧到当前用户 + SYSTEM + 管理员。收不紧就抛异常。
 
     否则别人能在「校验完、执行前」把里面的文件换掉（TOCTOU）。
     用 SID 而不是名字——内置组名在中文 Windows 上是本地化的。"""
     if os.name != "nt":
         return
-    try:
-        whoami = subprocess.run(
-            ["whoami", "/user", "/fo", "csv", "/nh"],
-            capture_output=True, text=True, timeout=30,
-        ).stdout
-        fields = [part.strip().strip('"') for part in whoami.split(",")]
-        sid = fields[1] if len(fields) > 1 else ""
-        if not sid:
-            return
-        subprocess.run(
-            ["icacls", str(path), "/inheritance:r",
-             "/grant:r", f"*{sid}:(OI)(CI)F",
-             "/grant:r", "*S-1-5-18:(OI)(CI)F",
-             "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
-            capture_output=True, timeout=60,
+    whoami = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout
+    fields = [part.strip().strip('"') for part in whoami.split(",")]
+    sid = fields[1] if len(fields) > 1 else ""
+    if not sid:
+        raise RuntimeError("取不到当前用户的 SID，无法收紧临时目录权限")
+    result = subprocess.run(
+        ["icacls", str(path), "/inheritance:r",
+         "/grant:r", f"*{sid}:(OI)(CI)F",
+         "/grant:r", "*S-1-5-18:(OI)(CI)F",
+         "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+        capture_output=True, timeout=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "icacls 失败：" + (result.stderr or b"").decode("utf-8", "ignore").strip()
         )
-    except Exception as exc:
-        print(f"(没能收紧临时目录权限: {exc})")
 
 def extract_inno_setup(iscc_path, temp_dir):
     """提取 Inno Setup 编译器"""
@@ -154,8 +157,13 @@ def create_setup_exe():
     # 创建临时目录
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
-        # 下载与解压都在这个目录里进行，先把权限收紧
-        restrict_acl(temp_path)
+        # 下载与解压都在这个目录里进行，先把权限收紧；
+        # 收不紧就放弃构建（别在人人可写的目录里执行下载来的东西）
+        try:
+            restrict_acl(temp_path)
+        except Exception as exc:
+            print(f"错误: 没能收紧临时目录权限，放弃构建: {exc}")
+            return False
 
         # 下载 Inno Setup（官方发布页 + 摘要校验 + 签名校验）
         inno_installer = temp_path / "inno_setup.exe"

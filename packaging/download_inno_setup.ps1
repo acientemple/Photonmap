@@ -28,18 +28,37 @@ function Remove-WorkDir {
     }
 }
 
+# 确认没有给「所有人」「普通用户」之类的宽权限
+function Test-NoBroadAccess($target) {
+    $broad = @("Everyone", "Users", "Authenticated")
+    $text = (& icacls $target) -join "`n"
+    foreach ($b in $broad) {
+        if ($text -like "*$b*") { return $false }
+    }
+    return $true
+}
+
 try {
     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
     # 收紧 ACL：只有当前用户、SYSTEM、管理员能碰这个目录。
     # 用 SID 而不是名字——中文 Windows 上内置组名是本地化的。
+    # 收不紧就直接放弃：权限没收紧时，别人能在「校验完、执行前」换掉文件。
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     & icacls $workDir /inheritance:r `
         /grant:r "*${me}:(OI)(CI)F" `
         /grant:r "*S-1-5-18:(OI)(CI)F" `
         /grant:r "*S-1-5-32-544:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "警告: 没能收紧临时目录权限（继续，但请留意）" -ForegroundColor Yellow
+        Remove-WorkDir
+        Write-Host "错误: 没能收紧临时目录权限（icacls 失败），已放弃下载。" -ForegroundColor Red
+        Write-Host "权限没收紧时，别人能在校验完、执行前把安装包换掉。" -ForegroundColor Red
+        exit 1
+    }
+    if (-not (Test-NoBroadAccess $workDir)) {
+        Remove-WorkDir
+        Write-Host "错误: 临时目录仍有宽权限条目，已放弃下载。" -ForegroundColor Red
+        exit 1
     }
 
     Write-Host "下载中：$downloadUrl"

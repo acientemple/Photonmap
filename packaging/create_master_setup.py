@@ -86,9 +86,11 @@ def verify_signature(path) -> bool:
     （摘要校验已经挡住了内容被替换的情况）。"""
     if os.name != "nt":
         return True
+    # 注意：必须用插值把 Status 转成字符串。写成 $s.Status + '|' + ...
+    # 会被 PowerShell 当成枚举相加（SignatureStatus + '|'），直接报错。
     script = (
         "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
-        "$s.Status + '|' + $s.SignerCertificate.Subject"
+        '"$($s.Status)|$($s.SignerCertificate.Subject)"'
     ) % str(path).replace("'", "''")
     try:
         result = subprocess.run(
@@ -110,31 +112,38 @@ def verify_signature(path) -> bool:
 
 
 def private_temp_dir(prefix: str) -> Path:
-    """本次运行专属的临时目录。
+    """本次运行专属的临时目录，权限收紧到只有当前用户 + SYSTEM + 管理员。
 
-    Windows 上把 ACL 收紧到当前用户 + SYSTEM + 管理员：否则别人能在
-    「校验完、执行前」把里面的文件换掉（TOCTOU）。用 SID 而不是名字，
-    因为内置组名在中文 Windows 上是本地化的。
+    收紧失败就抛异常（调用方必须中止并删掉目录）：权限没收紧的目录里
+    下载来的可执行文件，可能在「校验完、执行前」被人换掉（TOCTOU）。
+    用 SID 而不是名字，因为内置组名在中文 Windows 上是本地化的。
     """
     path = Path(tempfile.mkdtemp(prefix=prefix))
-    if os.name == "nt":
-        try:
-            whoami = subprocess.run(
-                ["whoami", "/user", "/fo", "csv", "/nh"],
-                capture_output=True, text=True, timeout=30,
-            ).stdout
-            fields = [part.strip().strip('"') for part in whoami.split(",")]
-            sid = fields[1] if len(fields) > 1 else ""
-            if sid:
-                subprocess.run(
-                    ["icacls", str(path), "/inheritance:r",
-                     "/grant:r", f"*{sid}:(OI)(CI)F",
-                     "/grant:r", "*S-1-5-18:(OI)(CI)F",
-                     "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
-                    capture_output=True, timeout=60,
-                )
-        except Exception as exc:  # 收紧失败不致命：目录名本身是随机的
-            log(f"  （没能收紧临时目录权限：{exc}）")
+    if os.name != "nt":
+        return path
+    try:
+        whoami = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+        fields = [part.strip().strip('"') for part in whoami.split(",")]
+        sid = fields[1] if len(fields) > 1 else ""
+        if not sid:
+            raise RuntimeError("取不到当前用户的 SID")
+        result = subprocess.run(
+            ["icacls", str(path), "/inheritance:r",
+             "/grant:r", f"*{sid}:(OI)(CI)F",
+             "/grant:r", "*S-1-5-18:(OI)(CI)F",
+             "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+            capture_output=True, timeout=60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "icacls 失败：" + (result.stderr or b"").decode("utf-8", "ignore").strip()
+            )
+    except Exception:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
     return path
 
 
@@ -165,8 +174,13 @@ def download_inno_setup(dest: Path) -> bool:
 
 
 def find_iscc():
-    """查找 ISCC.exe。找到的每个候选都要验数字签名：
-    C:\\temp 这类公共目录里的可执行文件可能被人替换过。"""
+    """查找 ISCC.exe。两条硬要求：
+
+    1. 必须有有效的数字签名（公共目录里的可执行文件可能被人替换过）；
+    2. 不在共享可写目录（如 C:\\temp）里直接执行——先把整个编译器目录
+       复制到权限收紧的私有目录，在那边重新验签后再用。
+
+    返回 (编译器路径, 需要清理的私有目录或 None)。"""
     candidates = []
     found = shutil.which("ISCC")
     if found:
@@ -182,20 +196,65 @@ def find_iscc():
         if not verify_signature(candidate):
             log(f"  跳过签名无效的编译器：{candidate}")
             continue
-        return candidate
-    return None
+        if is_shared_path(candidate):
+            copied = copy_to_private_dir(candidate)
+            if copied is None:
+                continue
+            path, work_dir = copied
+            log(f"  编译器在共享目录里，已复制到私有目录后使用：{path}")
+            return path, work_dir
+        return candidate, None
+    return None, None
+
+
+def is_shared_path(path: Path) -> bool:
+    """路径是不是在普通用户可写的目录里（如 C:\\temp）。"""
+    text = str(path).lower()
+    return any(marker in text for marker in (
+        ":\\temp\\", ":\\tmp\\", ":\\users\\public\\", "\\appdata\\local\\temp\\",
+    ))
+
+
+def copy_to_private_dir(exe: Path):
+    """把编译器整个目录复制到权限收紧的私有目录，并在那边重新验签。
+
+    共享目录里的可执行文件在「验签完、执行前」可能被人换掉；
+    复制出来的副本带着私有目录的 ACL，就没这个问题了。"""
+    try:
+        work_dir = private_temp_dir("iscc_")
+    except Exception as exc:
+        log(f"  没能建私有目录：{exc}")
+        return None
+    try:
+        target = work_dir / exe.parent.name
+        shutil.copytree(exe.parent, target, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*.tmp", "*.bak"))
+        copied = target / exe.name
+        if not copied.exists():
+            raise RuntimeError(f"复制后找不到 {copied}")
+        if not verify_signature(copied):
+            raise RuntimeError("复制出来的编译器签名无效")
+        return copied, work_dir
+    except Exception as exc:
+        log(f"  复制到私有目录失败：{exc}")
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return None
 
 
 def install_inno_setup(install_dir: Path):
-    """下载并静默安装 Inno Setup，返回 ISCC 路径"""
+    """下载并静默安装 Inno Setup，返回 (ISCC 路径, 私有目录或 None)"""
     log("未检测到 Inno Setup，正在自动下载安装...")
-    work_dir = private_temp_dir("innosetup_")
+    try:
+        work_dir = private_temp_dir("innosetup_")
+    except Exception as exc:
+        log(f"错误: 没能建权限收紧的临时目录，放弃下载：{exc}")
+        return None, None
     installer = work_dir / "innosetup_silent.exe"
     if not download_inno_setup(installer):
         shutil.rmtree(work_dir, ignore_errors=True)
         log("错误: Inno Setup 下载或校验失败，请检查网络后重试。")
         log("也可手动安装: https://jrsoftware.org/isdl.php")
-        return None
+        return None, None
 
     log(f"  静默安装到: {install_dir}")
     cmd = [
@@ -207,16 +266,16 @@ def install_inno_setup(install_dir: Path):
         subprocess.run(cmd, check=True, timeout=300)
     except Exception as e:
         log(f"  安装失败: {e}")
-        return None
+        return None, None
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
     iscc = install_dir / "ISCC.exe"
     if iscc.exists():
         log("  Inno Setup 安装成功")
-        return iscc
+        return iscc, None
     log("  错误: 安装后仍未找到 ISCC.exe")
-    return None
+    return None, None
 
 
 def main() -> int:
@@ -253,43 +312,49 @@ def main() -> int:
             return 1
 
     # 2. 查找 Inno Setup
-    iscc = find_iscc()
+    iscc, work_dir = find_iscc()
     if not iscc:
-        iscc = install_inno_setup(Path(r"C:\temp\InnoSetup6"))
+        # 装到当前用户自己的目录（不是 C:\temp 这类人人可写的地方）
+        tools_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PhotonMap" / "tools"
+        iscc, work_dir = install_inno_setup(tools_dir / "InnoSetup6")
         if not iscc:
             return 1
     log(f"使用编译器: {iscc}")
 
-    # 3. 编译（中文语言包随仓库走：packaging\languages\ChineseSimplified.isl，
-    #    不联网下载，也不往编译器安装目录里塞文件）
-    log("开始编译安装包...")
-    result = subprocess.run(
-        [str(iscc), str(iss_file)],
-        cwd=str(project_root),
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    if result.returncode != 0:
-        log("编译失败！输出如下：")
-        log(result.stdout[-3000:])
-        log(result.stderr[-2000:])
+    try:
+        # 3. 编译（中文语言包随仓库走：packaging\languages\ChineseSimplified.isl，
+        #    不联网下载，也不往编译器安装目录里塞文件）
+        log("开始编译安装包...")
+        result = subprocess.run(
+            [str(iscc), str(iss_file)],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        if result.returncode != 0:
+            log("编译失败！输出如下：")
+            log(result.stdout[-3000:])
+            log(result.stderr[-2000:])
+            return 1
+
+        # 4. 报告结果
+        output = project_root / "dist" / f"PhotonMap_Setup_{VERSION}.exe"
+        if output.exists():
+            size = output.stat().st_size / 1024 / 1024
+            log("=" * 56)
+            log("构建成功！")
+            log(f"安装包: {output}")
+            log(f"大小:   {size:.1f} MB")
+            log("=" * 56)
+            return 0
+
+        log("编译完成，但未找到预期输出文件：")
+        log(result.stdout[-2000:])
         return 1
-
-    # 4. 报告结果
-    output = project_root / "dist" / f"PhotonMap_Setup_{VERSION}.exe"
-    if output.exists():
-        size = output.stat().st_size / 1024 / 1024
-        log("=" * 56)
-        log("构建成功！")
-        log(f"安装包: {output}")
-        log(f"大小:   {size:.1f} MB")
-        log("=" * 56)
-        return 0
-
-    log("编译完成，但未找到预期输出文件：")
-    log(result.stdout[-2000:])
-    return 1
+    finally:
+        if work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
