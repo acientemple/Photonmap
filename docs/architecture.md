@@ -18,7 +18,7 @@
 | `models.py` | `PhotoRecord`（`kind` 为 photo/video，`livp` 标记 Live Photo） |
 | `exif_reader.py` | EXIF GPS/时间；视频走 `video_meta`；文件名时间优先 |
 | `video_meta.py` | 纯标准库解析 MOV/MP4：ISO6709 坐标、mvhd 时间、stsd 编码/宽高、PCM 音频检测 |
-| `ffmpeg_tools.py` | ffmpeg 抽帧、转码 H.264；`CREATE_NO_WINDOW` 避免弹窗；不可用时全部降级 |
+| `ffmpeg_tools.py` | ffmpeg 抽帧、转码 H.264；`CREATE_NO_WINDOW` 避免弹窗；找 ffmpeg 顺序＝imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg，都没有时全部降级 |
 | `imaging.py` | `open_image()` 统一入口；`.livp` 解压静态图/视频 |
 | `geo.py` / `groups.py` | 候选推断、时间簇与簇级推断 |
 | `locate.py` | 旁车读写、写 EXIF（按文件内容判断 JPEG/MPO/HEIF）、备份 |

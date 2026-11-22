@@ -1,12 +1,16 @@
 """ffmpeg 封装：抽首帧缩略图与按需转码成 H.264。
 
-拿不到 ffmpeg（imageio-ffmpeg 没装或二进制缺失）时全部降级：
-`get_ffmpeg()` 返回 None，抽帧/转码直接返回 False，调用方保持原行为。
+拿不到 ffmpeg 时全部降级：`get_ffmpeg()` 返回 None，抽帧/转码直接返回 False，
+调用方保持原行为（照片功能不受影响）。
+
+找 ffmpeg 的顺序：imageio-ffmpeg 自带的二进制 → PATH 里的系统 ffmpeg。
+imageio-ffmpeg 是可选依赖（打包时也被排除），系统里装了 ffmpeg 同样能用。
 """
 
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -36,10 +40,12 @@ def get_ffmpeg() -> str | None:
         candidate = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:  # 依赖缺失或平台不支持都算不可用
         candidate = None
-    if candidate and Path(candidate).exists():
-        _ffmpeg_path = candidate
-    else:
-        _ffmpeg_path = None
+    if not (candidate and Path(candidate).exists()):
+        # imageio-ffmpeg 没装或二进制缺失：退而找 PATH 里的系统 ffmpeg，
+        # 用户自己装了就用得上（打包出来的 exe 不带 ffmpeg，靠这条兜底）
+        found = shutil.which("ffmpeg")
+        candidate = found if found and Path(found).exists() else None
+    _ffmpeg_path = candidate or None
     return _ffmpeg_path
 
 

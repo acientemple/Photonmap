@@ -1,6 +1,8 @@
 """ffmpeg 封装：抽帧与转码。"""
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,8 +12,33 @@ from photonmap.ffmpeg_tools import extract_frame, get_ffmpeg, transcode_h264
 
 def test_get_ffmpeg_returns_existing_path():
     path = get_ffmpeg()
-    assert path is not None
+    if not path:
+        pytest.skip("no ffmpeg")
     assert Path(path).exists()
+
+
+def test_get_ffmpeg_falls_back_to_path(monkeypatch, tmp_path):
+    """imageio-ffmpeg 不可用时，退而用 PATH 里的系统 ffmpeg。"""
+    import photonmap.ffmpeg_tools as tools
+
+    fake = tmp_path / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    fake.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)  # 让 import 失败
+    monkeypatch.setattr(tools.shutil, "which", lambda name: str(fake))
+    monkeypatch.setattr(tools, "_ffmpeg_path", False)  # 清掉进程内缓存
+
+    assert tools.get_ffmpeg() == str(fake)
+
+
+def test_get_ffmpeg_none_when_nothing_available(monkeypatch):
+    """既没有 imageio-ffmpeg，PATH 里也没有 ffmpeg：返回 None（调用方降级）。"""
+    import photonmap.ffmpeg_tools as tools
+
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+    monkeypatch.setattr(tools.shutil, "which", lambda name: None)
+    monkeypatch.setattr(tools, "_ffmpeg_path", False)
+
+    assert tools.get_ffmpeg() is None
 
 
 def _make_video(ffmpeg: str, path: Path, seconds: float = 1.0) -> None:

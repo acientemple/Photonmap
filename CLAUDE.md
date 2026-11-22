@@ -15,6 +15,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 # 安装（可编辑 + 开发依赖）
 .venv/Scripts/python.exe -m pip install -e ".[dev]"
 .venv/Scripts/python.exe -m pip install -e ".[ai]"     # 可选：AI 识别地名
+.venv/Scripts/python.exe -m pip install -e ".[video]"  # 可选：自带 ffmpeg（抽帧/转码）
 
 # 测试
 .venv/Scripts/python.exe -m pytest -q
@@ -35,7 +36,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 
 # 启动器（双击版）与打包
 .venv/Scripts/python.exe -m photonmap.launcher [照片目录]
-.\build_exe.ps1        # 产出 dist/PhotonMap.exe（无控制台、不含 AI 依赖）
+.\build_exe.ps1        # 产出 dist/PhotonMap/（onedir，无控制台、不含 AI 依赖、不含 ffmpeg）
 ```
 
 **没有 lint / format 配置，也没有 CI。不要臆造 `ruff` / `black` 命令。**
@@ -45,9 +46,10 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **坐标一律 WGS-84**：`PhotoRecord.lat/lon` 永远存 WGS-84，GCJ-02/BD-09 只在展示时转换
   （`coords.py`）。新增导出器不要在读取阶段做偏移，也不要把偏移结果写回记录。
 - **改完 `templates/` 或任何源码后，要让用户用新 exe 时必须重跑 `.\build_exe.ps1`**，
-  否则 `dist/PhotonMap.exe` 还是旧代码。
+  否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
 - **两种形态**：export 一次产出静态文件；serve 实时轮询。静态导出不含视频/livp 播放。
-- **ffmpeg 不可用时整体降级**：不抽帧、不转码，照片功能不受影响。
+- **ffmpeg 不可用时整体降级**：不抽帧、不转码，照片功能不受影响。找 ffmpeg 的顺序是
+  imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg（`get_ffmpeg()`）；两者都没有才算降级。
 - 无 GPS 的照片进「待确认」；无 GPS 的**视频直接跳过**。
 
 ## 模块索引
