@@ -13,10 +13,9 @@ ROOT = Path(SPECPATH).parent
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "photonmap" / "templates"), "photonmap/templates")]
-    + collect_data_files("imageio_ffmpeg"),
-    hiddenimports=["piexif", "pillow_heif", "imageio_ffmpeg"],
-    excludes=["anthropic", "pytest", "_pytest"],
+    datas=[(str(ROOT / "photonmap" / "templates"), "photonmap/templates")],
+    hiddenimports=["piexif", "pillow_heif"],
+    excludes=["anthropic", "pytest", "_pytest", "imageio_ffmpeg"],
 )
 
 # libx265 **不能删**：pillow_heif 的 _pillow_heif.pyd 在导入时就要加载它，
@@ -35,9 +34,17 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
+    name="PhotonMap",
+    icon=str(ROOT / "packaging" / "app.ico"),
+    version=str(ROOT / "packaging" / "version_info.txt"),
+    console=False,
+    upx=False,
+    exclude_binaries=True,
+)
+coll = COLLECT(
+    exe,
     a.binaries,
     a.datas,
     name="PhotonMap",
-    console=False,
     upx=False,
 )
