@@ -1,26 +1,61 @@
-# 下载并校验 Inno Setup 安装包，供 build_installer.bat 调用。
-# 只从发行方自己的 GitHub 发布页取，SHA-256 写死（取自 jrsoftware/issrc 的 Release API）；
-# 摘要或数字签名对不上就删掉文件、返回非零退出码——没校验过的二进制绝不执行。
+# 下载、校验并安装 Inno Setup，供 build_installer.bat 调用。
+#
+# 三道防线：
+#   1. 只从发行方自己的 GitHub 发布页取，版本写死（SHA-256 取自
+#      jrsoftware/issrc 的 Release API），不用任何第三方镜像；
+#   2. 下载后校验 SHA-256 与 Authenticode 数字签名（发布者必须是
+#      Pyrsys B.V. / JR Software），任一不过就删掉、绝不执行；
+#   3. 下载到本次运行专属的目录，并把 ACL 收紧到当前用户 + SYSTEM +
+#      管理员，杜绝别人在「校验完、执行前」把文件换掉。
+param(
+    # 只下载不安装：把校验过的安装包路径打到标准输出
+    [switch]$DownloadOnly
+)
+
 $ErrorActionPreference = "Stop"
 
 $downloadUrl = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
 $expectedSha256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
 $signerKeywords = @("Pyrsys", "JR Software")
-$dest = Join-Path $env:TEMP "innosetup_install.exe"
+
+# 本次运行专属目录：名字随机，别的进程猜不到
+$workDir = Join-Path $env:TEMP ("innosetup_" + [guid]::NewGuid().ToString("N"))
+$dest = Join-Path $workDir "innosetup_install.exe"
+
+function Remove-WorkDir {
+    if (Test-Path $workDir) {
+        Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 try {
+    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+    # 收紧 ACL：只有当前用户、SYSTEM、管理员能碰这个目录。
+    # 用 SID 而不是名字——中文 Windows 上内置组名是本地化的。
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $workDir /inheritance:r `
+        /grant:r "*${me}:(OI)(CI)F" `
+        /grant:r "*S-1-5-18:(OI)(CI)F" `
+        /grant:r "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "警告: 没能收紧临时目录权限（继续，但请留意）" -ForegroundColor Yellow
+    }
+
     Write-Host "下载中：$downloadUrl"
     Invoke-WebRequest -Uri $downloadUrl -OutFile $dest -ErrorAction Stop
 
+    # 校验 SHA-256
     $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expectedSha256) {
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        Remove-WorkDir
         Write-Host "SHA-256 校验失败：期望 $expectedSha256，实际 $actual" -ForegroundColor Red
         Write-Host "已删除下载文件，不执行。" -ForegroundColor Red
         exit 1
     }
     Write-Host "SHA-256 校验通过"
 
+    # 校验数字签名
     $sig = Get-AuthenticodeSignature -FilePath $dest
     $signerOk = $false
     if ($sig.Status -eq "Valid" -and $sig.SignerCertificate) {
@@ -29,15 +64,26 @@ try {
         }
     }
     if (-not $signerOk) {
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        Remove-WorkDir
         Write-Host "数字签名校验失败（$($sig.Status) / $($sig.SignerCertificate.Subject)），已删除下载文件。" -ForegroundColor Red
         exit 1
     }
     Write-Host "数字签名校验通过：$($sig.SignerCertificate.Subject)"
-    Write-Host "安装包位置：$dest"
+
+    if ($DownloadOnly) {
+        # 只下载：把刚校验过的那个文件的完整路径交给调用方
+        Write-Host $dest
+        exit 0
+    }
+
+    # 安装：执行的就是刚才校验过的那个文件（同目录、目录已收紧权限）
+    Write-Host "开始静默安装 Inno Setup..."
+    Start-Process -FilePath $dest -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+    Remove-WorkDir
+    Write-Host "安装完成" -ForegroundColor Green
     exit 0
 } catch {
-    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    Remove-WorkDir
     Write-Host "下载失败：$($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }

@@ -17,16 +17,29 @@ if (-not $isccPath) {
     # 允许的签名发布者：Inno Setup 现在是 Pyrsys B.V.，旧版本是 JR Software
     $signerKeywords = @("Pyrsys", "JR Software")
 
-    # 下载到唯一的临时文件（不放当前目录，避免被别人预先放同名文件顶替）
-    $installerPath = [System.IO.Path]::ChangeExtension((New-TemporaryFile).FullName, ".exe")
+    # 下载到本次运行专属的目录，并把 ACL 收紧到当前用户 + SYSTEM + 管理员。
+    # 别人在「校验完、执行前」没法把文件换掉；执行的也是刚校验过的那个路径。
+    $workDir = Join-Path $env:TEMP ("innosetup_" + [guid]::NewGuid().ToString("N"))
+    $installerPath = Join-Path $workDir "innosetup_install.exe"
 
     Write-Host "下载 Inno Setup 安装程序..." -ForegroundColor Cyan
     try {
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+        # 用 SID 而不是名字——中文 Windows 上内置组名是本地化的
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls $workDir /inheritance:r `
+            /grant:r "*${me}:(OI)(CI)F" `
+            /grant:r "*S-1-5-18:(OI)(CI)F" `
+            /grant:r "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "警告: 没能收紧临时目录权限（继续，但请留意）" -ForegroundColor Yellow
+        }
+
         Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -ErrorAction Stop
     } catch {
         Write-Host "下载失败！请手动下载 Inno Setup:" -ForegroundColor Red
         Write-Host "https://jrsoftware.org/isinfo.php" -ForegroundColor Yellow
-        Remove-Item $installerPath -ErrorAction SilentlyContinue
+        Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
         Read-Host "按 Enter 键退出"
         exit 1
     }
@@ -34,7 +47,7 @@ if (-not $isccPath) {
     # 校验 SHA-256：不符就删掉，绝不执行
     $actual = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expectedSha256) {
-        Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+        Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
         Write-Host "SHA-256 校验失败，已删除下载文件，绝不执行！" -ForegroundColor Red
         Write-Host "期望: $expectedSha256" -ForegroundColor Yellow
         Write-Host "实际: $actual" -ForegroundColor Yellow
@@ -52,7 +65,7 @@ if (-not $isccPath) {
         }
     }
     if (-not $signerOk) {
-        Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+        Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
         Write-Host "数字签名校验失败（$($sig.Status) / $($sig.SignerCertificate.Subject)），已删除下载文件！" -ForegroundColor Red
         Read-Host "按 Enter 键退出"
         exit 1
@@ -65,8 +78,8 @@ if (-not $isccPath) {
     try {
         Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
     } finally {
-        # 清理安装文件
-        Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+        # 清理下载文件
+        Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # 重新检查

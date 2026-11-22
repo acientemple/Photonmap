@@ -109,29 +109,57 @@ def verify_signature(path) -> bool:
     return True
 
 
+def private_temp_dir(prefix: str) -> Path:
+    """本次运行专属的临时目录。
+
+    Windows 上把 ACL 收紧到当前用户 + SYSTEM + 管理员：否则别人能在
+    「校验完、执行前」把里面的文件换掉（TOCTOU）。用 SID 而不是名字，
+    因为内置组名在中文 Windows 上是本地化的。
+    """
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    if os.name == "nt":
+        try:
+            whoami = subprocess.run(
+                ["whoami", "/user", "/fo", "csv", "/nh"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout
+            fields = [part.strip().strip('"') for part in whoami.split(",")]
+            sid = fields[1] if len(fields) > 1 else ""
+            if sid:
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r",
+                     "/grant:r", f"*{sid}:(OI)(CI)F",
+                     "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                     "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+                    capture_output=True, timeout=60,
+                )
+        except Exception as exc:  # 收紧失败不致命：目录名本身是随机的
+            log(f"  （没能收紧临时目录权限：{exc}）")
+    return path
+
+
 def download_inno_setup(dest: Path) -> bool:
-    """下载 Inno Setup 安装包到 dest：先校验 SHA-256，再校验数字签名。"""
+    """下载 Inno Setup 安装包到 dest：先校验 SHA-256，再校验数字签名。
+
+    dest 应当位于 private_temp_dir() 建出来的目录里——校验和执行之间
+    文件不会被别人换掉。"""
     for url, expected in INNO_SETUP_FILES:
         log(f"  下载 Inno Setup: {url}")
-        handle, tmp_name = tempfile.mkstemp(prefix="innosetup_", suffix=".exe")
-        os.close(handle)
-        tmp = Path(tmp_name)
         try:
-            with urllib.request.urlopen(url, timeout=120) as resp, open(tmp, "wb") as out:
+            with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as out:
                 shutil.copyfileobj(resp, out)
         except Exception as exc:
             log(f"  失败：{exc}")
-            tmp.unlink(missing_ok=True)
+            dest.unlink(missing_ok=True)
             continue
-        if not verify_digest(tmp, expected):
+        if not verify_digest(dest, expected):
             log("  摘要不符，已删除，换下一个版本")
             continue
-        if not verify_signature(tmp):
+        if not verify_signature(dest):
             log("  签名不对，已删除，换下一个版本")
-            tmp.unlink(missing_ok=True)
+            dest.unlink(missing_ok=True)
             continue
-        log(f"  校验通过（SHA-256 + 数字签名），{tmp.stat().st_size / 1024 / 1024:.1f} MB")
-        shutil.move(str(tmp), str(dest))
+        log(f"  校验通过（SHA-256 + 数字签名），{dest.stat().st_size / 1024 / 1024:.1f} MB")
         return True
     return False
 
@@ -161,10 +189,10 @@ def find_iscc():
 def install_inno_setup(install_dir: Path):
     """下载并静默安装 Inno Setup，返回 ISCC 路径"""
     log("未检测到 Inno Setup，正在自动下载安装...")
-    handle, tmp_name = tempfile.mkstemp(prefix="innosetup_silent_", suffix=".exe")
-    os.close(handle)
-    installer = Path(tmp_name)
+    work_dir = private_temp_dir("innosetup_")
+    installer = work_dir / "innosetup_silent.exe"
     if not download_inno_setup(installer):
+        shutil.rmtree(work_dir, ignore_errors=True)
         log("错误: Inno Setup 下载或校验失败，请检查网络后重试。")
         log("也可手动安装: https://jrsoftware.org/isdl.php")
         return None
@@ -181,7 +209,7 @@ def install_inno_setup(install_dir: Path):
         log(f"  安装失败: {e}")
         return None
     finally:
-        installer.unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
 
     iscc = install_dir / "ISCC.exe"
     if iscc.exists():

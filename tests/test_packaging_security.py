@@ -83,6 +83,20 @@ def test_bat_delegates_to_verified_download():
     assert "Invoke-WebRequest" not in text
 
 
+@pytest.mark.parametrize("name", DOWNLOADERS)
+def test_downloads_land_in_a_private_directory(name):
+    """下载的可执行文件必须落在本次运行专属、权限收紧的目录里。
+
+    不能直接往共享 TEMP 里放固定文件名的 exe：校验完到执行之间，
+    那个文件可能被人换掉（TOCTOU）。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    assert 'Join-Path $env:TEMP "innosetup_install.exe"' not in text
+    assert ("NewGuid" in text) or ("mkdtemp" in text) or ("TemporaryDirectory" in text), (
+        f"{name} 没有用随机临时目录"
+    )
+    assert "icacls" in text, f"{name} 没有收紧临时目录权限（icacls）"
+
+
 @pytest.mark.parametrize("name", PY_SCRIPTS)
 def test_python_scripts_verify_before_executing(name):
     """下载之后必须先校验摘要，再校验签名，最后才执行。"""

@@ -61,15 +61,45 @@ def verify_signature(path) -> bool:
     return True
 
 
+def private_temp_dir(prefix: str) -> Path:
+    """本次运行专属的临时目录。
+
+    Windows 上把 ACL 收紧到当前用户 + SYSTEM + 管理员：否则别人能在
+    「校验完、执行前」把里面的文件换掉（TOCTOU）。用 SID 而不是名字，
+    因为内置组名在中文 Windows 上是本地化的。
+    """
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    if os.name == "nt":
+        try:
+            whoami = subprocess.run(
+                ["whoami", "/user", "/fo", "csv", "/nh"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout
+            fields = [part.strip().strip('"') for part in whoami.split(",")]
+            sid = fields[1] if len(fields) > 1 else ""
+            if sid:
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r",
+                     "/grant:r", f"*{sid}:(OI)(CI)F",
+                     "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                     "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+                    capture_output=True, timeout=60,
+                )
+        except Exception as exc:
+            print(f"(没能收紧临时目录权限: {exc})")
+    return path
+
+
 def download_inno_setup():
-    """下载 Inno Setup 安装包：校验 SHA-256 与数字签名后才返回路径"""
+    """下载 Inno Setup 安装包：校验 SHA-256 与数字签名后才返回路径。
+
+    返回 (安装包路径, 存放它的私有目录)。"""
     print("正在下载 Inno Setup...")
 
     import requests
 
-    handle, tmp_name = tempfile.mkstemp(prefix="innosetup_", suffix=".exe")
-    os.close(handle)
-    inno_installer = tmp_name
+    work_dir = private_temp_dir("innosetup_")
+    inno_installer = str(work_dir / "innosetup_install.exe")
 
     try:
         print(f"下载源: {INNO_SETUP_URL}")
@@ -80,33 +110,31 @@ def download_inno_setup():
                 f.write(chunk)
     except Exception as e:
         print(f"下载失败: {e}")
-        if os.path.exists(inno_installer):
-            os.remove(inno_installer)
-        return None
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return None, None
 
     actual = sha256_of(inno_installer)
     if actual != INNO_SETUP_SHA256:
         print(f"SHA-256 校验失败：期望 {INNO_SETUP_SHA256}")
         print(f"             实际 {actual}")
-        os.remove(inno_installer)
-        return None
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return None, None
     print("SHA-256 校验通过")
 
     if not verify_signature(inno_installer):
         print("签名校验失败，已删除下载文件")
-        os.remove(inno_installer)
-        return None
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return None, None
 
     print("下载完成！")
-    return inno_installer
+    return inno_installer, work_dir
 
 
 def extract_inno_setup(iscc_path):
     """提取 Inno Setup 编译器"""
     print("提取 Inno Setup 编译器...")
 
-    temp_dir = tempfile.mkdtemp(prefix="inno_extract_")
-    temp_path = Path(temp_dir)
+    temp_path = private_temp_dir("inno_extract_")
 
     try:
         # 提取文件
@@ -118,7 +146,7 @@ def extract_inno_setup(iscc_path):
             # 提取出来的 iscc.exe 也要验签名：编译器出的安装包是要发给用户的
             if not verify_signature(compiler_path):
                 print("错误: 提取出的 iscc.exe 签名无效")
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                shutil.rmtree(temp_path, ignore_errors=True)
                 return None, None
             return str(compiler_path), temp_path
         else:
@@ -126,7 +154,7 @@ def extract_inno_setup(iscc_path):
             return None, None
     except Exception as e:
         print(f"提取失败: {e}")
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(temp_path, ignore_errors=True)
         return None, None
 
 
@@ -145,7 +173,7 @@ def build_setup():
         return False
 
     # 下载 Inno Setup
-    inno_installer = download_inno_setup()
+    inno_installer, inno_dir = download_inno_setup()
     if not inno_installer:
         return False
 
@@ -182,9 +210,11 @@ def build_setup():
             return False
 
     finally:
-        # 清理临时文件
+        # 清理临时文件（含下载目录与提取出来的编译器）
         if inno_installer and os.path.exists(inno_installer):
             os.remove(inno_installer)
+        if inno_dir:
+            shutil.rmtree(inno_dir, ignore_errors=True)
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
