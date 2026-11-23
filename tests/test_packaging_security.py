@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -213,3 +215,41 @@ def test_powershell_fails_closed_on_acl_error(name):
     assert "没能收紧临时目录权限" in text
     assert "警告" not in text.split("没能收紧临时目录权限")[0][-200:], "还在用警告后继续的写法"
     assert "icacls" in text
+
+
+@pytest.mark.parametrize("name", DOWNLOADERS)
+def test_acl_check_uses_sids_not_display_names(name):
+    """ACL 判断必须按 SID，不能按显示出来的名字。
+
+    名字在中文系统上是本地化的（Builtin\\Users 会显示成别的），按名字
+    排除既会漏也会误伤。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    assert "S-1-5-18" in text, f"{name} 没按 SID 判断 ACL"
+    assert "S-1-5-32-544" in text, f"{name} 没按 SID 判断 ACL"
+    # 不该再有「按名字排除」的写法
+    assert '"Everyone"' not in text, f"{name} 还在按显示名排除 Everyone"
+    assert '"Authenticated"' not in text, f"{name} 还在按显示名排除 Authenticated"
+
+
+@pytest.mark.parametrize("name", PY_SCRIPTS)
+def test_python_scripts_have_acl_helpers(name):
+    """三个脚本都要有基于 SID 的 ACL 辅助函数。"""
+    module = _load(name)
+    for func in ("foreign_aces", "acl_is_private", "acl_allows_others_write"):
+        assert hasattr(module, func), f"{name} 缺少 {func}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL 相关")
+def test_acl_helpers_on_real_paths(tmp_path):
+    """实测：自己建的私有目录没有外人条目，C:\\temp 这种共享目录有。"""
+    module = _load("create_master_setup.py")
+    private = module.private_temp_dir("pmtest_")
+    try:
+        assert module.foreign_aces(private) == []
+        assert module.acl_is_private(private) is True
+        assert module.acl_allows_others_write(private) is False
+    finally:
+        shutil.rmtree(private, ignore_errors=True)
+
+    if Path("C:/temp").exists():
+        assert module.acl_allows_others_write(Path("C:/temp")) is True

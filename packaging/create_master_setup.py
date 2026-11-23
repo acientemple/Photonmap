@@ -45,6 +45,73 @@ INNO_SETUP_FILES = [
 # 旧版本是 JR Software。两个都放行，其他一律拒绝。
 INNO_SIGNER_KEYWORDS = ("Pyrsys", "JR Software")
 
+# ACL 检查：只有当前用户、SYSTEM、管理员、OWNER RIGHTS 能碰，才算「私有」。
+# 其余身份一律视为不可信——包括 Users 这种内置组。
+# 判断依据是 SID，不是 icacls 显示的名字：名字在中文系统上是本地化的。
+ACL_ALLOWED_SIDS = ("S-1-5-18", "S-1-5-32-544", "S-1-3-4")  # SYSTEM / Administrators / OWNER RIGHTS
+# 出现这些权利就意味着别人能改内容
+ACL_WRITE_RIGHTS = (
+    "Write", "Modify", "FullControl", "Delete", "ChangePermissions",
+    "TakeOwnership", "AppendData", "WriteData", "GenericWrite", "GenericAll",
+)
+
+
+def current_user_sid() -> str:
+    """当前用户的 SID。"""
+    out = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout
+    fields = [part.strip().strip('"') for part in out.split(",")]
+    return fields[1] if len(fields) > 1 else ""
+
+
+def foreign_aces(path) -> list:
+    """列出 ACL 里「允许」但不属于当前用户/SYSTEM/管理员的条目。
+
+    返回 [(sid, rights)]；空列表表示只有我们自己能碰这个路径。
+    """
+    script = (
+        "$allowed = @('{sid}', 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4');"
+        "$out = @();"
+        "try {{ $acl = Get-Acl -LiteralPath '{path}' }} catch {{ 'ERR'; exit }};"
+        "foreach ($ace in $acl.Access) {{"
+        "  if ($ace.AccessControlType -ne 'Allow') {{ continue }};"
+        "  $sid = $null;"
+        "  try {{ $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
+        "  catch {{ $sid = $ace.IdentityReference.Value }};"
+        "  if ($allowed -notcontains $sid) {{ $out += ($sid + '|' + $ace.FileSystemRights.ToString()) }}"
+        "}};"
+        "($out -join ';')"
+    ).format(sid=current_user_sid(), path=str(path).replace("'", "''"))
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True, text=True, timeout=60,
+    )
+    text = (result.stdout or "").strip()
+    if text == "ERR":
+        raise RuntimeError(f"读不到 {path} 的 ACL")
+    if not text:
+        return []
+    entries = []
+    for item in text.split(";"):
+        sid, _, rights = item.partition("|")
+        entries.append((sid, rights))
+    return entries
+
+
+def acl_is_private(path) -> bool:
+    """路径上没有外人能进的 ACE（只有我们自己）。"""
+    return not foreign_aces(path)
+
+
+def acl_allows_others_write(path) -> bool:
+    """路径上有没有外人能写/删/改权限。"""
+    return any(
+        any(word in rights for word in ACL_WRITE_RIGHTS)
+        for _, rights in foreign_aces(path)
+    )
+
 # 常见安装位置。C:\temp 是任何用户都能写的目录，
 # 所以下面每个候选都要再验一次数字签名（见 find_iscc）。
 ISCC_CANDIDATES = [
@@ -141,6 +208,9 @@ def private_temp_dir(prefix: str) -> Path:
             raise RuntimeError(
                 "icacls 失败：" + (result.stderr or b"").decode("utf-8", "ignore").strip()
             )
+        # 收紧之后还要确认真的只剩我们能碰（按 SID 判断，不看显示名）
+        if not acl_is_private(path):
+            raise RuntimeError(f"目录 ACL 里还有外人能进：{foreign_aces(path)}")
     except Exception:
         shutil.rmtree(path, ignore_errors=True)
         raise
@@ -196,23 +266,28 @@ def find_iscc():
         if not verify_signature(candidate):
             log(f"  跳过签名无效的编译器：{candidate}")
             continue
-        if is_shared_path(candidate):
+        if acl_allows_others_write(candidate.parent):
             copied = copy_to_private_dir(candidate)
             if copied is None:
                 continue
             path, work_dir = copied
-            log(f"  编译器在共享目录里，已复制到私有目录后使用：{path}")
+            log(f"  编译器所在目录别人也能写，已复制到私有目录后使用：{path}")
             return path, work_dir
         return candidate, None
     return None, None
 
 
 def is_shared_path(path: Path) -> bool:
-    """路径是不是在普通用户可写的目录里（如 C:\\temp）。"""
-    text = str(path).lower()
-    return any(marker in text for marker in (
-        ":\\temp\\", ":\\tmp\\", ":\\users\\public\\", "\\appdata\\local\\temp\\",
-    ))
+    """路径是不是在普通用户可写的目录里（如 C:\\temp）。
+
+    判断依据是目录 ACL：有没有外人能写/删/改权限（按 SID 判断），
+    不靠硬编码的路径片段——那些规则既不全也会误伤。
+    """
+    try:
+        return acl_allows_others_write(path)
+    except Exception as exc:
+        log(f"  （读不到 {path} 的 ACL，按「不安全」处理：{exc}）")
+        return True
 
 
 def copy_to_private_dir(exe: Path):

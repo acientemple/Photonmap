@@ -24,6 +24,73 @@ INNO_SETUP_SHA256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb
 # 允许的数字签名发布者：Inno Setup 现在的发布者是 Pyrsys B.V.，旧版本是 JR Software。
 INNO_SIGNER_KEYWORDS = ("Pyrsys", "JR Software")
 
+# ACL 检查：只有当前用户、SYSTEM、管理员、OWNER RIGHTS 能碰，才算「私有」。
+# 其余身份一律视为不可信——包括 Users 这种内置组。
+# 判断依据是 SID，不是 icacls 显示的名字：名字在中文系统上是本地化的。
+ACL_ALLOWED_SIDS = ("S-1-5-18", "S-1-5-32-544", "S-1-3-4")  # SYSTEM / Administrators / OWNER RIGHTS
+# 出现这些权利就意味着别人能改内容
+ACL_WRITE_RIGHTS = (
+    "Write", "Modify", "FullControl", "Delete", "ChangePermissions",
+    "TakeOwnership", "AppendData", "WriteData", "GenericWrite", "GenericAll",
+)
+
+
+def current_user_sid() -> str:
+    """当前用户的 SID。"""
+    out = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout
+    fields = [part.strip().strip('"') for part in out.split(",")]
+    return fields[1] if len(fields) > 1 else ""
+
+
+def foreign_aces(path) -> list:
+    """列出 ACL 里「允许」但不属于当前用户/SYSTEM/管理员的条目。
+
+    返回 [(sid, rights)]；空列表表示只有我们自己能碰这个路径。
+    """
+    script = (
+        "$allowed = @('{sid}', 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4');"
+        "$out = @();"
+        "try {{ $acl = Get-Acl -LiteralPath '{path}' }} catch {{ 'ERR'; exit }};"
+        "foreach ($ace in $acl.Access) {{"
+        "  if ($ace.AccessControlType -ne 'Allow') {{ continue }};"
+        "  $sid = $null;"
+        "  try {{ $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
+        "  catch {{ $sid = $ace.IdentityReference.Value }};"
+        "  if ($allowed -notcontains $sid) {{ $out += ($sid + '|' + $ace.FileSystemRights.ToString()) }}"
+        "}};"
+        "($out -join ';')"
+    ).format(sid=current_user_sid(), path=str(path).replace("'", "''"))
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True, text=True, timeout=60,
+    )
+    text = (result.stdout or "").strip()
+    if text == "ERR":
+        raise RuntimeError(f"读不到 {path} 的 ACL")
+    if not text:
+        return []
+    entries = []
+    for item in text.split(";"):
+        sid, _, rights = item.partition("|")
+        entries.append((sid, rights))
+    return entries
+
+
+def acl_is_private(path) -> bool:
+    """路径上没有外人能进的 ACE（只有我们自己）。"""
+    return not foreign_aces(path)
+
+
+def acl_allows_others_write(path) -> bool:
+    """路径上有没有外人能写/删/改权限。"""
+    return any(
+        any(word in rights for word in ACL_WRITE_RIGHTS)
+        for _, rights in foreign_aces(path)
+    )
+
 def sha256_of(path) -> str:
     """文件的 SHA-256（十六进制小写）。"""
     digest = hashlib.sha256()
@@ -121,6 +188,9 @@ def restrict_acl(path) -> None:
         raise RuntimeError(
             "icacls 失败：" + (result.stderr or b"").decode("utf-8", "ignore").strip()
         )
+    # 收紧之后还要确认真的只剩我们能碰（按 SID 判断，不看显示名）
+    if not acl_is_private(path):
+        raise RuntimeError(f"目录 ACL 里还有外人能进：{foreign_aces(path)}")
 
 def extract_inno_setup(iscc_path, temp_dir):
     """提取 Inno Setup 编译器"""

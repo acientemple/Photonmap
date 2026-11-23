@@ -28,12 +28,34 @@ function Remove-WorkDir {
     }
 }
 
-# 确认没有给「所有人」「普通用户」之类的宽权限
-function Test-NoBroadAccess($target) {
-    $broad = @("Everyone", "Users", "Authenticated")
-    $text = (& icacls $target) -join "`n"
-    foreach ($b in $broad) {
-        if ($text -like "*$b*") { return $false }
+# 确认目录 ACL 里「允许」的身份只有：当前用户、SYSTEM、管理员、OWNER RIGHTS。
+# 按 SID 判断，不看 icacls 显示的名字——名字在中文系统上是本地化的，
+# 按名字排除既会漏（本地化名字对不上）也会误伤。
+function Test-PrivateDir($target) {
+    $allowed = @(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+        'S-1-5-18',     # SYSTEM
+        'S-1-5-32-544', # Administrators
+        'S-1-3-4'       # OWNER RIGHTS
+    )
+    try {
+        $acl = Get-Acl -LiteralPath $target
+    } catch {
+        Write-Host "读不到 ACL：$($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        $sid = $null
+        try {
+            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $sid = $ace.IdentityReference.Value
+        }
+        if ($allowed -notcontains $sid) {
+            Write-Host "外人也有权限：$sid ($($ace.FileSystemRights))" -ForegroundColor Red
+            return $false
+        }
     }
     return $true
 }
@@ -55,9 +77,9 @@ try {
         Write-Host "权限没收紧时，别人能在校验完、执行前把安装包换掉。" -ForegroundColor Red
         exit 1
     }
-    if (-not (Test-NoBroadAccess $workDir)) {
+    if (-not (Test-PrivateDir $workDir)) {
         Remove-WorkDir
-        Write-Host "错误: 临时目录仍有宽权限条目，已放弃下载。" -ForegroundColor Red
+        Write-Host "错误: 临时目录 ACL 里还有外人能进，已放弃下载。" -ForegroundColor Red
         exit 1
     }
 

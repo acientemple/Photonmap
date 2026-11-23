@@ -4,6 +4,37 @@ Write-Host "PhotonMap 安装包构建工具" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green
 Write-Host ""
 
+# 确认目录 ACL 里「允许」的身份只有：当前用户、SYSTEM、管理员、OWNER RIGHTS。
+# 按 SID 判断，不看 icacls 显示的名字——名字在中文系统上是本地化的。
+function Test-PrivateDir($target) {
+    $allowed = @(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+        'S-1-5-18',     # SYSTEM
+        'S-1-5-32-544', # Administrators
+        'S-1-3-4'       # OWNER RIGHTS
+    )
+    try {
+        $acl = Get-Acl -LiteralPath $target
+    } catch {
+        Write-Host "读不到 ACL：$($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        $sid = $null
+        try {
+            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $sid = $ace.IdentityReference.Value
+        }
+        if ($allowed -notcontains $sid) {
+            Write-Host "外人也有权限：$sid ($($ace.FileSystemRights))" -ForegroundColor Red
+            return $false
+        }
+    }
+    return $true
+}
+
 # 检查 Inno Setup
 $isccPath = (Get-Command iscc -ErrorAction SilentlyContinue).Source
 if (-not $isccPath) {
@@ -38,15 +69,12 @@ if (-not $isccPath) {
             Read-Host "按 Enter 键退出"
             exit 1
         }
-        # 确认没有给「所有人」「普通用户」之类的宽权限
-        $aclText = (& icacls $workDir) -join "`n"
-        foreach ($broad in @("Everyone", "Users", "Authenticated")) {
-            if ($aclText -like "*$broad*") {
-                Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
-                Write-Host "错误: 临时目录仍有宽权限条目，已放弃下载。" -ForegroundColor Red
-                Read-Host "按 Enter 键退出"
-                exit 1
-            }
+        # 确认目录只剩我们自己能进（按 SID 判断）
+        if (-not (Test-PrivateDir $workDir)) {
+            Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "错误: 临时目录 ACL 里还有外人能进，已放弃下载。" -ForegroundColor Red
+            Read-Host "按 Enter 键退出"
+            exit 1
         }
 
         Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -ErrorAction Stop
