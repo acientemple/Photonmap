@@ -18,8 +18,12 @@ $downloadUrl = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/i
 $expectedSha256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
 $signerKeywords = @("Pyrsys", "JR Software")
 
-# 本次运行专属目录：名字随机，别的进程猜不到
-$workDir = Join-Path $env:TEMP ("innosetup_" + [guid]::NewGuid().ToString("N"))
+# 本次运行专属目录：名字随机，别的进程猜不到。
+# 刻意不用 %TEMP%：临时目录常对别的账户开放 Modify（甚至
+# DeleteSubdirectoriesAndFiles），那样别人能删掉我们的工作目录再换个假的进来。
+# %LOCALAPPDATA% 只有自己和管理员能动。
+$baseDir = Join-Path $env:LOCALAPPDATA "PhotonMap\build"
+$workDir = Join-Path $baseDir ("innosetup_" + [guid]::NewGuid().ToString("N"))
 $dest = Join-Path $workDir "innosetup_install.exe"
 
 function Remove-WorkDir {
@@ -61,6 +65,7 @@ function Test-PrivateDir($target) {
 }
 
 try {
+    New-Item -ItemType Directory -Path $baseDir -Force | Out-Null
     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
     # 收紧 ACL：只有当前用户、SYSTEM、管理员能碰这个目录。

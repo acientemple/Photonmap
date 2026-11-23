@@ -235,8 +235,35 @@ def test_acl_check_uses_sids_not_display_names(name):
 def test_python_scripts_have_acl_helpers(name):
     """三个脚本都要有基于 SID 的 ACL 辅助函数。"""
     module = _load(name)
-    for func in ("foreign_aces", "acl_is_private", "acl_allows_others_write"):
+    for func in ("foreign_aces", "acl_is_private", "acl_allows_others_write",
+                 "path_is_trusted", "private_base_dir"):
         assert hasattr(module, func), f"{name} 缺少 {func}"
+
+
+@pytest.mark.parametrize("name", DOWNLOADERS)
+def test_private_work_dir_is_not_in_temp(name):
+    """私有工作目录不能放在 %TEMP% 下。
+
+    临时目录经常对别的账户开放 Modify（甚至 DeleteSubdirectoriesAndFiles），
+    那样别人能删掉我们的工作目录再换个假的进来。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    if "$env:TEMP" in text:
+        assert "PhotonMap\\build" in text, f"{name} 还在用 %TEMP% 放私有文件"
+    assert "PhotonMap\\build" in text or "PhotonMap\" / \"build" in text, (
+        f"{name} 的私有目录基址不对"
+    )
+
+
+@pytest.mark.parametrize("name", PY_SCRIPTS)
+def test_python_private_dir_uses_base_dir(name):
+    """Python 侧的私有目录必须建在 private_base_dir() 下面。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    if "mkdtemp" in text:
+        assert "private_base_dir()" in text, f"{name} 的 mkdtemp 没指定 base 目录"
+    if "TemporaryDirectory(" in text:
+        assert "dir=str(private_base_dir())" in text, (
+            f"{name} 的 TemporaryDirectory 没指定 base 目录"
+        )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL 相关")

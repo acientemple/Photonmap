@@ -23,14 +23,25 @@ INNO_SETUP_SHA256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb
 # 允许的数字签名发布者：Inno Setup 现在的发布者是 Pyrsys B.V.，旧版本是 JR Software。
 INNO_SIGNER_KEYWORDS = ("Pyrsys", "JR Software")
 
-# ACL 检查：只有当前用户、SYSTEM、管理员、OWNER RIGHTS 能碰，才算「私有」。
-# 其余身份一律视为不可信——包括 Users 这种内置组。
-# 判断依据是 SID，不是 icacls 显示的名字：名字在中文系统上是本地化的。
-ACL_ALLOWED_SIDS = ("S-1-5-18", "S-1-5-32-544", "S-1-3-4")  # SYSTEM / Administrators / OWNER RIGHTS
-# 出现这些权利就意味着别人能改内容
+# ACL 检查：只有当前用户、SYSTEM、管理员能碰，才算「私有」。
+# 判断依据是 SID，不是 icacls 显示的名字——名字在中文系统上是本地化的，
+# 按名字排除既会漏（本地化名字对不上）也会误伤。
+ACL_SYSTEM_SID = "S-1-5-18"          # SYSTEM
+ACL_ADMINS_SID = "S-1-5-32-544"      # Administrators
+ACL_OWNER_RIGHTS_SID = "S-1-3-4"     # OWNER RIGHTS：等价于属主，单独看不可信
+ACL_TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+
+# 叶子对象上出现这些权利，别人就能改内容
 ACL_WRITE_RIGHTS = (
-    "Write", "Modify", "FullControl", "Delete", "ChangePermissions",
-    "TakeOwnership", "AppendData", "WriteData", "GenericWrite", "GenericAll",
+    "Write", "Modify", "FullControl", "Delete", "DeleteSubdirectoriesAndFiles",
+    "ChangePermissions", "TakeOwnership", "AppendData", "WriteData",
+    "GenericWrite", "GenericAll",
+)
+# 祖先目录上出现这些权利，别人就能删掉/替换我们的条目
+# （WriteData/AppendData 在祖先上只是「新建别的东西」，动不了我们的，所以不算）
+ACL_ANCESTOR_RIGHTS = (
+    "Modify", "FullControl", "Delete", "DeleteSubdirectoriesAndFiles",
+    "ChangePermissions", "TakeOwnership", "GenericWrite", "GenericAll",
 )
 
 
@@ -44,51 +55,123 @@ def current_user_sid() -> str:
     return fields[1] if len(fields) > 1 else ""
 
 
-def foreign_aces(path) -> list:
-    """列出 ACL 里「允许」但不属于当前用户/SYSTEM/管理员的条目。
+def trusted_sids() -> tuple:
+    """算「自己人」的 SID：当前用户、SYSTEM、管理员、Windows Installer。"""
+    return (
+        current_user_sid(),
+        ACL_SYSTEM_SID,
+        ACL_ADMINS_SID,
+        ACL_TRUSTED_INSTALLER_SID,
+    )
 
-    返回 [(sid, rights)]；空列表表示只有我们自己能碰这个路径。
+
+# 同一个路径的 ACL 只读一次（path_is_trusted 会逐级问祖先）
+_ACL_CACHE: dict = {}
+
+
+def acl_info(path) -> tuple:
+    """读一个路径的 ACL：返回 (属主 SID, [(允许项 SID, 权限)])。
+
+    一次 PowerShell 调用搞定，属主和允许项都按 SID 拿到。
     """
+    key = str(path)
+    if key in _ACL_CACHE:
+        return _ACL_CACHE[key]
     script = (
-        "$allowed = @('{sid}', 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4');"
+        "$o = (Get-Acl -LiteralPath '{path}').Owner;"
+        "$owner = '';"
+        "try {{ $owner = ([System.Security.Principal.NTAccount]$o)"
+        ".Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
+        "catch {{ $owner = $o }};"
         "$out = @();"
-        "try {{ $acl = Get-Acl -LiteralPath '{path}' }} catch {{ 'ERR'; exit }};"
-        "foreach ($ace in $acl.Access) {{"
+        "foreach ($ace in (Get-Acl -LiteralPath '{path}').Access) {{"
         "  if ($ace.AccessControlType -ne 'Allow') {{ continue }};"
         "  $sid = $null;"
-        "  try {{ $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
+        "  try {{ $sid = $ace.IdentityReference"
+        ".Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
         "  catch {{ $sid = $ace.IdentityReference.Value }};"
-        "  if ($allowed -notcontains $sid) {{ $out += ($sid + '|' + $ace.FileSystemRights.ToString()) }}"
+        "  $out += ($sid + '|' + $ace.FileSystemRights.ToString())"
         "}};"
-        "($out -join ';')"
-    ).format(sid=current_user_sid(), path=str(path).replace("'", "''"))
+        "'OWNER|' + $owner + '|' + ($out -join ';')"
+    ).format(path=str(path).replace("'", "''"))
     result = subprocess.run(
         ["powershell", "-NoProfile", "-Command", script],
         capture_output=True, text=True, timeout=60,
     )
     text = (result.stdout or "").strip()
-    if text == "ERR":
-        raise RuntimeError(f"读不到 {path} 的 ACL")
-    if not text:
-        return []
+    if not text.startswith("OWNER|"):
+        raise RuntimeError(f"读不到 {path} 的 ACL：{(result.stderr or '')[:200]}")
+    _, owner, rest = text.split("|", 2)
     entries = []
-    for item in text.split(";"):
-        sid, _, rights = item.partition("|")
-        entries.append((sid, rights))
-    return entries
+    if rest:
+        for item in rest.split(";"):
+            sid, _, rights = item.partition("|")
+            entries.append((sid, rights))
+    _ACL_CACHE[key] = (owner, entries)
+    return owner, entries
+
+
+def owner_is_trusted(path) -> bool:
+    """属主是不是当前用户 / SYSTEM / 管理员 / Windows Installer。"""
+    owner, _ = acl_info(path)
+    return owner in trusted_sids()
+
+
+def foreign_aces(path, rights_of_interest=None) -> list:
+    """ACL 里「允许」但不属于「自己人」的条目。
+
+    OWNER RIGHTS 条目只在属主可信时才算无害。
+    返回 [(sid, rights)]；rights_of_interest 给定时只关心含这些关键字的。
+    """
+    owner, entries = acl_info(path)
+    trusted = trusted_sids()
+    foreign = []
+    for sid, rights in entries:
+        if sid in trusted:
+            continue
+        if sid == ACL_OWNER_RIGHTS_SID and owner in trusted:
+            continue  # 等价于属主的权限，属主可信就无害
+        if rights_of_interest and not any(w in rights for w in rights_of_interest):
+            continue
+        foreign.append((sid, rights))
+    return foreign
 
 
 def acl_is_private(path) -> bool:
-    """路径上没有外人能进的 ACE（只有我们自己）。"""
-    return not foreign_aces(path)
+    """路径上没有外人能进的 ACE，且属主可信。"""
+    return not foreign_aces(path) and owner_is_trusted(path)
 
 
 def acl_allows_others_write(path) -> bool:
     """路径上有没有外人能写/删/改权限。"""
-    return any(
-        any(word in rights for word in ACL_WRITE_RIGHTS)
-        for _, rights in foreign_aces(path)
-    )
+    return bool(foreign_aces(path, ACL_WRITE_RIGHTS))
+
+
+def path_is_trusted(path) -> bool:
+    """路径本身、以及每一级祖先目录，都没有外人能改写/删掉我们的条目，
+    属主也都可信。"""
+    target = Path(path)
+    for index, candidate in enumerate([target, *target.parents]):
+        if not owner_is_trusted(candidate):
+            return False
+        rights = ACL_WRITE_RIGHTS if index == 0 else ACL_ANCESTOR_RIGHTS
+        if foreign_aces(candidate, rights):
+            return False
+    return True
+
+
+def private_base_dir() -> Path:
+    r"""私有工作目录的根：%LOCALAPPDATA%\PhotonMap\build。
+
+    刻意不用 %TEMP%：临时目录经常对别的账户开放 Modify（甚至
+    DeleteSubdirectoriesAndFiles），那样别人能删掉我们的工作目录再换个
+    假的进来。%LOCALAPPDATA% 只有自己和管理员能动。
+    """
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PhotonMap" / "build"
+    base.mkdir(parents=True, exist_ok=True)
+    if not path_is_trusted(base):
+        raise RuntimeError(f"{base} 不可信（属主或权限有问题），不能用它放私有文件")
+    return base
 
 
 def sha256_of(path) -> str:
@@ -136,7 +219,8 @@ def private_temp_dir(prefix: str) -> Path:
     收紧失败就抛异常（调用方必须中止并删掉目录）：权限没收紧的目录里
     下载来的可执行文件，可能在「校验完、执行前」被人换掉（TOCTOU）。
     """
-    path = Path(tempfile.mkdtemp(prefix=prefix))
+    base = private_base_dir()
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
     if os.name != "nt":
         return path
     try:

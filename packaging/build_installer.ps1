@@ -50,11 +50,16 @@ if (-not $isccPath) {
 
     # 下载到本次运行专属的目录，并把 ACL 收紧到当前用户 + SYSTEM + 管理员。
     # 别人在「校验完、执行前」没法把文件换掉；执行的也是刚校验过的那个路径。
-    $workDir = Join-Path $env:TEMP ("innosetup_" + [guid]::NewGuid().ToString("N"))
+    # 刻意不用 %TEMP%：临时目录常对别的账户开放 Modify（甚至
+    # DeleteSubdirectoriesAndFiles），那样别人能删掉我们的目录再换个假的进来。
+    # %LOCALAPPDATA% 只有自己和管理员能动。
+    $baseDir = Join-Path $env:LOCALAPPDATA "PhotonMap\build"
+    $workDir = Join-Path $baseDir ("innosetup_" + [guid]::NewGuid().ToString("N"))
     $installerPath = Join-Path $workDir "innosetup_install.exe"
 
     Write-Host "下载 Inno Setup 安装程序..." -ForegroundColor Cyan
     try {
+        New-Item -ItemType Directory -Path $baseDir -Force | Out-Null
         New-Item -ItemType Directory -Path $workDir -Force | Out-Null
         # 用 SID 而不是名字——中文 Windows 上内置组名是本地化的。
         # 收不紧就直接放弃：权限没收紧时，别人能在「校验完、执行前」换掉文件。
