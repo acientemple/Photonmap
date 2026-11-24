@@ -184,6 +184,8 @@ ENGINES = {
         "coord_system": "bd09",
         "option": "ak",
         "tiles": None,
+        # 底图由百度 JS API 自带，不吃用户的 --tile
+        "own_basemap": True,
     },
 }
 
@@ -354,7 +356,12 @@ def render_engine_page(
     """渲染某个地图引擎的页面（live 模式）。"""
     spec = ENGINES[engine]
     # 引擎自带底图时用它，--tile 配的底图只留给 Leaflet
-    page_tiles = spec.get("tiles") or tiles
+    # 自带底图的引擎（百度、高德官方）不吃用户的 --tile：
+    # 坐标基准只看引擎自己声明的，否则会被 --tile 的基准带偏。
+    if spec.get("own_basemap"):
+        page_tiles = spec.get("tiles") or []
+    else:
+        page_tiles = spec.get("tiles") or tiles
     system = default_tile_system(page_tiles, spec["coord_system"])
     data = library.rows(system)
     template = make_env().get_template(spec["template"])

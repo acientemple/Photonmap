@@ -195,6 +195,39 @@ def test_engine_tiles_declare_per_layer_system():
     assert "style=8" in amap["混合"]["overlay"]["url"]
 
 
+def test_own_basemap_engine_ignores_user_tile_system(photo_dir, tmp_path):
+    """自带底图的引擎基准由引擎定：百度的照片要落在 BD-09 的位置上，
+    不能被 --tile 声明的基准覆盖（否则偏 500–900 米）。"""
+    tiles = [dict(TILES[0], coord_system="wgs84")]
+    server = build_server(photo_dir, tiles, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/baidu") as res:
+            page = res.read().decode("utf-8")
+        assert 'const COORD_SYSTEM = "bd09";' in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_tile_engine_still_follows_user_tile_system(photo_dir, tmp_path):
+    """Leaflet 系引擎照旧跟随 --tile 声明的基准，别被这次修改带偏。"""
+    tiles = [dict(TILES[0], coord_system="gcj02")]
+    server = build_server(photo_dir, tiles, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/leaflet") as res:
+            page = res.read().decode("utf-8")
+        assert 'const COORD_SYSTEM = "gcj02";' in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_amap_engine_page_has_hybrid_overlay(photo_dir, tmp_path):
     """高德引擎的页面要带上混合层与逐层基准。"""
     server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
