@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import Geo from '../../photonmap/templates/geo_import.js';
 
@@ -501,4 +502,103 @@ test('umd: 浏览器侧挂到 window.PhotoMap.Geo', () => {
   assert.equal(typeof sandbox.PhotoMap.Geo.parseXml, 'function');
   assert.equal(vm.runInContext('window === globalThis', sandbox), true);
   assert.equal(sandbox.window.PhotoMap.Geo.parseXml('<a x="1"/>').attrs.x, '1');
+});
+
+/* 造一个最小 zip：entries 是 [{name, data: Buffer, method: 0|8|99}]
+   method 就是 zip 的压缩方式（0=stored，8=deflate，99=不认识的） */
+function makeZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const raw = e.data;
+    const method = e.method === undefined ? 0 : e.method;
+    const body = method === 8 ? zlib.deflateRawSync(raw) : raw;
+    const crc = typeof zlib.crc32 === 'function' ? zlib.crc32(raw) : 0;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    locals.push(local, nameBuf, body);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(body.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += local.length + nameBuf.length + body.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, end]);
+}
+
+function toArrayBuffer(buf) {
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length);
+}
+
+test('kmz: stored 条目能解出 kml 文本', async () => {
+  const kml = '<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></kml>';
+  const zip = makeZip([{ name: 'doc.kml', data: Buffer.from(kml, 'utf8'), method: 0 }]);
+  const out = await Geo.readKmz(toArrayBuffer(zip));
+  assert.ok(out.text.includes('<kml>'));
+  assert.equal(out.name, 'doc.kml');
+});
+
+test('kmz: deflate 条目能解出 kml 文本', async () => {
+  const kml = '<kml><Document/></kml>';
+  const zip = makeZip([{ name: 'doc.kml', data: Buffer.from(kml, 'utf8'), method: 8 }]);
+  const out = await Geo.readKmz(toArrayBuffer(zip));
+  assert.ok(out.text.includes('<Document/>'));
+});
+
+test('kmz: 只取第一个 kml，图片条目被忽略', async () => {
+  const zip = makeZip([
+    { name: 'files/logo.png', data: Buffer.from([1, 2, 3]), method: 0 },
+    { name: 'doc.kml', data: Buffer.from('<kml/>', 'utf8'), method: 0 }
+  ]);
+  const out = await Geo.readKmz(toArrayBuffer(zip));
+  assert.equal(out.name, 'doc.kml');
+  assert.equal(out.text, '<kml/>');
+});
+
+test('kmz: 不支持的压缩方式给出明确错误', async () => {
+  const zip = makeZip([{ name: 'doc.kml', data: Buffer.from('<kml/>'), method: 99 }]);
+  await assert.rejects(() => Geo.readKmz(toArrayBuffer(zip)), /压缩方式/);
+});
+
+test('kmz: 不是 zip 的文件给出明确错误', async () => {
+  await assert.rejects(
+    () => Geo.readKmz(toArrayBuffer(Buffer.from('not a zip at all'))),
+    /KMZ/
+  );
+});
+
+test('kmz: 里没有 .kml 时给出明确错误', async () => {
+  const zip = makeZip([{ name: 'files/logo.png', data: Buffer.from([1, 2, 3]), method: 0 }]);
+  await assert.rejects(() => Geo.readKmz(toArrayBuffer(zip)), /\.kml/);
+});
+
+test('kmz: 解出来的 kml 能直接喂给解析器', async () => {
+  const kml = '<kml><Placemark><Point><coordinates>120.5,30.5,0</coordinates></Point></Placemark></kml>';
+  const zip = makeZip([{ name: 'doc.kml', data: Buffer.from(kml, 'utf8'), method: 8 }]);
+  const out = await Geo.readKmz(toArrayBuffer(zip));
+  const features = Geo.parseKml(out.text);
+  assert.equal(features.length, 1);
+  assert.deepEqual(features[0].coords, [[30.5, 120.5]]);
 });

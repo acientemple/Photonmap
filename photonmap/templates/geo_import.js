@@ -822,6 +822,108 @@
     throw new Error('不支持的文件类型: ' + name);
   }
 
+  /* ---------------- KMZ（就是 zip） ----------------
+
+     浏览器没有 zip 库，这里只解析 zip 的结构本身，不整包解压：
+     末尾的 End of Central Directory 记着中央目录在哪、里面有几个条目；
+     每个条目再指回自己的本地头，本地头后面才是数据。
+     只支持 stored（0）与 deflate（8）两种压缩方式 —— 这两种覆盖了绝大多数 KMZ。 */
+
+  var ZIP_EOCD = 0x06054b50;
+  var ZIP_CENTRAL = 0x02014b50;
+  var ZIP_LOCAL = 0x04034b50;
+
+  function u16(bytes, offset) {
+    return bytes[offset] | (bytes[offset + 1] << 8);
+  }
+
+  function u32(bytes, offset) {
+    return (bytes[offset] | (bytes[offset + 1] << 8) |
+            (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+  }
+
+  function decodeUtf8(bytes) {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  /* 末尾的 EOCD 前面可能还有最多 65535 字节的注释，所以要往回扫 */
+  function findEndOfCentralDirectory(bytes) {
+    var limit = Math.max(0, bytes.length - 22 - 65535);
+    for (var i = bytes.length - 22; i >= limit; i--) {
+      if (u32(bytes, i) === ZIP_EOCD) return i;
+    }
+    return -1;
+  }
+
+  async function inflateRaw(bytes) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('当前浏览器不支持 KMZ，请改用 .kml');
+    }
+    var stream = new Blob([bytes]).stream()
+      .pipeThrough(new DecompressionStream('deflate-raw'));
+    var buffer = await new Response(stream).arrayBuffer();
+    return new Uint8Array(buffer);
+  }
+
+  /* 读出 zip 里的全部条目：[{ name, bytes }]，按中央目录的顺序 */
+  async function readZip(buffer) {
+    var bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    var eocd = findEndOfCentralDirectory(bytes);
+    if (eocd < 0) throw new Error('这不是一个有效的 KMZ（zip）文件');
+    var count = u16(bytes, eocd + 10);
+    var pos = u32(bytes, eocd + 16);
+    var entries = [];
+    var i;
+    for (i = 0; i < count; i++) {
+      if (u32(bytes, pos) !== ZIP_CENTRAL) break;
+      var method = u16(bytes, pos + 10);
+      var compSize = u32(bytes, pos + 20);
+      var nameLen = u16(bytes, pos + 28);
+      var extraLen = u16(bytes, pos + 30);
+      var commentLen = u16(bytes, pos + 32);
+      var localOffset = u32(bytes, pos + 42);
+      entries.push({
+        name: decodeUtf8(bytes.subarray(pos + 46, pos + 46 + nameLen)),
+        method: method,
+        compSize: compSize,
+        localOffset: localOffset
+      });
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+    /* 数据在本地头后面。本地头里的文件名/extra 长度可能与中央目录写的不一样，
+       所以要重新读一遍本地头再定位数据起点，不能直接拿中央目录的偏移。 */
+    var out = [];
+    for (i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      if (u32(bytes, entry.localOffset) !== ZIP_LOCAL) {
+        throw new Error('KMZ 里的条目损坏: ' + entry.name);
+      }
+      var start = entry.localOffset + 30 + u16(bytes, entry.localOffset + 26) +
+                  u16(bytes, entry.localOffset + 28);
+      var raw = bytes.subarray(start, start + entry.compSize);
+      if (entry.method === 0) {
+        out.push({ name: entry.name, bytes: raw });
+      } else if (entry.method === 8) {
+        out.push({ name: entry.name, bytes: await inflateRaw(raw) });
+      } else {
+        throw new Error('不支持的压缩方式: ' + entry.method);
+      }
+    }
+    return out;
+  }
+
+  /* KMZ 里取第一个 .kml。KMZ 里的图片用不上（点标记统一自绘），所以只取 kml。 */
+  async function readKmz(buffer) {
+    var entries = await readZip(buffer);
+    for (var i = 0; i < entries.length; i++) {
+      var name = String(entries[i].name).toLowerCase();
+      if (name.length > 4 && name.slice(-4) === '.kml') {
+        return { name: entries[i].name, text: decodeUtf8(entries[i].bytes) };
+      }
+    }
+    throw new Error('KMZ 里没有找到 .kml');
+  }
+
   return {
     version: 1,
     localName: localName,
@@ -832,6 +934,8 @@
     parseKml: parseKml,
     parseGpx: parseGpx,
     parseGeoJson: parseGeoJson,
-    parse: parse
+    parse: parse,
+    readZip: readZip,
+    readKmz: readKmz
   };
 });
