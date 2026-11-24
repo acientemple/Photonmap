@@ -23,7 +23,7 @@ from .scanner import scan_directory
 
 log = logging.getLogger("photonmap")
 
-FORMATS = ("kml", "geojson", "leaflet", "google", "baidu")
+FORMATS = ("kml", "geojson", "leaflet", "google", "baidu", "amap")
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -91,6 +91,7 @@ def cmd_scan(args) -> int:
 
 def _build_exporters(args) -> list:
     from .exporters import (
+        AmapMapExporter,
         BaiduMapExporter,
         GeoJsonExporter,
         GoogleMapsExporter,
@@ -112,6 +113,13 @@ def _build_exporters(args) -> list:
             exporters.append(GoogleMapsExporter(api_key=args.google_key))
         elif fmt == "baidu":
             exporters.append(BaiduMapExporter(ak=args.baidu_ak))
+        elif fmt == "amap":
+            exporters.append(
+                AmapMapExporter(
+                    amap_js_key=args.amap_js_key,
+                    amap_js_code=args.amap_js_code,
+                )
+            )
     return exporters
 
 

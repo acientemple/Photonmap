@@ -7,12 +7,14 @@ import pytest
 
 from photonmap.exif_reader import read_photo
 from photonmap.exporters import (
+    AmapMapExporter,
     BaiduMapExporter,
     GeoJsonExporter,
     GoogleMapsExporter,
     KmlExporter,
     LeafletExporter,
 )
+from photonmap.exporters.html_base import STATIC_ASSETS
 
 
 def _photos(photo_dir: Path):
@@ -135,9 +137,31 @@ def test_html_exporters_embed_thumbnail_markers(photo_dir, tmp_path, exporter_cl
 
 
 def test_html_export_copies_geo_import_js(photo_dir, tmp_path):
-    """静态导出也要带上 geo_import.js。"""
+    """静态导出也要带上 geo_import.js（内容也得对，不只是存在）。"""
     out = tmp_path / "out"
     LeafletExporter().export(_photos(photo_dir), out)
+    copied = out / "files" / "geo_import.js"
+    assert copied.exists()
+    assert "PhotoMap.Geo" in copied.read_text(encoding="utf-8")
+
+
+def test_html_export_copies_exactly_the_static_assets(photo_dir, tmp_path):
+    """导出的静态资源要与清单一致 —— 清单只有一份，别两处各写一遍。"""
+    out = tmp_path / "out"
+    LeafletExporter().export(_photos(photo_dir), out)
+    copied = {p.name for p in (out / "files").iterdir() if p.is_file()}
+    assert set(STATIC_ASSETS) <= copied
+
+
+def test_amap_html_export(photo_dir, tmp_path):
+    """导出高德官方地图页：文件名、脚本地址、key 与安全密钥都要对。"""
+    out = tmp_path / "amap_out"
+    path = AmapMapExporter(amap_js_key="KEY", amap_js_code="CODE").export(_photos(photo_dir), out)
+    assert path.name == "amap_maps.html"
+    html = path.read_text(encoding="utf-8")
+    assert "webapi.amap.com/maps?v=2.0" in html
+    assert "KEY" in html and "CODE" in html
+    assert "_AMapSecurityConfig" in html
     assert (out / "files" / "geo_import.js").exists()
 
 
