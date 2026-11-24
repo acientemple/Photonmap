@@ -1,12 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 配置：单文件、无控制台的 PhotonMap.exe。
+"""PyInstaller 配置：无控制台的 PhotonMap（onedir：dist\\PhotonMap\\）。
 
 用法（仓库根目录）：.venv/Scripts/python.exe -m PyInstaller packaging/photonmap.spec
 """
 
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH).parent
 
@@ -15,8 +15,17 @@ a = Analysis(
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "photonmap" / "templates"), "photonmap/templates")],
     hiddenimports=["piexif", "pillow_heif"],
-    excludes=["anthropic", "pytest", "_pytest", "imageio_ffmpeg"],
+    excludes=["anthropic", "pytest", "_pytest"],
 )
+
+# ffmpeg 一起打进包里：HEVC 的 livp（vivo 拍的动图）要转成 H.264
+# 浏览器才播得出来，靠系统里装了 ffmpeg 不现实（用户多半没装）。
+# 二进制有 100MB，是这个包体变大的主因；去掉这一段 exe 会小一半，
+# 但 HEVC 动图就播不了（用户自己装了 ffmpeg 的话仍然能用）。
+_ffmpeg_datas, _ffmpeg_binaries, _ffmpeg_hidden = collect_all("imageio_ffmpeg")
+a.datas += _ffmpeg_datas
+a.binaries += _ffmpeg_binaries
+a.hiddenimports += _ffmpeg_hidden
 
 # libx265 **不能删**：pillow_heif 的 _pillow_heif.pyd 在导入时就要加载它，
 # 缺了它连 HEIC/LIVP 解码都起不来（灯箱大图直接 500）。

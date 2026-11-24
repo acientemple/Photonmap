@@ -12,6 +12,11 @@ try {
     & $python -m pip install -q "pyinstaller>=6.22"
     if ($LASTEXITCODE -ne 0) { throw "安装 PyInstaller 失败" }
 
+    # imageio-ffmpeg 自带 ffmpeg 二进制，要打进 exe 里：
+    # HEVC 的 livp（vivo 的动图）得转成 H.264 浏览器才播得出来
+    & $python -m pip install -q "imageio-ffmpeg"
+    if ($LASTEXITCODE -ne 0) { throw "安装 imageio-ffmpeg 失败" }
+
     # 正在运行的 PhotonMap.exe 会锁住 dist\PhotonMap 里的 .pyd 等文件，
     # PyInstaller 删旧产物时只会报一句「拒绝访问」，看不出是谁锁的
     $running = Get-Process -Name PhotonMap -ErrorAction SilentlyContinue

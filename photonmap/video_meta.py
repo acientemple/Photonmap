@@ -239,14 +239,72 @@ def _find_stsd_info(fp, start: int, end: int, depth: int = 0):
     return None
 
 
+# 视频轨在 mdia/hdlr 里标着 'vide'
+_VIDEO_HANDLER = b"vide"
+# 文件没写 hdlr 时，靠编码名挑出视频轨（音频编码不在这个表里）
+_KNOWN_VIDEO_CODECS = {
+    "avc1", "avc3", "hvc1", "hev1", "vp08", "vp09", "av01", "mp4v",
+}
+
+
+def _trak_info(fp, start: int, end: int):
+    """读一条轨道：返回 (handler 类型, stsd 的编码与宽高)。
+
+    层级是 trak → mdia → {hdlr, minf}，minf → stbl → stsd。
+    """
+    handler = None
+    minf = None
+    for typ, s, e in _iter_boxes(fp, start, end):
+        if typ != b"mdia":
+            continue
+        for t2, s2, e2 in _iter_boxes(fp, s, e):
+            if t2 == b"hdlr" and e2 - s2 >= 12:
+                fp.seek(s2 + 8)
+                handler = fp.read(4)
+            elif t2 == b"minf":
+                minf = (s2, e2)
+    info = None
+    if minf is not None:
+        for t3, s3, e3 in _iter_boxes(fp, minf[0], minf[1]):
+            if t3 != b"stbl":
+                continue
+            for t4, s4, e4 in _iter_boxes(fp, s3, e3):
+                if t4 == b"stsd":
+                    info = _read_stsd_info(fp, s4, e4)
+                    break
+            break
+    return handler, info
+
+
 def _video_info(path: Path):
+    """读视频轨的编码与宽高。
+
+    **不能**取 moov 里第一个 stsd：很多手机录的视频把音轨排在前面
+    （vivo 的 livp 就是 mp4a 在前、avc1 在后），那样读到的是音频编码，
+    会误判成「不是 H.264」而白白走一遍转码 —— 没有 ffmpeg 就干脆播不出来。
+    """
     path = Path(path)
     try:
         size = path.stat().st_size
         with path.open("rb") as fp:
             for typ, start, end in _iter_boxes(fp, 0, size):
-                if typ == b"moov":
-                    return _find_stsd_info(fp, start, end)
+                if typ != b"moov":
+                    continue
+                first = None
+                known = None
+                for t2, s2, e2 in _iter_boxes(fp, start, end):
+                    if t2 != b"trak":
+                        continue
+                    handler, info = _trak_info(fp, s2, e2)
+                    if not info:
+                        continue
+                    if handler == _VIDEO_HANDLER:
+                        return info
+                    if first is None:
+                        first = info
+                    if known is None and info[0] in _KNOWN_VIDEO_CODECS:
+                        known = info
+                return known or first
     except (OSError, struct.error, ValueError):
         return None
     return None

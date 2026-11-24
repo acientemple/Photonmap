@@ -94,6 +94,45 @@ def test_video_codec_none_when_absent(tmp_path):
     assert video_codec(write_mov(tmp_path / "c.mov", 1, 2)) is None
 
 
+def test_video_codec_ignores_audio_track_first(tmp_path):
+    """音轨排在视频轨前面时，不能把音频编码当成视频编码。
+
+    vivo 的 livp 就是这种结构：音轨（mp4a）在前，视频轨（avc1）在后。
+    取错轨道会误判成「不是 H.264」，白白走一遍转码 —— 没有 ffmpeg 就播不出来。
+    """
+    from photonmap.video_meta import video_codec, video_dimensions
+
+    path = write_mov(
+        tmp_path / "audio_first.mov",
+        1,
+        2,
+        codec=b"avc1",
+        width=1920,
+        height=1080,
+        audio_codec=b"mp4a",
+        audio_first=True,
+        video_handler=b"vide",
+        audio_handler=b"soun",
+    )
+    assert video_codec(path) == "avc1"
+    assert video_dimensions(path) == (1920, 1080)
+
+
+def test_video_codec_falls_back_to_known_video_codec(tmp_path):
+    """文件没写 hdlr 时，退而求其次挑一个像视频编码的轨。"""
+    from photonmap.video_meta import video_codec
+
+    path = write_mov(
+        tmp_path / "no_hdlr.mov",
+        1,
+        2,
+        codec=b"avc1",
+        audio_codec=b"mp4a",
+        audio_first=True,
+    )
+    assert video_codec(path) == "avc1"
+
+
 def test_video_dimensions(tmp_path):
     from photonmap.video_meta import video_dimensions
 

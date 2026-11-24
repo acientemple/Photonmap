@@ -39,7 +39,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 
 # 启动器（双击版）与打包
 .venv/Scripts/python.exe -m photonmap.launcher [照片目录]
-.\build_exe.ps1        # 产出 dist/PhotonMap/（onedir，无控制台、不含 AI 依赖、不含 ffmpeg）
+.\build_exe.ps1        # 产出 dist/PhotonMap/（onedir，无控制台、不含 AI 依赖；含 ffmpeg，HEVC 动图要靠它转码）
 ```
 
 **没有 lint / format 配置，也没有 CI。不要臆造 `ruff` / `black` 命令。**

@@ -1368,7 +1368,9 @@
   Lightbox.prototype.showVideoError = function () {    var p = this.photos[this.index];
     this.video.hidden = true;
     this.videoError.hidden = false;
-    this.videoError.innerHTML = '浏览器不支持该视频编码（无法显示画面），可 ' +
+    /* 两种可能：浏览器不支持这个编码，或者服务端转码失败（缺 ffmpeg）。
+       分不出来，所以两种都写上，别让用户以为是浏览器的问题。 */
+    this.videoError.innerHTML = '视频播不出来（浏览器不支持该编码，或服务端转码失败），可 ' +
       '<a href="' + esc((p && p.media) || '') + '" target="_blank" rel="noopener">打开原文件</a>';
   };
 

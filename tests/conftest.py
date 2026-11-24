@@ -75,8 +75,16 @@ def _qt_box(typ: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", 8 + len(payload)) + typ + payload
 
 
-def _codec_trak(codec: bytes, width: int = 0, height: int = 0) -> bytes:
-    """一个含 stsd 样本描述的 trak（type 即编码，宽高在 payload 偏移 24/26）。"""
+def _codec_trak(
+    codec: bytes,
+    width: int = 0,
+    height: int = 0,
+    handler: bytes | None = None,
+) -> bytes:
+    """一个含 stsd 样本描述的 trak（type 即编码，宽高在 payload 偏移 24/26）。
+
+    handler 给了就写 mdia/hdlr（真实文件靠它区分视频轨与音轨）。
+    """
     entry_payload = (
         b"\x00" * 24 + struct.pack(">HH", width or 0, height or 0) + b"\x00" * 4
     )
@@ -84,7 +92,13 @@ def _codec_trak(codec: bytes, width: int = 0, height: int = 0) -> bytes:
     stsd = _qt_box(b"stsd", b"\x00\x00\x00\x00" + struct.pack(">I", 1) + entry)
     stbl = _qt_box(b"stbl", stsd)
     minf = _qt_box(b"minf", stbl)
-    mdia = _qt_box(b"mdia", minf)
+    parts = [minf]
+    if handler is not None:
+        # hdlr：version/flags(4) + pre_defined(4) + handler_type(4)
+        parts.insert(
+            0, _qt_box(b"hdlr", b"\x00\x00\x00\x00" + b"\x00" * 4 + handler)
+        )
+    mdia = _qt_box(b"mdia", b"".join(parts))
     return _qt_box(b"trak", mdia)
 
 
@@ -100,6 +114,9 @@ def _mov_bytes(
     width: int = 0,
     height: int = 0,
     audio_codec: bytes | None = None,
+    audio_first: bool = False,
+    video_handler: bytes | None = None,
+    audio_handler: bytes | None = None,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
 ) -> bytes:
@@ -124,10 +141,22 @@ def _mov_bytes(
             parts.append(_qt_box(b"meta", prefix + ilst))
         else:
             parts.append(_qt_box(b"udta", _qt_box(b"\xa9xyz", data)))
-    if codec is not None:
-        parts.append(_codec_trak(codec, width, height))
-    if audio_codec is not None:
-        parts.append(_codec_trak(audio_codec))
+    # 真实文件里音轨常排在视频轨前面（vivo 的 livp 就是这样），
+    # 所以要能造出「音轨在前」的情况
+    video_trak = (
+        _codec_trak(codec, width, height, video_handler) if codec is not None else None
+    )
+    audio_trak = (
+        _codec_trak(audio_codec, handler=audio_handler)
+        if audio_codec is not None
+        else None
+    )
+    ordered = (
+        (audio_trak, video_trak) if audio_first else (video_trak, audio_trak)
+    )
+    for trak in ordered:
+        if trak is not None:
+            parts.append(trak)
     moov = _qt_box(b"moov", b"".join(parts))
 
     blob = _qt_box(b"ftyp", b"qt  \x00\x00\x00\x00") + moov
@@ -157,6 +186,9 @@ def write_mov(
     width: int = 0,
     height: int = 0,
     audio_codec: bytes | None = None,
+    audio_first: bool = False,
+    video_handler: bytes | None = None,
+    audio_handler: bytes | None = None,
     extra_mdat_bytes: int = 0,
     mdat_64bit: bool = False,
 ) -> Path:
@@ -167,7 +199,8 @@ def write_mov(
             lat, lon, taken_at=taken_at, altitude=altitude,
             with_location=with_location, via_meta=via_meta,
             meta_fullbox=meta_fullbox, codec=codec, width=width, height=height,
-            audio_codec=audio_codec,
+            audio_codec=audio_codec, audio_first=audio_first,
+            video_handler=video_handler, audio_handler=audio_handler,
             extra_mdat_bytes=extra_mdat_bytes, mdat_64bit=mdat_64bit,
         )
     )

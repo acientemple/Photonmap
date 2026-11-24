@@ -55,6 +55,7 @@
 - 播放：`/api/transcode/<key>`——H.264 且 ≤1080p 且非 PCM 音频时直接流式；否则转码成 H.264 并缓存到 `assets/transcoded/`（超过 2GB 按 mtime 清理）。
 - `/api/media/<key>` 仍是原始文件流式（供「打开原文件」）。
 - livp：静态图为主显示，灯箱有 LIVE 按钮播放内嵌视频（`/api/livp/<key>`，解压到 `assets/livp/` 后按需转码）。
+- **编码探测要按视频轨取**：`video_codec()` 不能取 moov 里第一个 stsd —— 很多手机（vivo 的 livp 尤其明显）把**音轨**排在视频轨前面，取第一个会读到音频编码（`mp4a`），误判成「不是 H.264」而白白走一遍转码；没有 ffmpeg 时就干脆播不出来。正确做法是按 `trak/mdia/hdlr` 的 handler 找 `vide` 的轨，文件没写 hdlr 时退回「挑一个像视频编码的」。
 - 视频和照片一起聚类；「照片标记/视频标记」开关控制是否参与聚类。
 
 ## 地图引擎
