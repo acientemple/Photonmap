@@ -259,3 +259,32 @@ def test_amap_engine_page_has_hybrid_overlay(photo_dir, tmp_path):
         assert "layerSystems" in page
     finally:
         server.shutdown()
+
+
+def test_leaflet_engine_page_has_geo_import_support(photo_dir, tmp_path):
+    """Leaflet 引擎页面要接上地理文件导入。
+
+    换底图会换坐标基准，已导入的线和点必须跟着重画，否则偏几百米。
+    """
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/leaflet") as res:
+            page = res.read().decode("utf-8")
+        for name in (
+            "createGeoPoint",
+            "createGeoLine",
+            "createGeoArea",
+            "removeGeo",
+            "fitBounds",
+            "setGeoVisible",
+        ):
+            assert name in page
+        assert "Geo.mount(" in page
+        assert "geo_import.js" in page
+        assert "geo.redraw(" in page
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -37,6 +37,7 @@
 
 <script src="{{ asset_prefix }}/vendor/leaflet.js"></script>
 <script src="{{ asset_prefix }}/photo_map.js"></script>
+<script src="{{ asset_prefix }}/geo_import.js"></script>
 <script>
 const LIVE = {{ options.live|tojson }};
 /* 发给父页面的目标 origin：静态导出走 file:// 时只能 '*' */
@@ -95,9 +96,12 @@ const photoMarkersLayer = L.layerGroup();
 photoMarkersLayer.addTo(map);
 const videoMarkersLayer = L.layerGroup();
 videoMarkersLayer.addTo(map);
+/* 导入的地理内容单独一层：可以在图层控件里单独关掉 */
+const geoLayerGroup = L.layerGroup();
+geoLayerGroup.addTo(map);
 L.control.layers(
   baseLayers,
-  { '照片标记': photoMarkersLayer, '视频标记': videoMarkersLayer },
+  { '照片标记': photoMarkersLayer, '视频标记': videoMarkersLayer, '地理文件': geoLayerGroup },
   { position: 'topright' }
 ).addTo(map);
 map.on('overlayadd', function (event) {
@@ -205,8 +209,53 @@ const adapter = {
   onMove: function (cb) {
     map.on('move', cb);
     return function () { map.off('move', cb); };
+  },
+  /* ---------------- 导入的地理内容 ----------------
+     点、线、面都画进 geoLayerGroup，这样图层控件里能单独关掉这一层。 */
+  createGeoPoint: function (lat, lon, style, onClick) {
+    const icon = L.divIcon({
+      className: 'pm-geo-dot',
+      iconSize: [12, 12],
+      iconAnchor: [6, 6]
+    });
+    const marker = L.marker([lat, lon], { icon: icon });
+    if (onClick) marker.on('click', onClick);
+    geoLayerGroup.addLayer(marker);
+    return marker;
+  },
+  createGeoLine: function (coords, style) {
+    const line = L.polyline(coords, {
+      color: style.color, weight: style.width, opacity: 0.9
+    });
+    geoLayerGroup.addLayer(line);
+    return line;
+  },
+  createGeoArea: function (coords, style) {
+    const area = L.polygon(coords, {
+      color: style.color,
+      weight: style.width,
+      fillColor: style.fill,
+      fillOpacity: 0.35
+    });
+    geoLayerGroup.addLayer(area);
+    return area;
+  },
+  removeGeo: function (handle) { geoLayerGroup.removeLayer(handle); },
+  fitBounds: function (minLat, minLon, maxLat, maxLon) {
+    map.fitBounds([[minLat, minLon], [maxLat, maxLon]], { padding: [40, 40, 40, 40] });
+  },
+  setGeoVisible: function (visible) {
+    if (visible) geoLayerGroup.addTo(map);
+    else geoLayerGroup.removeFrom(map);
   }
 };
+
+/* 导入地理文件：解析与绘制都在 geo_import.js 里，
+   这里只把适配器和当前坐标基准交给它。 */
+const geo = PhotoMap.Geo.mount(document.getElementById('map'), adapter, {
+  convert: PhotoMap.coord.convert,
+  system: currentSystem
+});
 
 let currentCluster = null;
 
@@ -466,6 +515,8 @@ map.on('baselayerchange', function (event) {
   currentSystem = system;
   lightbox.mapLabel = SYSTEM_LABELS[system] || system;
   loadPhotos(system, true);
+  /* 导入的地理内容也要按新基准重画，否则会偏几百米 */
+  geo.redraw(system);
 });
 
 applyPhotos(PHOTOS, PENDING);

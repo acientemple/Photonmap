@@ -1557,7 +1557,9 @@
     return { lat: lat, lon: lon };
   }
 
-  global.PhotoMap = {
+  /* 合并而不是覆盖：geo_import.js 也往 PhotoMap 上挂东西，
+     谁先加载都不能把对方的抹掉 */
+  global.PhotoMap = Object.assign(global.PhotoMap || {}, {
     esc: esc,
     num: num,
     coordText: coordText,
@@ -1582,5 +1584,5 @@
       gcj02ToBd09: gcj02ToBd09,
       bd09ToGcj02: bd09ToGcj02
     }
-  };
+  });
 })(window);

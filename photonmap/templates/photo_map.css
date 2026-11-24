@@ -553,6 +553,26 @@ body.pm-hide-video-markers .pm-video-layer { display: none !important; }
 .pm-tool:hover { background: #262e37; }
 .pm-tool-on { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
 
+/* 地图左上角的竖排工具列：照片/视频开关、导入工具都在这一列里 */
+.pm-map-tools { position: absolute; top: 84px; left: 10px; z-index: 1000;
+                display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+/* 工具列里的按钮不再各自绝对定位，交给 flex 竖排 */
+.pm-map-tools .pm-tool { position: static; right: auto; bottom: auto; }
+/* 导入时的源坐标基准选择 */
+.pm-geo-source { font-size: 11px; font-family: inherit; color: #e8eaed;
+                 background: rgba(16, 20, 24, .88); border: 1px solid #2f3740;
+                 border-radius: 4px; padding: 2px 4px; }
+/* 导入的地理要素的点标记 */
+.pm-geo-dot { width: 12px; height: 12px; border-radius: 50%;
+              background: rgba(255, 85, 51, .9); border: 2px solid #fff; }
+/* 点中导入要素后底部弹出的信息条 */
+.pm-geo-info { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%);
+               max-width: 70%; z-index: 1000; padding: 8px 12px; border-radius: 6px;
+               background: rgba(16, 20, 24, .94); color: #e8eaed; font-size: 12px; }
+.pm-geo-info[hidden] { display: none; }
+.pm-geo-info-close { margin-left: 8px; border: none; background: none; color: #9aa0a6;
+                     cursor: pointer; font-size: 14px; line-height: 1; }
+
 /* 就地改位置时地图上的圆点标记（iframe 里也要有样式） */
 .pm-locate-pin {
   width: 18px;
