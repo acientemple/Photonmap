@@ -28,7 +28,7 @@ from PIL import Image, ImageOps
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from . import coords
-from .exporters.html_base import COORD_LABELS, TEMPLATE_DIR
+from .exporters.html_base import COORD_LABELS, STATIC_ASSETS, TEMPLATE_DIR
 from .ffmpeg_tools import transcode_h264
 from .fsutil import copy_with_retry, replace_with_retry
 from .geocode import Geocoder
@@ -385,7 +385,7 @@ def install_static_files(assets_dir: Path) -> None:
     """把前端资源复制到工作目录，供 HTTP 服务直接提供。"""
     assets_dir = Path(assets_dir)
     assets_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("photo_map.js", "photo_map.css"):
+    for name in STATIC_ASSETS:
         source = TEMPLATE_DIR / name
         if source.exists():
             copy_with_retry(source, assets_dir / name)

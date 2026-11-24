@@ -228,6 +228,22 @@ def test_tile_engine_still_follows_user_tile_system(photo_dir, tmp_path):
         server.server_close()
 
 
+def test_serve_serves_geo_import_js(photo_dir, tmp_path):
+    """serve 模式也要能取到 geo_import.js——不然导入功能整个是死的。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/files/geo_import.js") as res:
+            assert res.status == 200
+            body = res.read().decode("utf-8")
+        assert "PhotoMap.Geo" in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_amap_engine_page_has_hybrid_overlay(photo_dir, tmp_path):
     """高德引擎的页面要带上混合层与逐层基准。"""
     server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)

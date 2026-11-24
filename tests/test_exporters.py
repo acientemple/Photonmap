@@ -134,6 +134,13 @@ def test_html_exporters_embed_thumbnail_markers(photo_dir, tmp_path, exporter_cl
     assert "PhotoMap.Filmstrip" in html
 
 
+def test_html_export_copies_geo_import_js(photo_dir, tmp_path):
+    """静态导出也要带上 geo_import.js。"""
+    out = tmp_path / "out"
+    LeafletExporter().export(_photos(photo_dir), out)
+    assert (out / "files" / "geo_import.js").exists()
+
+
 def test_baidu_export_uses_bd09(photo_dir, tmp_path):
     photos = _photos(photo_dir)
     out = tmp_path / "out"
