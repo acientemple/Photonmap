@@ -379,3 +379,19 @@ def test_amap_js_page_has_controls_and_protocol(photo_dir, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_shell_has_amap_js_key_inputs(photo_dir, tmp_path):
+    """设置面板要有高德 JS API Key 与安全密钥两个输入框。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/") as res:
+            shell = res.read().decode("utf-8")
+        assert 'id="key-amap-js"' in shell
+        assert 'id="key-amap-js-code"' in shell
+    finally:
+        server.shutdown()
+        server.server_close()

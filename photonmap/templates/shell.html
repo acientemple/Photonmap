@@ -313,9 +313,13 @@
 
     <label>百度地图 AK</label>
     <input id="key-baidu" type="password" placeholder="没有 AK 时无法使用百度地图" />
+    <label>高德 JS API Key</label>
+    <input id="key-amap-js" type="password" placeholder="高德控制台申请「Web端(JS API)」类型的 Key" />
+    <label>高德安全密钥</label>
+    <input id="key-amap-js-code" type="password" placeholder="2021-12-02 之后申请的 Key 必须配安全密钥" />
     <button type="button" id="settings-save">保存并应用</button>
     <div class="hint" id="settings-hint"></div>
-    <div class="hint">Google Maps 与高德地图用的是官方公开瓦片，不需要密钥。</div>
+    <div class="hint">Google Maps 与「高德」用的是官方公开瓦片，不需要密钥；「高德官方」需要上面的 Key 与安全密钥。</div>
 
     <label class="check">
       <input type="checkbox" id="write-exif" />
@@ -491,16 +495,21 @@ let locateAiKey = '';
 
 /* ---------------------------------------------------------------- 密钥 */
 
-/* 用户在页面上临时填的密钥，存在浏览器本地 */
-function storedKey(id) {
-  try { return localStorage.getItem('photonmap.key.' + id) || ''; }
+/* 用户在页面上临时填的密钥，存在浏览器本地。
+   凭据名就是引擎声明的 option 名（baidu / amap_js_key / amap_js_code）。 */
+function storedKey(name) {
+  try {
+    return localStorage.getItem('photonmap.key.' + String(name).replace(/_/g, '-')) || '';
+  }
   catch (e) { return ''; }
 }
-function storeKey(id, value) {
-  try { localStorage.setItem('photonmap.key.' + id, value || ''); } catch (e) {}
+function storeKey(name, value) {
+  try {
+    localStorage.setItem('photonmap.key.' + String(name).replace(/_/g, '-'), value || '');
+  } catch (e) {}
 }
-function engineKey(id) {
-  return storedKey(id) || (SERVER_KEYS[id] || '');
+function credential(name) {
+  return storedKey(name) || (SERVER_KEYS[name] || '');
 }
 
 /* ---------------------------------------------------------------- 引擎 Tab */
@@ -510,9 +519,13 @@ const frame = document.getElementById('mapframe');
 
 function engineSrc(id) {
   const params = new URLSearchParams();
-  const key = engineKey(id);
-  /* Google / 高德走官方瓦片，不需要密钥；百度 JS API 必须带 AK */
-  if (id === 'baidu' && key) params.set('ak', key);
+  /* 密钥按引擎声明的凭据名逐个带上（百度是 ak，高德官方是 key + 安全密钥） */
+  const spec = ENGINES.find(function (e) { return e.id === id; });
+  const names = (spec && spec.option) ? [].concat(spec.option) : [];
+  names.forEach(function (name) {
+    const value = credential(name);
+    if (value) params.set(name, value);
+  });
   const query = params.toString();
   return '/map/' + id + (query ? '?' + query : '');
 }
@@ -540,7 +553,9 @@ function buildTabs() {
 function refreshTabs() {
   Array.prototype.forEach.call(tabs.querySelectorAll('button[data-engine]'), function (button) {
     const engine = ENGINES.find(function (e) { return e.id === button.dataset.engine; });
-    const hasKey = engine.available || engineKey(button.dataset.engine);
+    /* 引擎声明了必需的凭据，就看那些凭据有没有填 */
+    const required = (engine && engine.required) ? engine.required : [];
+    const hasKey = engine.available || required.every(function (name) { return credential(name); });
     button.disabled = !hasKey;
     button.title = hasKey ? '' : (engine.label + '：缺少密钥，点右上角「设置」填写');
     button.classList.toggle('active', button.dataset.engine === currentEngine);
@@ -561,7 +576,9 @@ const settingsHint = document.getElementById('settings-hint');
 function toggleSettings() {
   settingsPanel.hidden = !settingsPanel.hidden;
   if (!settingsPanel.hidden) {
-    document.getElementById('key-baidu').value = engineKey('baidu');
+    document.getElementById('key-baidu').value = credential('baidu');
+    document.getElementById('key-amap-js').value = credential('amap_js_key');
+    document.getElementById('key-amap-js-code').value = credential('amap_js_code');
     /* 设置面板排在待确认照片前面：打开时滚到它，别让用户看到的是那堆照片 */
     settingsPanel.scrollIntoView({ block: 'start' });
   }
@@ -579,9 +596,15 @@ if (writeExifBox) {
 
 document.getElementById('settings-save').addEventListener('click', function () {
   storeKey('baidu', document.getElementById('key-baidu').value.trim());
+  storeKey('amap_js_key', document.getElementById('key-amap-js').value.trim());
+  storeKey('amap_js_code', document.getElementById('key-amap-js-code').value.trim());
   refreshTabs();
-  const key = engineKey(currentEngine);
-  if (key) frame.src = engineSrc(currentEngine);
+  /* 当前引擎的凭据齐了就重新加载地图页 */
+  const spec = ENGINES.find(function (e) { return e.id === currentEngine; });
+  const required = (spec && spec.required) ? spec.required : [];
+  if (spec.available || required.every(function (name) { return credential(name); })) {
+    frame.src = engineSrc(currentEngine);
+  }
   settingsHint.textContent = '已保存到本机浏览器。';
   setTimeout(function () { settingsHint.textContent = ''; }, 3000);
 });
@@ -1660,7 +1683,7 @@ async function prepareOverlay() {
   const view = await askMapView();
   overlayEngine = (view && view.system) ? view.system : 'gcj02';
   bmapReady = false;
-  const ak = engineKey('baidu');
+  const ak = credential('baidu');
   if (ak) {
     try {
       await loadBaiduApi(ak);
