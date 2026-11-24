@@ -13,7 +13,7 @@
 - **单张照片标记可拖动**：`ClusterView` 只对「独占一个标记」的照片调用 `adapter.setMarkerDraggable(marker, true, onDrop)`（聚类代表标记拖走哪张说不清，保持不可拖）。拖完先弹 `.pm-drag-bar` 确认条，点「保存」才发 `photonmap:drag-move` 给壳页面；取消或写入失败时按记录的原始经纬度把标记放回去。
 - **灯箱点图即关**：点图片本身、图片外空白或背景都关闭灯箱（不用去找 ×）；放大后拖动平移结束那一下不会被当成点击关闭（`movedPx > 3` 判定）。图片默认 `cursor: pointer`，放大后变 `grab`。
 - Esc 只关闭最上层 UI：先关灯箱、再关胶卷（胶卷处于多选态时，Esc 先退出选择态）。归属在 `document` 的 **capture 阶段**判定（`event.__pmEscOwner` = `lightbox` / `strip`），灯箱与胶卷各自的 keydown 监听器据此决定是否响应——否则灯箱先关掉 DOM class 后，胶卷会误以为可以关闭，同一次 Esc 把两层一起关掉。
-- 三个模板各自实现一份 `adapter`，把三套地图的 API 抹平。契约共 10 项：`container` / `toPixel` / `fromPixel` / `createMarker` / `setMarkerPosition` / `setMarkerVisible` / `removeMarker` / `onZoomChange` / `onMove`：
+- 四个模板各自实现一份 `adapter`，把四套地图的 API 抹平。契约共 16 项：`container` / `getZoom` / `toPixel` / `fromPixel` / `createMarker` / `createVideoMarker` / `setMarkerPosition` / `setMarkerVisible` / `setMarkerDraggable` / `removeMarker` / `onZoomChange` / `onMove` / `createGeoPoint` / `createGeoLine` / `createGeoArea` / `removeGeo` / `fitBounds` / `setGeoVisible`：
   - Leaflet：`map.latLngToContainerPoint()` / `map.containerPointToLatLng()`，事件 `zoomend` / `move`
   - Google：**不要用 `MapProjection`**。它的方法名在版本间反复变动（`fromLatLngToDivPixel` / `fromLatLngToContainerPixel` / `fromLatLngToPoint` 轮流缺），当前版本原型上只有 `fromLatLngToPoint` / `fromPointToLatLng`，且无效 key 下还是 stub。改成自己按 Web Mercator 换算容器像素（`mercatorWorld()` / `mercatorLatLon()`），只依赖 `getCenter()` / `getZoom()` / `getDiv()`；实测与 Google 渲染出的标记位置误差 < 1px。事件 `idle`（缩放过程中投影还没更新，只能等 `idle`） / `bounds_changed`
   - 百度：`map.pointToOverlayPixel()` / `map.overlayPixelToPoint()`（`BMap.Point` 是 (lng, lat) 顺序），事件 `zoomend` / `moving`。注意当前 API **没有导出 `BMap.OverlayPixel`**，但 `overlayPixelToPoint` 只读入参的 `x`/`y`，传普通对象 `{x, y}` 即可
@@ -29,3 +29,21 @@
 - **`createMarker(lat, lon, photo, onClick)` 传的是照片对象不是下标**：`PendingView` 有自己的照片数组，用下标会跟 `ClusterView` 的下标冲突。图标 URL 从 `photo.marker` 取。
 - **Leaflet 随包发布**：`templates/vendor/` 下是 Leaflet 1.9.4 的 js/css 与配图，导出时复制到 `files/vendor/`，页面引用 `files/vendor/leaflet.js`。这样导出的页面完全离线可用。
 - `PhotoMap.coordCount()`：所有照片挤在同一个坐标时 `fitBounds` 会缩到街道级别，模板里改用固定 zoom 15 兜底。
+
+## 地理文件导入（`templates/geo_import.js`）
+
+四个地图模板都能导入 KML / KMZ / GPX / GeoJSON，把点位、轨迹线、面画到地图上。
+
+- **`geo_import.js` 是唯一的新模块**：UMD 形态，浏览器挂 `window.PhotoMap.Geo`，node 侧 `module.exports`。
+  - `photo_map.js` 结尾必须用 `Object.assign` 合并（不能整体覆盖），否则先加载的 `PhotoMap.Geo` 会被抹掉；
+  - **加载时顶层不许碰 `document`**（node 里没有 DOM），DOM 操作全放在函数内部；
+  - **不引用 `PhotoMap.coord`**：坐标换算由调用方（模板）注入。
+- **XML 解析器是自己写的**（约 200 行）：因为 node 里没有 `DOMParser`，自己写才能用 `node --test` 给 KML/GPX 解析写自动化测试。解析只处理 KML/GPX 用得到的结构（CDATA、注释、实体、命名空间前缀），不处理 DTD/外部实体。
+- **导入的坐标一律先折成 WGS-84 存储**（`Geo.createLayer`），画的时候按当前底图基准换算；底图切换时**必须** `geo.redraw(system)` 重画，否则线会偏几百米。
+- **文本一律纯文本**：名称/描述只能经 `textContent` 渲染；要放进 HTML 必须用 `photo_map.js` 里的 `PhotoMap.esc()`。
+  `stripHtml` 的三步顺序不能换：**反转义实体 → 删标签 → 去掉残留的 `<`**（HTML 里只有 `<` 能开启标记；`>` 单独出现是普通文本，正文里的「温度 > 30」不该掉符号）。
+- **颜色必须经既有校验**才准进 style；KML 的 `aabbggrr` 转 `#rrggbb`；`styleUrl` 引用文档级 `<Style>` / `<StyleMap>`。
+- **源坐标基准默认 WGS-84**：国内不少工具导出的 KML/GPX 其实是 GCJ-02，工具条上的下拉可以让用户选。
+- **导入的要素不参与照片聚类**，单独一层（Leaflet 的图层控件里有一项「地理文件」）。
+- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、导入/定位/清空）都排在这一列里，按钮本身不绝对定位。
+- **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一个常量，加新前端资源时只改这一处。

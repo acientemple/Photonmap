@@ -392,7 +392,9 @@ def test_request_log_redacts_credentials(photo_dir, tmp_path, caplog):
         with caplog.at_level(logging.DEBUG, logger="photonmap.server"):
             urllib.request.urlopen(base + "/map/baidu?ak=SUPERSECRET")
         assert "SUPERSECRET" not in caplog.text
-        assert "ak=***" in caplog.text
+        # query 整个不进日志（参数名可以百分号编码，脱敏靠不住）
+        assert "ak=" not in caplog.text
+        assert "/map/baidu" in caplog.text
     finally:
         server.shutdown()
         server.server_close()

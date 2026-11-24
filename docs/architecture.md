@@ -65,11 +65,18 @@
 | Google | 官方瓦片 `mt1.google.com/vt/lyrs=m\|s\|y` | 不需要 | 逐层不同（路网 GCJ-02 / 卫星·混合 WGS-84） |
 | 高德 | `webrd0*`（路网）/ `webst0*`（卫星·混合） | 不需要 | GCJ-02 |
 | 百度 | 百度 JS API | 要 AK | BD-09 |
+| 高德官方 | 高德 JS API 2.0（自带工具条/比例尺/路网卫星切换） | 要 key + 安全密钥 | GCJ-02 |
 
 - 壳页面默认高德（`PREFERRED_ENGINE='amap'`），`AMAP_TILES` 混合层排第一。
 - Google/高德都用 `leaflet.html` 渲染；切换底图必须按新基准重新取坐标并重建标记。
 - 高德「混合」= 卫星瓦片 + 透明路网叠加（`overlay` 字段）。
 - `--tile "名称=URL@gcj02"` 可带基准。
+- **`own_basemap`**：自带底图的引擎（百度、高德官方）坐标基准由引擎自己声明，不被 `--tile` 覆盖；
+  吃 `--tile` 的引擎（Leaflet 系）照旧跟随瓦片声明的基准。
+- **「高德官方」要两个凭据**：JS API Key 与安全密钥（2021-12-02 之后申请的 key 必须配）。
+  安全密钥要写进页面的 `window._AMapSecurityConfig`，且必须在高德脚本**之前**赋值。
+  凭据在 iframe 的 URL 里带着，所以访问日志里要脱敏（`live._redact_secrets`）。
+- 地图页可以导入 KML/KMZ/GPX/GeoJSON，解析与绘制都在前端 `templates/geo_import.js`。
 - 百度无 AK 时置灰；齿轮里可填 AK。
 
 ## 页面与前端
@@ -93,6 +100,8 @@
 - `PhotoRecord.lat/lon` 永远 WGS-84；转换只在展示时（`coords.py`）。
 - GCJ-02 只在中国境内生效（境外原样返回）；GCJ→WGS 用 30 步迭代。
 - BD-09 偏移常量：正向 `+0.006`（lat）/ `+0.0065`（lon），逆向反之。
+- 导入的地理文件同样按 WGS-84 存储：文件自己的基准由 `sourceSystem` 标明，
+  画的时候按当前底图基准换算；底图换了要重画（`geo.redraw(system)`）。
 
 ## 容器格式与 EXIF
 

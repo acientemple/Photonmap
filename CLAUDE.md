@@ -24,7 +24,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 
 # CLI
 .venv/Scripts/python.exe -m photonmap.cli scan <照片目录> [--coord-system gcj02]
-.venv/Scripts/python.exe -m photonmap.cli export <照片目录> -o <输出目录> -f kml -f leaflet
+.venv/Scripts/python.exe -m photonmap.cli export <照片目录> -o <输出目录> -f kml -f leaflet -f amap
 .venv/Scripts/python.exe -m photonmap.cli locate <照片目录> --apply-candidates
 .venv/Scripts/python.exe -m photonmap.cli locate <照片目录> --set 30.1,120.2 --files a.jpg,b.jpg
 .venv/Scripts/python.exe -m photonmap.cli locate <照片目录> --clear --all --dry-run
@@ -33,6 +33,9 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 # 本地服务
 .venv/Scripts/python.exe -m photonmap.cli serve <照片目录> --port 8765 --interval 2 \
   --tile "路网=https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+
+# 「高德官方」引擎（AMap JS API 2.0，自带工具条）需要 key + 安全密钥
+.venv/Scripts/python.exe -m photonmap.cli serve <照片目录> --amap-js-key <KEY> --amap-js-code <CODE>
 
 # 启动器（双击版）与打包
 .venv/Scripts/python.exe -m photonmap.launcher [照片目录]
@@ -69,6 +72,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `geocode.py` | 地址搜索（源跟随引擎） |
 | `ai.py` | 可选 AI 地名识别 |
 | `launcher.py` | tkinter 启动器 |
+| `templates/geo_import.js` | 地理文件导入（KML/KMZ/GPX/GeoJSON 解析 + 绘制） |
 | `exporters/` / `templates/` | 见各自的 CLAUDE.md |
 
 ## 最常踩的坑（完整列表在 docs/architecture.md）
@@ -76,7 +80,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - 写文件要能扛住 OneDrive/百度云锁定：用 `fsutil.replace_with_retry()`。
 - 派生资源原子写（`.part` → 改名）；`asset_key()` 用路径哈希，不用序号。
 - 改 EXIF 要按**文件内容**判断格式（iPhone 的 `.heic` 其实是 MPO）。
-- 前端三个引擎的 `adapter` 契约要一致；`onZoomChange`/`onMove` 必须返回解绑函数。
+- 前端四个引擎的 `adapter` 契约要一致；`onZoomChange`/`onMove` 必须返回解绑函数。
 - 页面间消息只认同源；iframe 不向不透明 origin 发敏感消息。
 - 视频转码判断：非 H.264 / 分辨率 >1080p / PCM 音频 → 都走转码。
 

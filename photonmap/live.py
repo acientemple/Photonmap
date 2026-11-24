@@ -1350,6 +1350,13 @@ class LiveHandler(BaseHTTPRequestHandler):
         )
         self._send_json({"ok": True, "key": key, "suggestions": suggestions})
 
+    def log_request(self, code="-", size="-") -> None:
+        """只记路径，不记 query —— query 里可能带着密钥（页面上手填的那种）
+        和用户搜的地址。按固定字符串去脱敏靠不住（参数名可以百分号编码），
+        所以干脆不记 query。"""
+        path = urlsplit(self.path).path
+        self.log_message('"%s" %s %s', path, code, size)
+
     def log_message(self, fmt: str, *args) -> None:
         log.debug("%s - %s", self.address_string(), _redact_secrets(fmt % args))
 
