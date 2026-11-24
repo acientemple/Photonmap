@@ -1,6 +1,11 @@
 /* 地理信息文件导入：解析 KML/KMZ/GPX/GeoJSON 并画到地图上。
    纯逻辑部分不碰 document，方便在 node 里单测。
 
+   导入的文件来自互联网，一律当不可信数据：
+   - 名称/描述是**纯文本**，只能经 `textContent` 渲染；
+     要放进 HTML 必须用 `photo_map.js` 里现成的 `PhotoMap.esc()`。
+   - 颜色必须过正则校验（`validColor`）才准进 style。
+
    已知限制（最小解析器的有意取舍）：
    - 裸 `<`（合法 XML 不允许）处理不一致：后面跟空白 → 该段（到下一个 `>` 为止）
      被当成坏标签跳过；后面跟非空白 → 会造出一个假元素。KML/GPX 里不会出现裸 `<`。 */
@@ -265,21 +270,36 @@
   /* HTML 实体：只反转义常见的这几个，其余原样保留 */
   var HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 
-  /* 剥掉 HTML 标签再反转义实体，得到纯文本。
-     导入的文件来自互联网，名称/描述里的标签绝不能原样带进页面。 */
+  /* 反转义 HTML 实体：常见的这几个 + 数字实体，未知实体原样保留 */
+  function decodeHtmlEntities(text) {
+    return String(text).replace(
+      /&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g,
+      function (match, body) {
+        if (body.charAt(0) === '#') {
+          var hex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
+          var code = hex ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+          if (isNaN(code) || code < 0 || code > 0x10ffff) return match;
+          return String.fromCodePoint(code);
+        }
+        var key = body.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(HTML_ENTITIES, key) ? HTML_ENTITIES[key] : match;
+      }
+    );
+  }
+
+  /* 剥掉 HTML 标签得到纯文本。顺序很要紧，一步都不能换：
+     1. 先反转义实体 —— CDATA 里的实体按 CDATA 语义本就该保持字面量，
+        不先解就永远清不掉 `&lt;script&gt;`；
+     2. 再删标签；
+     3. 最后把残留的 < > 也去掉 —— 像 `&lt;img src=x onerror=alert(1)`
+        这种没有闭合 > 的实体编码标签，前两步都清不掉。
+     三步做完，输出里不可能残留任何能构成标记的字符：即便将来有人误用
+     innerHTML，也构不成标签。 */
   function stripHtml(text) {
     var s = text === undefined || text === null ? '' : String(text);
+    s = decodeHtmlEntities(s);
     s = s.replace(/<[^>]*>/g, '');
-    s = s.replace(/&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, function (match, body) {
-      if (body.charAt(0) === '#') {
-        var hex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
-        var code = hex ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-        if (isNaN(code) || code < 0 || code > 0x10ffff) return match;
-        return String.fromCodePoint(code);
-      }
-      var key = body.toLowerCase();
-      return Object.prototype.hasOwnProperty.call(HTML_ENTITIES, key) ? HTML_ENTITIES[key] : match;
-    });
+    s = s.replace(/[<>]/g, '');
     return s.trim();
   }
 
@@ -347,29 +367,76 @@
 
   /* ---------------- KML ---------------- */
 
-  /* Placemark 的样式节点：直接子节点 Style，或 StyleMap 里 key=normal 的那个 Style */
-  function placemarkStyleNode(pm) {
-    var direct = childNode(pm, 'style');
-    if (direct) return direct;
-    var map = childNode(pm, 'stylemap');
+  /* 文档级的样式表：<Style id="..."> 与 <StyleMap id="...">。
+     真实 KML（Google Earth 导出的）几乎都用 <styleUrl> 引用这里的样式，
+     不接上这条引用的话导入后全是默认色。 */
+  function collectStyleTables(root) {
+    var styles = {};
+    var maps = {};
+    var nodes = findAll(root, 'style');
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      if (nodes[i].attrs.id) styles[nodes[i].attrs.id] = nodes[i];
+    }
+    var mapNodes = findAll(root, 'stylemap');
+    for (i = 0; i < mapNodes.length; i++) {
+      if (mapNodes[i].attrs.id) maps[mapNodes[i].attrs.id] = mapNodes[i];
+    }
+    return { styles: styles, maps: maps };
+  }
+
+  /* styleUrl 的文本：'#style1' 或 'style1'，去掉前导 # */
+  function styleUrlId(text) {
+    var s = String(text === undefined || text === null ? '' : text).trim();
+    if (s.charAt(0) === '#') s = s.slice(1);
+    return s;
+  }
+
+  /* 按 id 找样式：先找 <Style>，再找 <StyleMap> 里 key=normal 的那一对。
+     StyleMap 的 Pair 里可能内联 <Style>，也可能再用 <styleUrl> 指向别处。
+     depth 有限制，免得 StyleMap 互相引用时绕圈。 */
+  function resolveStyleUrl(text, tables, depth) {
+    var id = styleUrlId(text);
+    if (!id || !tables) return null;
+    if (tables.styles[id]) return tables.styles[id];
+    var map = tables.maps[id];
     if (!map) return null;
+    var level = depth || 0;
+    if (level > 3) return null;
     var pairs = findAll(map, 'pair');
     var fallback = null;
     for (var i = 0; i < pairs.length; i++) {
+      /* KML 里 key 是子元素 <key>normal</key>，不是属性 */
+      var key = String(childText(pairs[i], 'key')).trim().toLowerCase();
       var s = childNode(pairs[i], 'style');
+      if (!s) {
+        var pairUrl = childText(pairs[i], 'styleurl');
+        if (pairUrl) s = resolveStyleUrl(pairUrl, tables, level + 1);
+      }
       if (!s) continue;
-      if (String(pairs[i].attrs.key || '').toLowerCase() === 'normal') return s;
+      if (key === 'normal') return s;
       if (!fallback) fallback = s;
     }
     return fallback;
   }
 
+  /* Placemark 的样式节点：自己的 <Style> → <styleUrl> 指向的 <Style>
+     → <styleUrl> 指向的 <StyleMap> 里 key=normal 的那一对。
+     找不到就返回 null（调用方退回默认样式，不报错）。 */
+  function placemarkStyleNode(pm, tables) {
+    var direct = childNode(pm, 'style');
+    if (direct) return direct;
+    var url = childText(pm, 'styleurl');
+    if (!url) return null;
+    return resolveStyleUrl(url, tables, 0);
+  }
+
   /* Placemark 的样式：LineStyle / PolyStyle / IconStyle 里的颜色与线宽。
      颜色是 aabbggrr，转成 #rrggbb；alpha 存在 style.fill 的 alpha 位上。
      读不到或非法就退回默认样式。 */
-  function kmlStyle(pm) {
+  function kmlStyle(pm, tables) {
     var st = defaultStyle();
-    var node = placemarkStyleNode(pm);
+    var node = placemarkStyleNode(pm, tables);
     if (!node) return st;
     var outline = null, outlineAlpha = null;
     var fill = null, fillAlpha = null;
@@ -469,6 +536,9 @@
         if (coords.length) out.push(makeFeature('polygon', coords, name, desc, style));
       } else if (k.local === 'multigeometry') {
         collectKmlGeometries(k, name, desc, style, out);
+      } else if (k.local === 'multitrack') {
+        /* gx:MultiTrack：一堆 gx:Track，递归下去每段一条线 */
+        collectKmlGeometries(k, name, desc, style, out);
       } else if (k.local === 'track') {
         coords = parseTrackCoords(k);
         if (coords.length) out.push(makeFeature('line', coords, name, desc, style));
@@ -479,12 +549,14 @@
   function parseKml(text) {
     var root = parseXml(text);
     var features = [];
+    /* 先收文档级的样式表，Placemark 的 styleUrl 才找得到 */
+    var tables = collectStyleTables(root);
     var placemarks = findAll(root, 'placemark');
     for (var i = 0; i < placemarks.length; i++) {
       var pm = placemarks[i];
       var name = stripHtml(childText(pm, 'name'));
       var desc = stripHtml(childText(pm, 'description'));
-      collectKmlGeometries(pm, name, desc, kmlStyle(pm), features);
+      collectKmlGeometries(pm, name, desc, kmlStyle(pm, tables), features);
     }
     return features;
   }
@@ -548,14 +620,14 @@
 
   /* ---------------- GeoJSON ---------------- */
 
-  /* 旧式的 crs 成员：只认 WGS-84，其余（投影坐标）直接拒绝，不做投影换算 */
-  var OK_CRS = [
-    'epsg:4326',
-    'crs84',
-    'urn:ogc:def:crs:ogc:1.3:crs84',
-    'urn:ogc:def:crs:ogc::crs84',
-    'urn:ogc:def:crs:epsg::4326'
-  ];
+  /* 旧式的 crs 成员：只认 WGS-84，其余（投影坐标）直接拒绝，不做投影换算。
+     判定放宽：名字里含 4326 或 crs84 就当 WGS-84 —— 各家写法差异很大
+     （EPSG:4326 / urn:ogc:def:crs:EPSG::4326 / http://www.opengis.net/def/crs/EPSG/0/4326 …），
+     精确串匹配会把合法的 WGS-84 文件直接拒掉。 */
+  function isWgs84Crs(name) {
+    var s = String(name === undefined || name === null ? '' : name).trim().toLowerCase();
+    return s.indexOf('4326') >= 0 || s.indexOf('crs84') >= 0;
+  }
 
   function checkGeoJsonCrs(obj) {
     if (!obj || !obj.crs) return;
@@ -563,7 +635,7 @@
     if (obj.crs.properties && obj.crs.properties.name) name = String(obj.crs.properties.name);
     else if (obj.crs.name) name = String(obj.crs.name);
     name = name.trim();
-    if (OK_CRS.indexOf(name.toLowerCase()) >= 0) return;
+    if (isWgs84Crs(name)) return;
     throw new Error('不支持的坐标系: ' + (name || '未知') + '（只支持 WGS-84 / EPSG:4326）');
   }
 
@@ -671,6 +743,8 @@
 
   function collectGeoJson(obj, out) {
     if (!obj || typeof obj !== 'object') return;
+    /* 嵌在里面的 FeatureCollection 也可能自带 crs，一并查 */
+    checkGeoJsonCrs(obj);
     var type = String(obj.type || '').toLowerCase();
     var i;
     if (type === 'featurecollection') {

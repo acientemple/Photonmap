@@ -210,6 +210,97 @@ test('kml: 荒唐的线宽退回默认值', () => {
   assert.equal(f.style.width, 3);
 });
 
+test('kml: CDATA 里的实体编码标签被清干净', () => {
+  // CDATA 里的实体按 CDATA 语义保持字面量，stripHtml 必须先解码再删标签
+  const kml = `<kml><Placemark><description><![CDATA[&lt;script&gt;alert(1)&lt;/script&gt;]]></description>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.ok(!f.desc.includes('<'));
+  assert.ok(!f.desc.includes('>'));
+});
+
+test('kml: 双重编码的标签被清干净', () => {
+  const kml = `<kml><Placemark><name>&amp;lt;script&amp;gt;</name>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.ok(!f.name.includes('<'));
+  assert.ok(!f.name.includes('>'));
+});
+
+test('kml: 没有闭合 > 的实体编码标签被清干净', () => {
+  const kml = `<kml><Placemark><description>&lt;img src=x onerror=alert(1)</description>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.ok(!f.desc.includes('<'));
+  assert.ok(!f.desc.includes('>'));
+});
+
+test('kml: 正常描述里的 & 仍显示成 &', () => {
+  const kml = `<kml><Placemark><description><![CDATA[<b>粗体</b> &amp; 更多]]></description>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.desc, '粗体 & 更多');
+});
+
+test('kml: StyleMap 的 key 是子元素，normal 那对才生效', () => {
+  const kml = `<kml><Document>
+    <StyleMap id="m1">
+      <Pair><key>highlight</key><Style><LineStyle><color>ff00ff00</color><width>9</width></LineStyle></Style></Pair>
+      <Pair><key>normal</key><Style><LineStyle><color>ff0000ff</color><width>2</width></LineStyle></Style></Pair>
+    </StyleMap>
+    <Placemark><styleUrl>#m1</styleUrl>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+  </Document></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#ff0000');
+  assert.equal(f.style.width, 2);
+});
+
+test('kml: gx:MultiTrack 的每一段都是一条线', () => {
+  const kml = `<kml><Placemark><gx:MultiTrack xmlns:gx="http://www.google.com/kml/ext/2.2">
+      <gx:Track><gx:coord>1 2</gx:coord><gx:coord>3 4</gx:coord></gx:Track>
+      <gx:Track><gx:coord>5 6</gx:coord></gx:Track>
+    </gx:MultiTrack></Placemark></kml>`;
+  const features = Geo.parseKml(kml);
+  assert.equal(features.length, 2);
+  assert.equal(features[0].type, 'line');
+  assert.equal(features[1].type, 'line');
+  assert.deepEqual(features[1].coords, [[6, 5]]);
+});
+
+test('kml: styleUrl 指向文档级 Style 时样式生效', () => {
+  const kml = `<kml><Document>
+    <Style id="s1"><LineStyle><color>ff00ff00</color><width>6</width></LineStyle></Style>
+    <Placemark><name>路线</name><styleUrl>#s1</styleUrl>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+  </Document></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#00ff00');
+  assert.equal(f.style.width, 6);
+});
+
+test('kml: styleUrl 指向 StyleMap 时走 normal 那对', () => {
+  const kml = `<kml><Document>
+    <Style id="s1"><LineStyle><color>ff00ff00</color><width>6</width></LineStyle></Style>
+    <StyleMap id="m1">
+      <Pair><key>normal</key><styleUrl>#s1</styleUrl></Pair>
+    </StyleMap>
+    <Placemark><styleUrl>#m1</styleUrl>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+  </Document></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#00ff00');
+  assert.equal(f.style.width, 6);
+});
+
+test('kml: styleUrl 找不着时退回默认样式，不报错', () => {
+  const kml = `<kml><Placemark><styleUrl>#nope</styleUrl>
+    <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#ff5533');
+  assert.equal(f.style.width, 3);
+});
+
 test('gpx: trk/trkseg、rte、wpt', () => {
   const gpx = `<gpx><trk><trkseg><trkpt lat="30.5" lon="120.5"/><trkpt lat="31" lon="121"/></trkseg></trk>
     <rte><rtept lat="1" lon="2"/></rte><wpt lat="3" lon="4"><name>点</name></wpt></gpx>`;
@@ -255,6 +346,30 @@ test('geojson: 非 4326 的 crs 被拒绝', () => {
     Geo.parseGeoJson({ type: 'FeatureCollection', features: [] }),
     []
   );
+});
+
+test('geojson: 嵌在里面的 FeatureCollection 的 crs 也要查', () => {
+  const gj = {
+    type: 'FeatureCollection',
+    features: [{
+      type: 'FeatureCollection',
+      crs: { type: 'name', properties: { name: 'EPSG:3857' } },
+      features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [1, 2] } }]
+    }]
+  };
+  assert.throws(() => Geo.parseGeoJson(gj), /3857/);
+});
+
+test('geojson: 常见的 4326 写法都放行', () => {
+  for (const name of [
+    'EPSG:4326',
+    'urn:ogc:def:crs:EPSG::4326',
+    'urn:ogc:def:crs:OGC:1.3:CRS84',
+    'http://www.opengis.net/def/crs/EPSG/0/4326'
+  ]) {
+    const gj = { type: 'FeatureCollection', crs: { type: 'name', properties: { name } }, features: [] };
+    assert.deepEqual(Geo.parseGeoJson(gj), [], name);
+  }
 });
 
 test('geojson: MultiPoint / MultiLineString 摊平', () => {
