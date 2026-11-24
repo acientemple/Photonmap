@@ -602,3 +602,134 @@ test('kmz: 解出来的 kml 能直接喂给解析器', async () => {
   assert.equal(features.length, 1);
   assert.deepEqual(features[0].coords, [[30.5, 120.5]]);
 });
+
+/* 假 adapter：只记录调用，用来验 GeoLayer 的调度与换算 */
+function fakeAdapter() {
+  const calls = [];
+  const handlers = {};
+  return {
+    calls,
+    handlers,
+    createGeoPoint: (lat, lon, style, onClick) => {
+      calls.push(['point', lat, lon, style]);
+      handlers.onClick = onClick;
+      return { kind: 'point', lat, lon, onClick };
+    },
+    createGeoLine: (coords, style) => {
+      calls.push(['line', coords.length, style]);
+      return { kind: 'line', coords };
+    },
+    createGeoArea: (coords, style) => {
+      calls.push(['area', coords.length, style]);
+      return { kind: 'area', coords };
+    },
+    removeGeo: (handle) => calls.push(['remove', handle.kind]),
+    fitBounds: (a, b, c, d) => calls.push(['fit', a, b, c, d]),
+    setGeoVisible: (v) => calls.push(['visible', v])
+  };
+}
+
+test('layer: 要素按当前底图基准换算后绘制', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, {
+    convert: (lat, lon, target, source) => (target === 'gcj02' ? { lat: lat + 1, lon: lon + 1 } : { lat, lon }),
+    system: 'gcj02'
+  });
+  layer.addFeatures([{ type: 'point', coords: [[30, 120]], name: '', desc: '', style: {}, sourceSystem: 'wgs84' }]);
+  assert.deepEqual(adapter.calls[0].slice(0, 3), ['point', 31, 121]);
+});
+
+test('layer: 源基准不是 wgs84 时先折回 wgs84 再存', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, {
+    convert: (lat, lon, target, source) => (source === 'gcj02' ? { lat: lat - 1, lon: lon - 1 } : { lat, lon }),
+    system: 'wgs84'
+  });
+  layer.addFeatures([{ type: 'point', coords: [[30, 120]], style: {}, sourceSystem: 'gcj02' }]);
+  assert.deepEqual(adapter.calls[0].slice(0, 3), ['point', 29, 119]);
+});
+
+test('layer: clear 会逐个移除要素', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
+  layer.addFeatures([
+    { type: 'point', coords: [[1, 2]], style: {}, sourceSystem: 'wgs84' },
+    { type: 'line', coords: [[1, 2], [3, 4]], style: {}, sourceSystem: 'wgs84' }
+  ]);
+  layer.clear();
+  assert.equal(layer.count(), 0);
+  assert.equal(adapter.calls.filter((c) => c[0] === 'remove').length, 2);
+});
+
+test('layer: fit 用要素范围调 fitBounds', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
+  layer.addFeatures([
+    { type: 'point', coords: [[10, 20]], style: {}, sourceSystem: 'wgs84' },
+    { type: 'point', coords: [[30, 40]], style: {}, sourceSystem: 'wgs84' }
+  ]);
+  layer.fit();
+  const fit = adapter.calls.find((c) => c[0] === 'fit');
+  assert.deepEqual(fit.slice(1), [10, 20, 30, 40]);
+});
+
+test('layer: redraw 换基准时先收掉旧的再重画', () => {
+  const adapter = fakeAdapter();
+  let offset = 0;
+  const layer = Geo.createLayer(adapter, {
+    convert: (lat, lon, target) => (target === 'gcj02' ? { lat: lat + offset, lon: lon + offset } : { lat, lon }),
+    system: 'wgs84'
+  });
+  layer.addFeatures([{ type: 'point', coords: [[30, 120]], style: {}, sourceSystem: 'wgs84' }]);
+  offset = 5;
+  layer.redraw('gcj02');
+  const removes = adapter.calls.filter((c) => c[0] === 'remove');
+  assert.equal(removes.length, 1);
+  const points = adapter.calls.filter((c) => c[0] === 'point');
+  assert.equal(points.length, 2);
+  assert.deepEqual(points[1].slice(0, 3), ['point', 35, 125]);
+  assert.equal(layer.count(), 1);
+});
+
+test('layer: 点的点击回调到 onSelect', () => {
+  const adapter = fakeAdapter();
+  let picked = null;
+  const layer = Geo.createLayer(adapter, {
+    convert: (l, o) => ({ lat: l, lon: o }),
+    system: 'wgs84',
+    onSelect: (feature) => { picked = feature; }
+  });
+  const feature = { type: 'point', coords: [[1, 2]], name: '点', style: {}, sourceSystem: 'wgs84' };
+  layer.addFeatures([feature]);
+  assert.equal(typeof adapter.handlers.onClick, 'function');
+  adapter.handlers.onClick();
+  assert.equal(picked, feature);
+});
+
+test('layer: setVisible 交给 adapter', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
+  layer.setVisible(false);
+  assert.deepEqual(adapter.calls.find((c) => c[0] === 'visible'), ['visible', false]);
+});
+
+test('layer: 样式缺省时用默认色', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
+  layer.addFeatures([{ type: 'line', coords: [[1, 2], [3, 4]], style: {}, sourceSystem: 'wgs84' }]);
+  const lineCall = adapter.calls.find((c) => c[0] === 'line');
+  assert.equal(lineCall[2].color, '#ff5533');
+  assert.equal(lineCall[2].width, 3);
+});
+
+test('layer: 没有要素时 fit 不调 fitBounds', () => {
+  const adapter = fakeAdapter();
+  const layer = Geo.createLayer(adapter, { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
+  layer.fit();
+  assert.equal(adapter.calls.filter((c) => c[0] === 'fit').length, 0);
+  assert.equal(layer.bounds(), null);
+});
+
+test('layer: 缺 convert 时明确报错', () => {
+  assert.throws(() => Geo.createLayer(fakeAdapter(), {}), /convert/);
+});

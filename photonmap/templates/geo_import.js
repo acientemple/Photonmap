@@ -924,6 +924,137 @@
     throw new Error('KMZ 里没有找到 .kml');
   }
 
+  /* ---------------- 图层 ----------------
+
+     导入的要素一律先折成 WGS-84 存着（内部只有一种基准），
+     画到地图上的时候再按当前底图基准换算一遍。
+     底图基准变了（Leaflet 换底图）就 redraw 一次。 */
+
+  var GEO_DEFAULT_COLOR = '#ff5533';
+  var GEO_DEFAULT_WIDTH = 3;
+  var GEO_DEFAULT_FILL = '#ff553355';
+
+  function normalizeGeoStyle(style) {
+    var s = style || {};
+    var width = Number(s.width);
+    return {
+      color: s.color || GEO_DEFAULT_COLOR,
+      width: isFinite(width) && width > 0 ? width : GEO_DEFAULT_WIDTH,
+      fill: s.fill || GEO_DEFAULT_FILL
+    };
+  }
+
+  function createLayer(adapter, options) {
+    var opts = options || {};
+    var convert = opts.convert;
+    if (typeof convert !== 'function') {
+      throw new Error('createLayer 需要 convert 函数');
+    }
+    var system = opts.system || 'wgs84';
+    var items = [];
+
+    function mapCoords(coords, target, source) {
+      var out = [];
+      for (var i = 0; i < coords.length; i++) {
+        var p = convert(coords[i][0], coords[i][1], target, source);
+        out.push([p.lat, p.lon]);
+      }
+      return out;
+    }
+
+    function draw(item) {
+      var coords = mapCoords(item.wgsCoords, system);
+      var style = normalizeGeoStyle(item.feature.style);
+      if (item.feature.type === 'point') {
+        item.handle = adapter.createGeoPoint(
+          coords[0][0], coords[0][1], style,
+          function () {
+            if (typeof opts.onSelect === 'function') opts.onSelect(item.feature);
+          }
+        );
+      } else if (item.feature.type === 'polygon') {
+        item.handle = adapter.createGeoArea(coords, style);
+      } else {
+        item.handle = adapter.createGeoLine(coords, style);
+      }
+    }
+
+    var layer = {
+      /* 加要素：features 里每项的 sourceSystem 说明它自己的坐标是什么基准。
+         返回真正加进去的条数（坐标为空或非法的会跳过）。 */
+      addFeatures: function (features) {
+        var added = 0;
+        var list = features || [];
+        for (var i = 0; i < list.length; i++) {
+          var feature = list[i];
+          if (!feature || !feature.coords || !feature.coords.length) continue;
+          var item = {
+            feature: feature,
+            wgsCoords: mapCoords(feature.coords, 'wgs84', feature.sourceSystem || 'wgs84')
+          };
+          draw(item);
+          items.push(item);
+          added++;
+        }
+        return added;
+      },
+      /* 清空：把画出来的都收掉 */
+      clear: function () {
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].handle) adapter.removeGeo(items[i].handle);
+        }
+        items = [];
+      },
+      /* 换底图基准：先收掉旧的，再按新基准重画 */
+      redraw: function (newSystem) {
+        var old = items;
+        items = [];
+        system = newSystem || system;
+        for (var i = 0; i < old.length; i++) {
+          if (old[i].handle) adapter.removeGeo(old[i].handle);
+          draw(old[i]);
+          items.push(old[i]);
+        }
+      },
+      /* 视野移到所有要素的范围 */
+      fit: function () {
+        var box = layer.bounds();
+        if (!box) return;
+        adapter.fitBounds(box.minLat, box.minLon, box.maxLat, box.maxLon);
+      },
+      /* 整层显隐 */
+      setVisible: function (visible) {
+        if (typeof adapter.setGeoVisible === 'function') {
+          adapter.setGeoVisible(visible);
+        }
+      },
+      count: function () {
+        return items.length;
+      },
+      /* 要素范围（WGS-84）：没有要素时返回 null */
+      bounds: function () {
+        if (!items.length) return null;
+        var box = {
+          minLat: Infinity, minLon: Infinity,
+          maxLat: -Infinity, maxLon: -Infinity
+        };
+        for (var i = 0; i < items.length; i++) {
+          var coords = items[i].wgsCoords;
+          for (var j = 0; j < coords.length; j++) {
+            var lat = coords[j][0];
+            var lon = coords[j][1];
+            if (lat < box.minLat) box.minLat = lat;
+            if (lat > box.maxLat) box.maxLat = lat;
+            if (lon < box.minLon) box.minLon = lon;
+            if (lon > box.maxLon) box.maxLon = lon;
+          }
+        }
+        return box;
+      }
+    };
+    return layer;
+  }
+
   return {
     version: 1,
     localName: localName,
@@ -936,6 +1067,7 @@
     parseGeoJson: parseGeoJson,
     parse: parse,
     readZip: readZip,
-    readKmz: readKmz
+    readKmz: readKmz,
+    createLayer: createLayer
   };
 });
