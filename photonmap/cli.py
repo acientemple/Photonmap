@@ -443,6 +443,8 @@ def cmd_serve(args) -> int:
             api_key=args.google_key or os.environ.get("GOOGLE_MAPS_API_KEY"),
             baidu_ak=args.baidu_ak or os.environ.get("BAIDU_MAP_AK"),
             amap_key=args.amap_key or os.environ.get("AMAP_API_KEY"),
+            amap_js_key=args.amap_js_key or os.environ.get("AMAP_JS_KEY"),
+            amap_js_code=args.amap_js_code or os.environ.get("AMAP_JS_CODE"),
             write_exif=args.write_exif,
             open_browser=not args.no_open,
         )
@@ -538,6 +540,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="高德 Web 服务 key（默认读环境变量 AMAP_API_KEY）；给了它地址搜索在境内更准",
     )
+    for p in (p_serve, p_export):
+        p.add_argument(
+            "--amap-js-key",
+            default=None,
+            help="高德 JS API Key（默认读环境变量 AMAP_JS_KEY）；「高德官方」引擎要用",
+        )
+        p.add_argument(
+            "--amap-js-code",
+            default=None,
+            help="高德安全密钥（默认读环境变量 AMAP_JS_CODE）；2021-12-02 之后申请的 key 必须配",
+        )
     for p in (p_scan, p_export, p_serve):
         p.add_argument(
             "--location",

@@ -306,3 +306,76 @@ def test_baidu_engine_page_has_geo_import_support(photo_dir, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_amap_js_engine_needs_key(photo_dir, tmp_path):
+    """高德官方引擎缺 key 时置灰，与百度缺 AK 的表现一致。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        engines = _shell_engines(base)
+        assert engines["amap-js"]["available"] is False
+        assert engines["amap-js"]["reason"] == "缺少密钥"
+        assert engines["amap-js"]["option"] == ["amap_js_key", "amap_js_code"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_amap_js_engine_with_key(photo_dir, tmp_path):
+    """有 key 时引擎可用，页面里带上 key 与安全密钥。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0,
+                          amap_js_key="KEY123", amap_js_code="CODE456")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        engines = _shell_engines(base)
+        assert engines["amap-js"]["available"] is True
+        with urllib.request.urlopen(base + "/map/amap-js") as res:
+            page = res.read().decode("utf-8")
+        assert "KEY123" in page
+        assert "CODE456" in page
+        assert 'const COORD_SYSTEM = "gcj02";' in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_amap_js_key_can_come_from_query(photo_dir, tmp_path):
+    """页面里临时填的 key 走 query 参数，优先于启动时的配置。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/amap-js?amap_js_key=FROMURL") as res:
+            page = res.read().decode("utf-8")
+        assert "FROMURL" in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_amap_js_page_has_controls_and_protocol(photo_dir, tmp_path):
+    """高德官方页面要有官方控件与完整的消息协议。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0,
+                          amap_js_key="K", amap_js_code="C")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/amap-js") as res:
+            page = res.read().decode("utf-8")
+        assert "AMap.ToolBar" in page
+        assert "AMap.Scale" in page
+        assert "AMap.MapType" in page
+        assert "_AMapSecurityConfig" in page
+        for msg in ("get-view", "goto", "edit-start", "edit-move", "edit-end",
+                    "move-result", "thumb-ready", "open-photo"):
+            assert msg in page
+    finally:
+        server.shutdown()
+        server.server_close()

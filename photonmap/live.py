@@ -178,6 +178,16 @@ ENGINES = {
         "option": None,  # 走公开瓦片，不需要密钥
         "tiles": AMAP_TILES,
     },
+    "amap-js": {
+        "label": "高德官方",
+        "template": "amap_maps.html",
+        "coord_system": "gcj02",
+        "own_basemap": True,      # 底图由高德自己提供，不吃 --tile
+        # 密钥走通用 option 机制；高德要两样：key + 安全密钥
+        "option": ["amap_js_key", "amap_js_code"],
+        "required": ["amap_js_key"],   # 只有 key 是必需的，安全密钥缺失只提示
+        "tiles": None,
+    },
     "baidu": {
         "label": "百度",
         "template": "baidu_maps.html",
@@ -595,11 +605,10 @@ class LiveHandler(BaseHTTPRequestHandler):
         # 密钥可以从 URL 传进来（页面上临时填的），优先于服务启动时配置的
         options = dict(self.server.engine_options)
         query = parse_qs(urlparse(self.path).query)
-        option = spec.get("option")
-        if option:
-            supplied = query.get(option, [None])[0]
+        for name in _option_names(spec):
+            supplied = query.get(name, [None])[0]
             if supplied:
-                options[option] = supplied
+                options[name] = supplied
         page = render_engine_page(
             engine,
             self.server.library,
@@ -1755,6 +1764,8 @@ def build_server(
     api_key: str | None = None,
     baidu_ak: str | None = None,
     amap_key: str | None = None,
+    amap_js_key: str | None = None,
+    amap_js_code: str | None = None,
     write_exif: bool = False,
     progress=None,
 ) -> LiveServer:
@@ -1788,12 +1799,16 @@ def build_server(
     engine_options = {
         "api_key": api_key or "",
         "ak": baidu_ak or "",
+        "amap_js_key": amap_js_key or "",
+        "amap_js_code": amap_js_code or "",
     }
     engines = _engine_list(engine_options)
     session = uuid4().hex
     keys = {
         "google": engine_options.get("api_key") or "",
         "baidu": engine_options.get("ak") or "",
+        "amap_js_key": engine_options.get("amap_js_key") or "",
+        "amap_js_code": engine_options.get("amap_js_code") or "",
     }
     shell = render_shell(engines, tiles, poll_ms, session, keys, ai_available=_ai_available())
 
@@ -1832,18 +1847,37 @@ def _ai_available() -> bool:
         return False
 
 
+def _option_names(spec: dict) -> list[str]:
+    """引擎声明的凭据名。一个引擎可能要不止一样（高德官方要 key + 安全密钥）。"""
+    option = spec.get("option")
+    if not option:
+        return []
+    return [option] if isinstance(option, str) else list(option)
+
+
 def _engine_list(engine_options: dict) -> list[dict]:
     """列出可用的地图引擎，缺密钥的标记为不可用。"""
     result = []
     for engine_id, spec in ENGINES.items():
-        option = spec.get("option")
-        credential = engine_options.get(option) if option else ""
+        names = _option_names(spec)
+        required = spec.get("required") or names
+        missing = [name for name in required if not engine_options.get(name)]
+        if names and not missing:
+            reason = ""
+        elif not names:
+            reason = ""
+        elif len(missing) == 1 and missing[0] == "amap_js_code":
+            reason = "缺少安全密钥"
+        else:
+            reason = "缺少密钥"
         result.append(
             {
                 "id": engine_id,
                 "label": spec["label"],
-                "available": bool(credential) if option else True,
-                "reason": "" if (credential or not option) else "缺少密钥",
+                "available": not missing if names else True,
+                "reason": reason,
+                "option": names,
+                "required": list(required),
             }
         )
     return result
@@ -1863,6 +1897,8 @@ def serve(
     api_key: str | None = None,
     baidu_ak: str | None = None,
     amap_key: str | None = None,
+    amap_js_key: str | None = None,
+    amap_js_code: str | None = None,
     write_exif: bool = False,
     open_browser: bool = True,
 ) -> None:
@@ -1881,6 +1917,8 @@ def serve(
         api_key=api_key,
         baidu_ak=baidu_ak,
         amap_key=amap_key,
+        amap_js_key=amap_js_key,
+        amap_js_code=amap_js_code,
         write_exif=write_exif,
     )
 
