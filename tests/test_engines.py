@@ -401,7 +401,9 @@ def test_request_log_redacts_credentials(photo_dir, tmp_path, caplog):
 
 
 def test_shell_has_amap_js_key_inputs(photo_dir, tmp_path):
-    """设置面板要有高德 JS API Key 与安全密钥两个输入框。"""
+    """设置面板要有高德 JS API Key 与安全密钥两个输入框。
+    另外钉住一个曾经的回归：百度的凭据名是 ak，但它历史上存在
+    photonmap.key.baidu 下 —— 存和取必须走同一个别名。"""
     server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -411,6 +413,13 @@ def test_shell_has_amap_js_key_inputs(photo_dir, tmp_path):
             shell = res.read().decode("utf-8")
         assert 'id="key-amap-js"' in shell
         assert 'id="key-amap-js-code"' in shell
+        # 百度凭据名的别名：ak -> baidu（历史键 photonmap.key.baidu）
+        assert "ak: 'baidu'" in shell
+        assert "credential('ak')" in shell
+        assert "storeKey('ak'" in shell
+        # 别名之外不能还有按 'baidu' 直接取的地方（存和取会对不上）
+        assert "credential('baidu')" not in shell
+        assert "storeKey('baidu'" not in shell
     finally:
         server.shutdown()
         server.server_close()

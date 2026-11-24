@@ -496,20 +496,28 @@ let locateAiKey = '';
 /* ---------------------------------------------------------------- 密钥 */
 
 /* 用户在页面上临时填的密钥，存在浏览器本地。
-   凭据名就是引擎声明的 option 名（baidu / amap_js_key / amap_js_code）。 */
+   凭据名就是引擎声明的 option 名（ak / amap_js_key / amap_js_code）。
+   百度历史上是存在 photonmap.key.baidu 下的，option 名却叫 ak ——
+   别名表保证改名不会让用户存的 AK 失效。 */
+const CREDENTIAL_ALIASES = { ak: 'baidu' };
+function credentialName(name) {
+  return CREDENTIAL_ALIASES[name] || name;
+}
 function storedKey(name) {
   try {
-    return localStorage.getItem('photonmap.key.' + String(name).replace(/_/g, '-')) || '';
+    const key = String(credentialName(name)).replace(/_/g, '-');
+    return localStorage.getItem('photonmap.key.' + key) || '';
   }
   catch (e) { return ''; }
 }
 function storeKey(name, value) {
   try {
-    localStorage.setItem('photonmap.key.' + String(name).replace(/_/g, '-'), value || '');
+    const key = String(credentialName(name)).replace(/_/g, '-');
+    localStorage.setItem('photonmap.key.' + key, value || '');
   } catch (e) {}
 }
 function credential(name) {
-  return storedKey(name) || (SERVER_KEYS[name] || '');
+  return storedKey(name) || (SERVER_KEYS[credentialName(name)] || '');
 }
 
 /* ---------------------------------------------------------------- 引擎 Tab */
@@ -576,7 +584,7 @@ const settingsHint = document.getElementById('settings-hint');
 function toggleSettings() {
   settingsPanel.hidden = !settingsPanel.hidden;
   if (!settingsPanel.hidden) {
-    document.getElementById('key-baidu').value = credential('baidu');
+    document.getElementById('key-baidu').value = credential('ak');
     document.getElementById('key-amap-js').value = credential('amap_js_key');
     document.getElementById('key-amap-js-code').value = credential('amap_js_code');
     /* 设置面板排在待确认照片前面：打开时滚到它，别让用户看到的是那堆照片 */
@@ -595,7 +603,7 @@ if (writeExifBox) {
 }
 
 document.getElementById('settings-save').addEventListener('click', function () {
-  storeKey('baidu', document.getElementById('key-baidu').value.trim());
+  storeKey('ak', document.getElementById('key-baidu').value.trim());
   storeKey('amap_js_key', document.getElementById('key-amap-js').value.trim());
   storeKey('amap_js_code', document.getElementById('key-amap-js-code').value.trim());
   refreshTabs();
@@ -1683,7 +1691,7 @@ async function prepareOverlay() {
   const view = await askMapView();
   overlayEngine = (view && view.system) ? view.system : 'gcj02';
   bmapReady = false;
-  const ak = credential('baidu');
+  const ak = credential('ak');
   if (ak) {
     try {
       await loadBaiduApi(ak);
