@@ -25,6 +25,9 @@
 
   var ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
+  /* HTML 那边额外认的实体（比 XML 预定义多一个 nbsp） */
+  var ENTITIES_HTML = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
   /* 去掉命名空间前缀并转小写：gx:Track -> track */
   function localName(tag) {
     var s = tag === undefined || tag === null ? '' : String(tag);
@@ -33,8 +36,10 @@
     return s.toLowerCase();
   }
 
-  /* 实体反转义：只认 XML 预定义实体与数字字符引用，未知实体原样保留 */
-  function decodeEntities(text) {
+  /* 实体反转义：只认 XML 预定义实体与数字字符引用，未知实体原样保留。
+     extra 是额外要认的实体表（HTML 那边多一个 nbsp）；不传就只有 XML 预定义实体。 */
+  function decodeEntities(text, extra) {
+    var table = extra ? ENTITIES_HTML : ENTITIES;
     return String(text).replace(
       /&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g,
       function (match, body) {
@@ -45,7 +50,7 @@
           return String.fromCodePoint(code);
         }
         var key = body.toLowerCase();
-        return Object.prototype.hasOwnProperty.call(ENTITIES, key) ? ENTITIES[key] : match;
+        return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : match;
       }
     );
   }
@@ -267,39 +272,20 @@
   var NAME_KEYS = ['name', 'title', 'label'];
   var DESC_KEYS = ['description', 'desc'];
 
-  /* HTML 实体：只反转义常见的这几个，其余原样保留 */
-  var HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-
-  /* 反转义 HTML 实体：常见的这几个 + 数字实体，未知实体原样保留 */
-  function decodeHtmlEntities(text) {
-    return String(text).replace(
-      /&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g,
-      function (match, body) {
-        if (body.charAt(0) === '#') {
-          var hex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
-          var code = hex ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-          if (isNaN(code) || code < 0 || code > 0x10ffff) return match;
-          return String.fromCodePoint(code);
-        }
-        var key = body.toLowerCase();
-        return Object.prototype.hasOwnProperty.call(HTML_ENTITIES, key) ? HTML_ENTITIES[key] : match;
-      }
-    );
-  }
-
   /* 剥掉 HTML 标签得到纯文本。顺序很要紧，一步都不能换：
      1. 先反转义实体 —— CDATA 里的实体按 CDATA 语义本就该保持字面量，
         不先解就永远清不掉 `&lt;script&gt;`；
      2. 再删标签；
-     3. 最后把残留的 < > 也去掉 —— 像 `&lt;img src=x onerror=alert(1)`
+     3. 最后把残留的 < 也去掉 —— 像 `&lt;img src=x onerror=alert(1)`
         这种没有闭合 > 的实体编码标签，前两步都清不掉。
-     三步做完，输出里不可能残留任何能构成标记的字符：即便将来有人误用
-     innerHTML，也构不成标签。 */
+     三步做完，输出里不可能残留 < ：HTML 里只有 < 能开启标记，没有 < 就构不成任何标签，
+     即便将来有人误用 innerHTML 也安全。`>` 单独出现只是普通文本（正文里的「温度 > 30」），
+     留着比删掉好。 */
   function stripHtml(text) {
     var s = text === undefined || text === null ? '' : String(text);
-    s = decodeHtmlEntities(s);
+    s = decodeEntities(s, ENTITIES_HTML);
     s = s.replace(/<[^>]*>/g, '');
-    s = s.replace(/[<>]/g, '');
+    s = s.replace(/</g, '');
     return s.trim();
   }
 
@@ -369,18 +355,33 @@
 
   /* 文档级的样式表：<Style id="..."> 与 <StyleMap id="...">。
      真实 KML（Google Earth 导出的）几乎都用 <styleUrl> 引用这里的样式，
-     不接上这条引用的话导入后全是默认色。 */
+     不接上这条引用的话导入后全是默认色。
+
+     两点讲究：
+     - 字典用 Object.create(null)：普通对象上 id 为 '__proto__' 的 Style 会走
+       Object.prototype 的 setter，样式节点被当成原型，'text'/'children' 这些
+       原型链上的名字会被误命中；
+     - 只收文档级的 Style/StyleMap：Placemark 里内联的 <Style id="..."> 不算，
+       否则 id 撞车时可能顶掉真正的文档级样式。 */
   function collectStyleTables(root) {
-    var styles = {};
-    var maps = {};
-    var nodes = findAll(root, 'style');
+    var styles = Object.create(null);
+    var maps = Object.create(null);
     var i;
-    for (i = 0; i < nodes.length; i++) {
-      if (nodes[i].attrs.id) styles[nodes[i].attrs.id] = nodes[i];
-    }
-    var mapNodes = findAll(root, 'stylemap');
-    for (i = 0; i < mapNodes.length; i++) {
-      if (mapNodes[i].attrs.id) maps[mapNodes[i].attrs.id] = mapNodes[i];
+    /* 迭代遍历（深嵌套不能递归）。skip 为真表示在 Placemark 或 Pair 子树里，
+       那里的 Style 是就地的、不是可被 styleUrl 引用的文档级样式。 */
+    var stack = [];
+    var kids = root.children || [];
+    for (i = kids.length - 1; i >= 0; i--) stack.push([kids[i], false]);
+    while (stack.length) {
+      var item = stack.pop();
+      var node = item[0];
+      var skip = item[1];
+      var collect = !skip;
+      if (node.local === 'placemark' || node.local === 'pair') skip = true;
+      if (collect && node.local === 'style' && node.attrs.id) styles[node.attrs.id] = node;
+      if (collect && node.local === 'stylemap' && node.attrs.id) maps[node.attrs.id] = node;
+      var children = node.children || [];
+      for (i = children.length - 1; i >= 0; i--) stack.push([children[i], skip]);
     }
     return { styles: styles, maps: maps };
   }
@@ -398,7 +399,9 @@
   function resolveStyleUrl(text, tables, depth) {
     var id = styleUrlId(text);
     if (!id || !tables) return null;
-    if (tables.styles[id]) return tables.styles[id];
+    /* 只认自有属性：id 是文件里来的，不能碰到原型链上的东西 */
+    if (Object.prototype.hasOwnProperty.call(tables.styles, id)) return tables.styles[id];
+    if (!Object.prototype.hasOwnProperty.call(tables.maps, id)) return null;
     var map = tables.maps[id];
     if (!map) return null;
     var level = depth || 0;
@@ -621,12 +624,32 @@
   /* ---------------- GeoJSON ---------------- */
 
   /* 旧式的 crs 成员：只认 WGS-84，其余（投影坐标）直接拒绝，不做投影换算。
-     判定放宽：名字里含 4326 或 crs84 就当 WGS-84 —— 各家写法差异很大
-     （EPSG:4326 / urn:ogc:def:crs:EPSG::4326 / http://www.opengis.net/def/crs/EPSG/0/4326 …），
-     精确串匹配会把合法的 WGS-84 文件直接拒掉。 */
+     判定必须有锚点：子串匹配会把 `urn:...:3857:foo4326` 这种实际是 Web Mercator
+     的文件放行，坐标被当成 WGS-84 解释会偏到几千公里外。 */
+  var WGS84_CRS = [
+    'epsg:4326',
+    'crs84',
+    'urn:ogc:def:crs:ogc:1.3:crs84',
+    'urn:ogc:def:crs:ogc::crs84',
+    'urn:ogc:def:crs:epsg::4326',
+    'http://www.opengis.net/def/crs/epsg/0/4326'
+  ];
+
   function isWgs84Crs(name) {
     var s = String(name === undefined || name === null ? '' : name).trim().toLowerCase();
-    return s.indexOf('4326') >= 0 || s.indexOf('crs84') >= 0;
+    if (!s) return false;
+    if (WGS84_CRS.indexOf(s) >= 0) return true;
+    /* URN 形式做结构化解析：最后一段必须正好是 4326，且 epsg 必须作为
+       一个完整的段出现（不是子串）。这样 urn:ogc:def:crs:epsg:6.6:4326
+       这类老写法也认，而 urn:...:3857:foo4326 这种带尾巴的一律不认。 */
+    if (s.indexOf('urn:') !== 0) return false;
+    var parts = s.split(':');
+    if (parts.length < 2) return false;
+    if (parts[parts.length - 1] !== '4326') return false;
+    for (var i = 0; i < parts.length - 1; i++) {
+      if (parts[i] === 'epsg') return true;
+    }
+    return false;
   }
 
   function checkGeoJsonCrs(obj) {

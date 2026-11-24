@@ -216,7 +216,6 @@ test('kml: CDATA 里的实体编码标签被清干净', () => {
     <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
   const f = Geo.parseKml(kml)[0];
   assert.ok(!f.desc.includes('<'));
-  assert.ok(!f.desc.includes('>'));
 });
 
 test('kml: 双重编码的标签被清干净', () => {
@@ -224,7 +223,6 @@ test('kml: 双重编码的标签被清干净', () => {
     <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
   const f = Geo.parseKml(kml)[0];
   assert.ok(!f.name.includes('<'));
-  assert.ok(!f.name.includes('>'));
 });
 
 test('kml: 没有闭合 > 的实体编码标签被清干净', () => {
@@ -232,7 +230,6 @@ test('kml: 没有闭合 > 的实体编码标签被清干净', () => {
     <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
   const f = Geo.parseKml(kml)[0];
   assert.ok(!f.desc.includes('<'));
-  assert.ok(!f.desc.includes('>'));
 });
 
 test('kml: 正常描述里的 & 仍显示成 &', () => {
@@ -240,6 +237,14 @@ test('kml: 正常描述里的 & 仍显示成 &', () => {
     <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
   const f = Geo.parseKml(kml)[0];
   assert.equal(f.desc, '粗体 & 更多');
+});
+
+test('kml: 正文里的 > 保留下来（只有 < 能开启标记）', () => {
+  const kml = `<kml><Placemark><description>温度 &gt; 30</description>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.desc, '温度 > 30');
+  assert.ok(!f.desc.includes('<'));
 });
 
 test('kml: StyleMap 的 key 是子元素，normal 那对才生效', () => {
@@ -266,6 +271,51 @@ test('kml: gx:MultiTrack 的每一段都是一条线', () => {
   assert.equal(features[0].type, 'line');
   assert.equal(features[1].type, 'line');
   assert.deepEqual(features[1].coords, [[6, 5]]);
+});
+
+test('kml: 样式表里的 id 是 __proto__ 时不能出事', () => {
+  // 普通对象上 styles['__proto__'] 会走 setter，样式节点被当成原型，
+  // 原型链上的 'text'/'children' 这些名字会被误命中
+  const kml = `<kml><Document>
+    <Style id="__proto__"><LineStyle><color>ff00ff00</color><width>7</width></LineStyle></Style>
+    <Style id="text"><LineStyle><color>ff0000ff</color><width>8</width></LineStyle></Style>
+    <Placemark><styleUrl>#__proto__</styleUrl>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+  </Document></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#00ff00');
+  assert.equal(f.style.width, 7);
+});
+
+test('kml: styleUrl 只查文档级样式表，Placemark 内联的同名样式不参与', () => {
+  // Placemark 内联的 <Style id="s1"> 不是文档级样式，不能进样式表 ——
+  // 否则 id 撞车会把真正的文档级 #s1 顶掉
+  const kml = `<kml><Document>
+    <Style id="s1"><LineStyle><color>ff00ff00</color><width>6</width></LineStyle></Style>
+    <Placemark><styleUrl>#s1</styleUrl>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+    <Placemark><Style id="s1"><LineStyle><color>ff0000ff</color><width>1</width></LineStyle></Style>
+      <LineString><coordinates>5,6 7,8</coordinates></LineString></Placemark>
+  </Document></kml>`;
+  const fs = Geo.parseKml(kml);
+  assert.equal(fs.length, 2);
+  assert.equal(fs[0].style.color, '#00ff00');   // 引用 #s1 的那个拿文档级
+  assert.equal(fs[0].style.width, 6);
+  assert.equal(fs[1].style.color, '#ff0000');   // 另一个拿自己的内联 Style
+  assert.equal(fs[1].style.width, 1);
+});
+
+test('kml: Placemark 自己的内联 Style 优先于 styleUrl', () => {
+  // KML 规范：Placemark 的内联 Style 优先于 styleUrl
+  const kml = `<kml><Document>
+    <Style id="s1"><LineStyle><color>ff00ff00</color><width>6</width></LineStyle></Style>
+    <Placemark><Style id="s1"><LineStyle><color>ff0000ff</color><width>1</width></LineStyle></Style>
+      <styleUrl>#s1</styleUrl>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+  </Document></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#ff0000');   // 用自己的内联 Style
+  assert.equal(f.style.width, 1);
 });
 
 test('kml: styleUrl 指向文档级 Style 时样式生效', () => {
@@ -363,12 +413,27 @@ test('geojson: 嵌在里面的 FeatureCollection 的 crs 也要查', () => {
 test('geojson: 常见的 4326 写法都放行', () => {
   for (const name of [
     'EPSG:4326',
+    'epsg:4326',
+    'crs84',
+    'urn:ogc:def:crs:epsg:6.6:4326',
     'urn:ogc:def:crs:EPSG::4326',
     'urn:ogc:def:crs:OGC:1.3:CRS84',
-    'http://www.opengis.net/def/crs/EPSG/0/4326'
+    'http://www.opengis.net/def/crs/epsg/0/4326'
   ]) {
     const gj = { type: 'FeatureCollection', crs: { type: 'name', properties: { name } }, features: [] };
     assert.deepEqual(Geo.parseGeoJson(gj), [], name);
+  }
+});
+
+test('geojson: crs 串里带 4326 但其实是别的坐标系要被拒', () => {
+  // 子串匹配会把这种实际是 Web Mercator 的文件放行，坐标偏到几千公里外
+  for (const name of [
+    'urn:ogc:def:crs:EPSG:3857:foo4326',
+    'urn:ogc:def:crs:EPSG:3857:4326foo',
+    'epsg:3857'
+  ]) {
+    const gj = { type: 'FeatureCollection', crs: { type: 'name', properties: { name } }, features: [] };
+    assert.throws(() => Geo.parseGeoJson(gj), /3857/, name);
   }
 });
 
