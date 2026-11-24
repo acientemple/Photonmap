@@ -733,3 +733,126 @@ test('layer: 没有要素时 fit 不调 fitBounds', () => {
 test('layer: 缺 convert 时明确报错', () => {
   assert.throws(() => Geo.createLayer(fakeAdapter(), {}), /convert/);
 });
+
+/* 极简 DOM 桩：够 mount() 把工具条、按钮、信息条建出来并跑一遍导入流程 */
+function fakeDom() {
+  function El(tag) {
+    this.tagName = tag;
+    this.children = [];
+    this.listeners = {};
+    this._text = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.className = '';
+    this.value = '';
+    this.files = [];
+  }
+  El.prototype.appendChild = function (child) {
+    this.children.push(child);
+    /* 浏览器里 select 的默认选中项是第一个 option，桩上也照做 */
+    if (this.tagName === 'select' && this.children.length === 1) this.value = child.value;
+    return child;
+  };
+  El.prototype.addEventListener = function (type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  };
+  El.prototype.click = function () { (this.listeners.click || []).forEach((fn) => fn({})); };
+  Object.defineProperty(El.prototype, 'textContent', {
+    get() { return this._text; },
+    set(value) { this._text = String(value); this.children = []; }
+  });
+  El.prototype.querySelector = function (selector) {
+    const want = selector.replace('.', '');
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (child.className === want) return child;
+        const hit = walk(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this);
+  };
+  return El;
+}
+
+function fakeFile(name, text) {
+  return {
+    name,
+    text: async () => text,
+    arrayBuffer: async () => new ArrayBuffer(0)
+  };
+}
+
+test('mount: 建出工具条，导入后要素进层里', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const adapter = fakeAdapter();
+    const container = new El('div');
+    const geo = Geo.mount(container, adapter, {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84'
+    });
+    const tools = container.querySelector('.pm-map-tools');
+    assert.ok(tools, '工具条应该建在地图容器里');
+    const labels = tools.children.map((c) => c.textContent);
+    assert.ok(labels.includes('导入'));
+    assert.ok(labels.includes('定位'));
+    assert.ok(labels.includes('清空'));
+
+    const kml = '<kml><Placemark><name>点</name><Point><coordinates>120.5,30.5</coordinates></Point></Placemark></kml>';
+    const result = await geo.addFiles([fakeFile('a.kml', kml)]);
+    assert.equal(result.added, 1);
+    assert.deepEqual(result.errors, []);
+    assert.equal(geo.count(), 1);
+    assert.equal(adapter.calls.filter((c) => c[0] === 'point').length, 1);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 坏文件不影响其它文件', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const adapter = fakeAdapter();
+    const container = new El('div');
+    const geo = Geo.mount(container, adapter, {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84'
+    });
+    const kml = '<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></kml>';
+    const result = await geo.addFiles([
+      fakeFile('坏文件.txt', 'x'),
+      fakeFile('好文件.kml', kml)
+    ]);
+    assert.equal(result.added, 1);
+    assert.equal(result.errors.length, 1);
+    assert.ok(result.errors[0].includes('坏文件.txt'));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 源基准下拉默认 WGS-84', () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const container = new El('div');
+    Geo.mount(container, fakeAdapter(), { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
+    const select = container.querySelector('.pm-map-tools').children
+      .find((c) => c.tagName === 'select');
+    assert.ok(select);
+    assert.equal(select.value, 'wgs84');
+    assert.deepEqual(select.children.map((c) => c.value), ['wgs84', 'gcj02']);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});

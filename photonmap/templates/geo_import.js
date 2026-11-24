@@ -1055,6 +1055,175 @@
     return layer;
   }
 
+  /* ---------------- 导入工具 ----------------
+
+     工具条、文件选择框、源基准下拉、信息条都在这里建，
+     地图模板只要调一次 mount()，四个模板就不用各写一遍跑偏。 */
+
+  function mount(container, adapter, options) {
+    var opts = options || {};
+
+    function report(text) {
+      if (typeof opts.onStatus === 'function') {
+        opts.onStatus(text);
+        return;
+      }
+      /* photo_map.js 的 toast 是全局的；node 里没有 window，就安静地跳过 */
+      var pm = (typeof window !== 'undefined') ? window.PhotoMap : null;
+      if (pm && typeof pm.toast === 'function') pm.toast(text);
+    }
+
+    var layer = createLayer(adapter, {
+      convert: opts.convert,
+      system: opts.system,
+      onSelect: function (feature) { showInfo(feature); }
+    });
+
+    /* 左上角那列工具：容器已经有了就复用，四个引擎的工具都排在同一列里 */
+    var tools = container.querySelector('.pm-map-tools');
+    if (!tools) {
+      tools = document.createElement('div');
+      tools.className = 'pm-map-tools';
+      container.appendChild(tools);
+    }
+
+    function makeButton(text, title, handler) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'pm-tool';
+      button.textContent = text;
+      button.title = title;
+      button.addEventListener('click', handler);
+      tools.appendChild(button);
+      return button;
+    }
+
+    /* 源坐标基准：KML/GPX/GeoJSON 规范上是 WGS-84，
+       但国内不少工具导出的其实是 GCJ-02，所以让用户自己选 */
+    var source = document.createElement('select');
+    source.className = 'pm-geo-source';
+    source.title = '导入文件的源坐标基准';
+    [['wgs84', 'WGS-84'], ['gcj02', 'GCJ-02']].forEach(function (pair) {
+      var option = document.createElement('option');
+      option.value = pair[0];
+      option.textContent = pair[1];
+      source.appendChild(option);
+    });
+    tools.appendChild(source);
+
+    var fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.kml,.kmz,.gpx,.geojson';
+    fileInput.multiple = true;
+    fileInput.hidden = true;
+    fileInput.addEventListener('change', function () {
+      var files = fileInput.files;
+      if (files && files.length) addFiles(files);
+      /* 清空：否则连续选同一个文件不会再触发 change */
+      fileInput.value = '';
+    });
+    container.appendChild(fileInput);
+
+    var fitButton = makeButton('定位', '视野回到导入的内容', function () { layer.fit(); });
+    var clearButton = makeButton('清空', '清掉导入的地理内容', function () {
+      layer.clear();
+      hideInfo();
+      updateButtons();
+    });
+    makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON', function () { fileInput.click(); });
+
+    /* 底部信息条：点开要素时显示名称与描述。
+       内容一律走 textContent —— 导入的文件来自互联网，当不可信数据处理。 */
+    var info = document.createElement('div');
+    info.className = 'pm-geo-info';
+    info.hidden = true;
+    container.appendChild(info);
+
+    function showInfo(feature) {
+      if (!feature) return;
+      info.textContent = '';
+      var title = document.createElement('strong');
+      title.textContent = feature.name || '(未命名)';
+      info.appendChild(title);
+      if (feature.desc) {
+        var desc = document.createElement('div');
+        desc.textContent = feature.desc;
+        info.appendChild(desc);
+      }
+      var close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'pm-geo-info-close';
+      close.textContent = '×';
+      close.title = '关闭';
+      close.addEventListener('click', hideInfo);
+      info.appendChild(close);
+      info.hidden = false;
+      if (typeof opts.onSelect === 'function') opts.onSelect(feature);
+    }
+
+    function hideInfo() {
+      info.hidden = true;
+      info.textContent = '';
+    }
+
+    function updateButtons() {
+      var empty = layer.count() === 0;
+      fitButton.disabled = empty;
+      clearButton.disabled = empty;
+    }
+
+    async function parseFile(file) {
+      var name = file.name || '';
+      var lower = name.toLowerCase();
+      if (lower.slice(-4) === '.kmz') {
+        /* KMZ 是 zip：先解压取出里面的 kml，parse() 只认扩展名，认不出 .kmz */
+        var kmz = await readKmz(await file.arrayBuffer());
+        return parseKml(kmz.text);
+      }
+      return parse(await file.text(), name).features;
+    }
+
+    /* 逐个文件解析：某个文件坏了不影响其它文件 */
+    async function addFiles(files) {
+      var added = 0;
+      var errors = [];
+      for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        try {
+          var features = await parseFile(file);
+          for (var j = 0; j < features.length; j++) {
+            features[j].sourceSystem = source.value;
+          }
+          added += layer.addFeatures(features);
+        } catch (err) {
+          errors.push((file.name || '文件') + '：' +
+                      (err && err.message ? err.message : String(err)));
+        }
+      }
+      updateButtons();
+      var summary = '已导入 ' + added + ' 个要素';
+      if (errors.length) summary += '（' + errors[0] + '）';
+      report(summary);
+      return { added: added, errors: errors };
+    }
+
+    updateButtons();
+
+    return {
+      layer: layer,
+      addFiles: addFiles,
+      clear: function () {
+        layer.clear();
+        hideInfo();
+        updateButtons();
+      },
+      fit: function () { layer.fit(); },
+      setVisible: function (visible) { layer.setVisible(visible); },
+      redraw: function (system) { layer.redraw(system); },
+      count: function () { return layer.count(); }
+    };
+  }
+
   return {
     version: 1,
     localName: localName,
@@ -1068,6 +1237,7 @@
     parse: parse,
     readZip: readZip,
     readKmz: readKmz,
-    createLayer: createLayer
+    createLayer: createLayer,
+    mount: mount
   };
 });
