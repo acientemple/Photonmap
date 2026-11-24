@@ -16,7 +16,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  /* TODO(Task 4-6): parseKml / parseGpx / parseGeoJson / readKmz / createLayer / mount */
+  /* TODO(Task 5-6): readKmz / createLayer / mount */
 
   var ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
@@ -250,12 +250,491 @@
     return out;
   }
 
+  /* ---------------- 要素与样式 ---------------- */
+
+  /* 默认样式：线 #ff5533 宽 3，面填充 #ff553355（末两位是 alpha） */
+  var DEFAULT_COLOR = '#ff5533';
+  var DEFAULT_FILL_RGB = '#ff5533';
+  var DEFAULT_FILL_ALPHA = '55';
+  var DEFAULT_WIDTH = 3;
+
+  /* GeoJSON properties 的白名单：只有这几个字段会被取用，其余一律忽略 */
+  var NAME_KEYS = ['name', 'title', 'label'];
+  var DESC_KEYS = ['description', 'desc'];
+
+  /* HTML 实体：只反转义常见的这几个，其余原样保留 */
+  var HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+  /* 剥掉 HTML 标签再反转义实体，得到纯文本。
+     导入的文件来自互联网，名称/描述里的标签绝不能原样带进页面。 */
+  function stripHtml(text) {
+    var s = text === undefined || text === null ? '' : String(text);
+    s = s.replace(/<[^>]*>/g, '');
+    s = s.replace(/&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, function (match, body) {
+      if (body.charAt(0) === '#') {
+        var hex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
+        var code = hex ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+        if (isNaN(code) || code < 0 || code > 0x10ffff) return match;
+        return String.fromCodePoint(code);
+      }
+      var key = body.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(HTML_ENTITIES, key) ? HTML_ENTITIES[key] : match;
+    });
+    return s.trim();
+  }
+
+  /* 颜色必须先过这一关才准进 style */
+  function validColor(value) {
+    var s = value === undefined || value === null ? '' : String(value).trim();
+    return /^#?[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(s);
+  }
+
+  /* CSS 风格的 #rrggbb / #rrggbbaa -> { color: '#rrggbb', alpha: 'aa'|null } */
+  function parseCssColor(value) {
+    if (!validColor(value)) return null;
+    var s = String(value).trim().toLowerCase();
+    if (s.charAt(0) === '#') s = s.slice(1);
+    return { color: '#' + s.slice(0, 6), alpha: s.length === 8 ? s.slice(6, 8) : null };
+  }
+
+  /* KML 的颜色是 aabbggrr -> { color: '#rrggbb', alpha: 'aa' }。
+     6 位按 rrggbb 解释（有些工具这么写），不合法返回 null（调用方退回默认色）。 */
+  function parseKmlColor(value) {
+    var s = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+    var m = /^([0-9a-f]{8})$/.exec(s);
+    if (m) {
+      var v = m[1];
+      return { color: '#' + v.slice(6, 8) + v.slice(4, 6) + v.slice(2, 4), alpha: v.slice(0, 2) };
+    }
+    m = /^([0-9a-f]{6})$/.exec(s);
+    if (m) return { color: '#' + m[1], alpha: 'ff' };
+    return null;
+  }
+
+  /* 第一个直接子节点（按本地名） */
+  function childNode(node, name) {
+    if (!node || !node.children) return null;
+    var want = localName(name);
+    for (var i = 0; i < node.children.length; i++) {
+      if (node.children[i].local === want) return node.children[i];
+    }
+    return null;
+  }
+
+  /* 统一要素结构：coords 一律 [lat, lon]（保持文件自己的基准） */
+  function makeFeature(type, coords, name, desc, style) {
+    return {
+      type: type,
+      coords: coords,
+      name: name || '',
+      desc: desc || '',
+      style: {
+        color: style.color,
+        width: style.width,
+        fill: style.fill
+      },
+      sourceSystem: 'wgs84'
+    };
+  }
+
+  function defaultStyle() {
+    return {
+      color: DEFAULT_COLOR,
+      width: DEFAULT_WIDTH,
+      fill: DEFAULT_FILL_RGB + DEFAULT_FILL_ALPHA
+    };
+  }
+
+  /* ---------------- KML ---------------- */
+
+  /* Placemark 的样式节点：直接子节点 Style，或 StyleMap 里 key=normal 的那个 Style */
+  function placemarkStyleNode(pm) {
+    var direct = childNode(pm, 'style');
+    if (direct) return direct;
+    var map = childNode(pm, 'stylemap');
+    if (!map) return null;
+    var pairs = findAll(map, 'pair');
+    var fallback = null;
+    for (var i = 0; i < pairs.length; i++) {
+      var s = childNode(pairs[i], 'style');
+      if (!s) continue;
+      if (String(pairs[i].attrs.key || '').toLowerCase() === 'normal') return s;
+      if (!fallback) fallback = s;
+    }
+    return fallback;
+  }
+
+  /* Placemark 的样式：LineStyle / PolyStyle / IconStyle 里的颜色与线宽。
+     颜色是 aabbggrr，转成 #rrggbb；alpha 存在 style.fill 的 alpha 位上。
+     读不到或非法就退回默认样式。 */
+  function kmlStyle(pm) {
+    var st = defaultStyle();
+    var node = placemarkStyleNode(pm);
+    if (!node) return st;
+    var outline = null, outlineAlpha = null;
+    var fill = null, fillAlpha = null;
+
+    var line = findFirst(node, 'linestyle');
+    if (line) {
+      var c = parseKmlColor(childText(line, 'color'));
+      if (c) { outline = c.color; outlineAlpha = c.alpha; }
+      var w = parseFloat(childText(line, 'width'));
+      if (isFinite(w) && w > 0) st.width = w;
+    }
+    var poly = findFirst(node, 'polystyle');
+    if (poly) {
+      var fc = parseKmlColor(childText(poly, 'fillcolor'));
+      if (fc) { fill = fc.color; fillAlpha = fc.alpha; }
+      var oc = parseKmlColor(childText(poly, 'color'));
+      if (oc) { outline = oc.color; if (!fill) outlineAlpha = oc.alpha; }
+    }
+    var icon = findFirst(node, 'iconstyle');
+    if (icon && !outline) {
+      var ic = parseKmlColor(childText(icon, 'color'));
+      if (ic) { outline = ic.color; outlineAlpha = ic.alpha; }
+    }
+
+    if (outline) st.color = outline;
+    st.fill = (fill || DEFAULT_FILL_RGB) + (fillAlpha || outlineAlpha || DEFAULT_FILL_ALPHA);
+    return st;
+  }
+
+  /* KML 的 coordinates：空格分隔，每段 lon,lat[,ele] */
+  function parseKmlCoordinates(text) {
+    var out = [];
+    var parts = String(text === undefined || text === null ? '' : text).split(/\s+/);
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var seg = parts[i].split(',');
+      var lon = parseFloat(seg[0]);
+      var lat = parseFloat(seg[1]);
+      if (isNaN(lon) || isNaN(lat)) continue;
+      out.push([lat, lon]);
+    }
+    return out;
+  }
+
+  /* 单个点：坐标是 "lon,lat"。有些工具写成 "lon lat"，单点时宽容一点，
+     否则这个点会被整条丢掉。 */
+  function parseKmlPoint(text) {
+    var s = String(text === undefined || text === null ? '' : text).trim();
+    if (!s) return null;
+    var coords = parseKmlCoordinates(s);
+    if (coords.length) return coords[0];
+    var parts = s.split(/\s+/);
+    if (parts.length < 2) return null;
+    var lon = parseFloat(parts[0]);
+    var lat = parseFloat(parts[1]);
+    if (isNaN(lon) || isNaN(lat)) return null;
+    return [lat, lon];
+  }
+
+  /* Polygon 只取外环（innerBoundaryIs 暂时忽略），环多于一条时取第一条 */
+  function kmlPolygonRing(polygon) {
+    var outer = childNode(polygon, 'outerboundaryis');
+    if (!outer) return [];
+    var ring = childNode(outer, 'linearring') || findFirst(outer, 'linearring');
+    if (!ring) return [];
+    return parseKmlCoordinates(childText(ring, 'coordinates'));
+  }
+
+  /* gx:Track 的 gx:coord：空格分隔的 lon lat [ele] */
+  function parseTrackCoords(track) {
+    var out = [];
+    var coords = findAll(track, 'coord');
+    for (var i = 0; i < coords.length; i++) {
+      var seg = String(coords[i].text).trim().split(/\s+/);
+      var lon = parseFloat(seg[0]);
+      var lat = parseFloat(seg[1]);
+      if (isNaN(lon) || isNaN(lat)) continue;
+      out.push([lat, lon]);
+    }
+    return out;
+  }
+
+  /* Placemark 里的几何：Point / LineString / Polygon / MultiGeometry / gx:Track */
+  function collectKmlGeometries(node, name, desc, style, out) {
+    var kids = node.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      var coords;
+      if (k.local === 'point') {
+        var p = parseKmlPoint(childText(k, 'coordinates'));
+        if (p) out.push(makeFeature('point', [p], name, desc, style));
+      } else if (k.local === 'linestring') {
+        coords = parseKmlCoordinates(childText(k, 'coordinates'));
+        if (coords.length) out.push(makeFeature('line', coords, name, desc, style));
+      } else if (k.local === 'polygon') {
+        coords = kmlPolygonRing(k);
+        if (coords.length) out.push(makeFeature('polygon', coords, name, desc, style));
+      } else if (k.local === 'multigeometry') {
+        collectKmlGeometries(k, name, desc, style, out);
+      } else if (k.local === 'track') {
+        coords = parseTrackCoords(k);
+        if (coords.length) out.push(makeFeature('line', coords, name, desc, style));
+      }
+    }
+  }
+
+  function parseKml(text) {
+    var root = parseXml(text);
+    var features = [];
+    var placemarks = findAll(root, 'placemark');
+    for (var i = 0; i < placemarks.length; i++) {
+      var pm = placemarks[i];
+      var name = stripHtml(childText(pm, 'name'));
+      var desc = stripHtml(childText(pm, 'description'));
+      collectKmlGeometries(pm, name, desc, kmlStyle(pm), features);
+    }
+    return features;
+  }
+
+  /* ---------------- GPX ---------------- */
+
+  /* trkpt / rtept / wpt 的坐标：lat、lon 是属性 */
+  function gpxPoint(node) {
+    var lat = parseFloat(node.attrs.lat);
+    var lon = parseFloat(node.attrs.lon);
+    if (isNaN(lat) || isNaN(lon)) return null;
+    return [lat, lon];
+  }
+
+  function gpxPoints(nodes) {
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var p = gpxPoint(nodes[i]);
+      if (p) out.push(p);
+    }
+    return out;
+  }
+
+  function parseGpx(text) {
+    var root = parseXml(text);
+    var features = [];
+
+    var trks = findAll(root, 'trk');
+    for (var i = 0; i < trks.length; i++) {
+      var trk = trks[i];
+      var name = stripHtml(childText(trk, 'name'));
+      var desc = stripHtml(childText(trk, 'desc'));
+      var segs = findAll(trk, 'trkseg');
+      for (var j = 0; j < segs.length; j++) {
+        var coords = gpxPoints(findAll(segs[j], 'trkpt'));
+        if (coords.length) features.push(makeFeature('line', coords, name, desc, defaultStyle()));
+      }
+    }
+
+    var rtes = findAll(root, 'rte');
+    for (var k = 0; k < rtes.length; k++) {
+      var rte = rtes[k];
+      var rcoords = gpxPoints(findAll(rte, 'rtept'));
+      if (rcoords.length) {
+        features.push(makeFeature('line', rcoords, stripHtml(childText(rte, 'name')),
+          stripHtml(childText(rte, 'desc')), defaultStyle()));
+      }
+    }
+
+    var wpts = findAll(root, 'wpt');
+    for (var w = 0; w < wpts.length; w++) {
+      var wpt = wpts[w];
+      var p = gpxPoint(wpt);
+      if (!p) continue;
+      features.push(makeFeature('point', [p], stripHtml(childText(wpt, 'name')),
+        stripHtml(childText(wpt, 'desc')), defaultStyle()));
+    }
+
+    return features;
+  }
+
+  /* ---------------- GeoJSON ---------------- */
+
+  /* 旧式的 crs 成员：只认 WGS-84，其余（投影坐标）直接拒绝，不做投影换算 */
+  var OK_CRS = [
+    'epsg:4326',
+    'crs84',
+    'urn:ogc:def:crs:ogc:1.3:crs84',
+    'urn:ogc:def:crs:ogc::crs84',
+    'urn:ogc:def:crs:epsg::4326'
+  ];
+
+  function checkGeoJsonCrs(obj) {
+    if (!obj || !obj.crs) return;
+    var name = '';
+    if (obj.crs.properties && obj.crs.properties.name) name = String(obj.crs.properties.name);
+    else if (obj.crs.name) name = String(obj.crs.name);
+    name = name.trim();
+    if (OK_CRS.indexOf(name.toLowerCase()) >= 0) return;
+    throw new Error('不支持的坐标系: ' + (name || '未知') + '（只支持 WGS-84 / EPSG:4326）');
+  }
+
+  /* properties 的白名单字段：取第一个有值的 */
+  function propertyText(props, keys) {
+    if (!props || typeof props !== 'object') return '';
+    for (var i = 0; i < keys.length; i++) {
+      var v = props[keys[i]];
+      if (v === undefined || v === null || typeof v === 'object') continue;
+      var s = stripHtml(String(v));
+      if (s) return s;
+    }
+    return '';
+  }
+
+  function pickColor(props, keys) {
+    for (var i = 0; i < keys.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(props, keys[i])) continue;
+      var c = parseCssColor(props[keys[i]]);
+      if (c) return c;
+    }
+    return null;
+  }
+
+  /* GeoJSON properties 里的样式：颜色要校验，不合法就退回默认 */
+  function geoJsonStyle(props) {
+    var st = defaultStyle();
+    if (!props || typeof props !== 'object') return st;
+    var alpha = null;
+    var c = pickColor(props, ['stroke', 'color', 'marker-color']);
+    if (c) {
+      st.color = c.color;
+      if (c.alpha) alpha = c.alpha;
+    }
+    var f = pickColor(props, ['fill']);
+    if (f) st.fill = f.color + (f.alpha || alpha || DEFAULT_FILL_ALPHA);
+    else if (alpha) st.fill = DEFAULT_FILL_RGB + alpha;
+    var w = Number(props['stroke-width']);
+    if (isFinite(w) && w > 0) st.width = w;
+    return st;
+  }
+
+  /* GeoJSON 坐标是 [lon, lat] -> 输出 [lat, lon] */
+  function geoJsonRing(ring) {
+    var out = [];
+    if (!ring || !ring.length) return out;
+    for (var i = 0; i < ring.length; i++) {
+      var c = ring[i];
+      if (!c || c.length < 2) continue;
+      var lon = Number(c[0]);
+      var lat = Number(c[1]);
+      if (isNaN(lon) || isNaN(lat)) continue;
+      out.push([lat, lon]);
+    }
+    return out;
+  }
+
+  function geoJsonPoint(coords) {
+    if (!coords || coords.length < 2) return null;
+    var lon = Number(coords[0]);
+    var lat = Number(coords[1]);
+    if (isNaN(lon) || isNaN(lat)) return null;
+    return [lat, lon];
+  }
+
+  function collectGeoJsonGeometry(geom, name, desc, style, out) {
+    if (!geom || typeof geom !== 'object') return;
+    var type = String(geom.type || '').toLowerCase();
+    var i, c, ring;
+    if (type === 'point') {
+      c = geoJsonPoint(geom.coordinates);
+      if (c) out.push(makeFeature('point', [c], name, desc, style));
+    } else if (type === 'multipoint') {
+      var pts = geom.coordinates || [];
+      for (i = 0; i < pts.length; i++) {
+        c = geoJsonPoint(pts[i]);
+        if (c) out.push(makeFeature('point', [c], name, desc, style));
+      }
+    } else if (type === 'linestring') {
+      ring = geoJsonRing(geom.coordinates);
+      if (ring.length) out.push(makeFeature('line', ring, name, desc, style));
+    } else if (type === 'multilinestring') {
+      var lines = geom.coordinates || [];
+      for (i = 0; i < lines.length; i++) {
+        ring = geoJsonRing(lines[i]);
+        if (ring.length) out.push(makeFeature('line', ring, name, desc, style));
+      }
+    } else if (type === 'polygon') {
+      /* 只取外环，内环（洞）暂时忽略 */
+      ring = geoJsonRing((geom.coordinates || [])[0]);
+      if (ring.length) out.push(makeFeature('polygon', ring, name, desc, style));
+    } else if (type === 'multipolygon') {
+      var polys = geom.coordinates || [];
+      for (i = 0; i < polys.length; i++) {
+        ring = geoJsonRing((polys[i] || [])[0]);
+        if (ring.length) out.push(makeFeature('polygon', ring, name, desc, style));
+      }
+    } else if (type === 'geometrycollection') {
+      var geoms = geom.geometries || [];
+      for (i = 0; i < geoms.length; i++) {
+        collectGeoJsonGeometry(geoms[i], name, desc, style, out);
+      }
+    }
+  }
+
+  function collectGeoJson(obj, out) {
+    if (!obj || typeof obj !== 'object') return;
+    var type = String(obj.type || '').toLowerCase();
+    var i;
+    if (type === 'featurecollection') {
+      var list = obj.features || [];
+      for (i = 0; i < list.length; i++) collectGeoJson(list[i], out);
+      return;
+    }
+    if (type === 'feature') {
+      var props = obj.properties || {};
+      var name = propertyText(props, NAME_KEYS);
+      var desc = propertyText(props, DESC_KEYS);
+      collectGeoJsonGeometry(obj.geometry, name, desc, geoJsonStyle(props), out);
+      return;
+    }
+    if (type === 'geometrycollection') {
+      var geoms = obj.geometries || [];
+      for (i = 0; i < geoms.length; i++) collectGeoJsonGeometry(geoms[i], '', '', defaultStyle(), out);
+      return;
+    }
+    /* 裸的几何对象 */
+    collectGeoJsonGeometry(obj, '', '', defaultStyle(), out);
+  }
+
+  function parseGeoJson(obj) {
+    if (typeof obj === 'string') {
+      try {
+        obj = JSON.parse(obj);
+      } catch (e) {
+        throw new Error('不是有效的 JSON');
+      }
+    }
+    if (!obj || typeof obj !== 'object') throw new Error('GeoJSON 内容为空');
+    checkGeoJsonCrs(obj);
+    var features = [];
+    collectGeoJson(obj, features);
+    return features;
+  }
+
+  /* ---------------- 分派 ---------------- */
+
+  /* 按小写扩展名分派；.json 也当 geojson */
+  function parse(text, filename) {
+    var name = filename === undefined || filename === null ? '' : String(filename);
+    var lower = name.toLowerCase();
+    var dot = lower.lastIndexOf('.');
+    var ext = dot >= 0 ? lower.slice(dot + 1) : '';
+    if (ext === 'kml') return { features: parseKml(text), format: 'kml' };
+    if (ext === 'gpx') return { features: parseGpx(text), format: 'gpx' };
+    if (ext === 'geojson' || ext === 'json') {
+      return { features: parseGeoJson(text), format: 'geojson' };
+    }
+    throw new Error('不支持的文件类型: ' + name);
+  }
+
   return {
     version: 1,
     localName: localName,
     parseXml: parseXml,
     findAll: findAll,
     findFirst: findFirst,
-    childText: childText
+    childText: childText,
+    parseKml: parseKml,
+    parseGpx: parseGpx,
+    parseGeoJson: parseGeoJson,
+    parse: parse
   };
 });

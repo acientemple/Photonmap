@@ -110,6 +110,206 @@ test('xml: 引号没闭合时不丢掉已解析出的内容', () => {
   assert.equal(Geo.findFirst(partial, 'b').text, 'hi');
 });
 
+test('kml: Point / LineString / Polygon', () => {
+  const kml = `<?xml version="1.0" encoding="UTF-8"?>
+    <kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+      <Placemark><name>点</name><Point><coordinates>120.5,30.5,0</coordinates></Point></Placemark>
+      <Placemark><LineString><coordinates>120.5,30.5,0 121.0,31.0,0</coordinates></LineString></Placemark>
+      <Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>120,30 121,30 121,31 120,30</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
+    </Document></kml>`;
+  const features = Geo.parseKml(kml);
+  assert.equal(features.length, 3);
+  assert.equal(features[0].type, 'point');
+  assert.deepEqual(features[0].coords, [[30.5, 120.5]]);
+  assert.equal(features[0].name, '点');
+  assert.equal(features[1].type, 'line');
+  assert.equal(features[1].coords.length, 2);
+  assert.equal(features[2].type, 'polygon');
+});
+
+test('kml: MultiGeometry 与嵌套 Folder、gx:Track', () => {
+  const kml = `<kml><Document><Folder><Placemark><MultiGeometry>
+      <Point><coordinates>1,2</coordinates></Point>
+      <LineString><coordinates>1,2 3,4</coordinates></LineString>
+    </MultiGeometry></Placemark></Folder>
+    <Placemark><gx:Track xmlns:gx="http://www.google.com/kml/ext/2.2">
+      <gx:coord>1 2</gx:coord><gx:coord>3 4</gx:coord></gx:Track></Placemark>
+    </Document></kml>`;
+  const features = Geo.parseKml(kml);
+  assert.equal(features.length, 3);
+  assert.ok(features.some((f) => f.type === 'line'));
+});
+
+test('kml: description 里的 HTML 被剥成纯文本', () => {
+  const kml = `<kml><Placemark><description><![CDATA[<script>alert(1)</script><b>粗体</b>]]></description>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.ok(!f.desc.includes('<script>'));
+  assert.ok(!f.desc.includes('<'));
+  assert.ok(f.desc.includes('粗体'));
+});
+
+test('kml: 非法样式颜色退回默认色', () => {
+  const kml = `<kml><Placemark><Style><LineStyle><color>not-a-color</color></LineStyle></Style>
+    <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#ff5533');
+});
+
+test('kml: aabbggrr 颜色转成 #rrggbb', () => {
+  const kml = `<kml><Placemark><Style><LineStyle><color>ff0000ff</color><width>5</width></LineStyle></Style>
+    <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.color, '#ff0000');
+  assert.equal(f.style.width, 5);
+});
+
+test('kml: name 里的 HTML 也被剥成纯文本', () => {
+  const kml = `<kml><Placemark><name><![CDATA[<img src=x onerror=1>地点]]></name>
+    <Point><coordinates>1,2</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.ok(!f.name.includes('<'));
+  assert.ok(f.name.includes('地点'));
+});
+
+test('kml: PolyStyle 的填充色与内环被忽略', () => {
+  const kml = `<kml><Placemark><Style><PolyStyle><color>ff00ff00</color><fillColor>ff0000ff</fillColor></PolyStyle></Style>
+    <Polygon><outerBoundaryIs><LinearRing><coordinates>1,2 3,4 5,6 1,2</coordinates></LinearRing></outerBoundaryIs>
+    <innerBoundaryIs><LinearRing><coordinates>1,2 1,3 2,3 1,2</coordinates></LinearRing></innerBoundaryIs></Polygon></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.type, 'polygon');
+  assert.equal(f.coords.length, 4);              // 只有外环
+  assert.equal(f.style.color, '#00ff00');         // aabbggrr -> rrggbb
+  assert.equal(f.style.fill, '#ff0000ff');        // 填充色带 alpha
+});
+
+test('kml: 单个点写成 "lon lat" 也能认出来', () => {
+  const kml = `<kml><Placemark><Point><coordinates>120.5 30.5</coordinates></Point></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.type, 'point');
+  assert.deepEqual(f.coords, [[30.5, 120.5]]);
+});
+
+test('kml: Track 与 gx:Track 同名时要素数量不串', () => {
+  // XML 解析器按本地名匹配结束标签，这里两种 Track 同时出现最容易串
+  const kml = `<kml><Document>
+    <Placemark><name>轨迹</name><gx:Track xmlns:gx="http://www.google.com/kml/ext/2.2">
+      <when>2020-01-01</when><gx:coord>1 2</gx:coord><gx:coord>3 4</gx:coord></gx:Track></Placemark>
+    <Placemark><name>空 Track</name><Track><when>2020-01-01</when></Track></Placemark>
+  </Document></kml>`;
+  const features = Geo.parseKml(kml);
+  assert.equal(features.length, 1);
+  assert.equal(features[0].type, 'line');
+  assert.deepEqual(features[0].coords, [[2, 1], [4, 3]]);
+});
+
+test('kml: 荒唐的线宽退回默认值', () => {
+  const kml = `<kml><Placemark><Style><LineStyle><color>ff0000ff</color><width>1e999</width></LineStyle></Style>
+    <LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark></kml>`;
+  const f = Geo.parseKml(kml)[0];
+  assert.equal(f.style.width, 3);
+});
+
+test('gpx: trk/trkseg、rte、wpt', () => {
+  const gpx = `<gpx><trk><trkseg><trkpt lat="30.5" lon="120.5"/><trkpt lat="31" lon="121"/></trkseg></trk>
+    <rte><rtept lat="1" lon="2"/></rte><wpt lat="3" lon="4"><name>点</name></wpt></gpx>`;
+  const features = Geo.parseGpx(gpx);
+  const lines = features.filter((f) => f.type === 'line');
+  const points = features.filter((f) => f.type === 'point');
+  assert.equal(lines.length, 2);
+  assert.equal(points.length, 1);
+  assert.equal(points[0].name, '点');
+  assert.deepEqual(points[0].coords, [[3, 4]]);
+});
+
+test('gpx: 多个 trkseg 拆成多条线', () => {
+  const gpx = `<gpx><trk><name>轨迹</name>
+    <trkseg><trkpt lat="1" lon="2"/></trkseg>
+    <trkseg><trkpt lat="3" lon="4"/><trkpt lat="5" lon="6"/></trkseg></trk></gpx>`;
+  const features = Geo.parseGpx(gpx);
+  assert.equal(features.length, 2);
+  assert.equal(features[0].name, '轨迹');
+  assert.deepEqual(features[1].coords, [[3, 4], [5, 6]]);
+});
+
+test('geojson: FeatureCollection / MultiPolygon / GeometryCollection', () => {
+  const gj = {
+    type: 'FeatureCollection',
+    features: [
+      { type: 'Feature', properties: { name: 'A' }, geometry: { type: 'Point', coordinates: [120.5, 30.5] } },
+      { type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: [[[[1, 2], [3, 4], [5, 6], [1, 2]]]] } },
+      { type: 'Feature', geometry: { type: 'GeometryCollection', geometries: [{ type: 'Point', coordinates: [7, 8] }] } }
+    ]
+  };
+  const features = Geo.parseGeoJson(gj);
+  assert.equal(features.length, 3);   // Point 一个 + MultiPolygon 一环一个 + GeometryCollection 摊平出一个点
+  assert.equal(features[0].name, 'A');
+  assert.equal(features[1].type, 'polygon');
+  assert.equal(features[2].type, 'point');
+});
+
+test('geojson: 非 4326 的 crs 被拒绝', () => {
+  assert.throws(() => Geo.parseGeoJson({ type: 'FeatureCollection', crs: { type: 'name', properties: { name: 'EPSG:3857' } }, features: [] }), /3857/);
+  // 没有 crs 成员时按 WGS-84 解释，不报错
+  assert.deepEqual(
+    Geo.parseGeoJson({ type: 'FeatureCollection', features: [] }),
+    []
+  );
+});
+
+test('geojson: MultiPoint / MultiLineString 摊平', () => {
+  const gj = {
+    type: 'FeatureCollection',
+    features: [
+      { type: 'Feature', geometry: { type: 'MultiPoint', coordinates: [[1, 2], [3, 4]] } },
+      { type: 'Feature', geometry: { type: 'MultiLineString', coordinates: [[[1, 2], [3, 4]], [[5, 6], [7, 8]]] } }
+    ]
+  };
+  const features = Geo.parseGeoJson(gj);
+  assert.equal(features.filter((f) => f.type === 'point').length, 2);
+  assert.equal(features.filter((f) => f.type === 'line').length, 2);
+  assert.deepEqual(features[0].coords, [[2, 1]]);   // [lon, lat] -> [lat, lon]
+});
+
+test('geojson: properties 只取白名单字段，颜色要校验', () => {
+  const gj = {
+    type: 'FeatureCollection',
+    features: [
+      { type: 'Feature', properties: { title: 'T', description: 'D', evil: '<script>x</script>', stroke: 'not-a-color' },
+        geometry: { type: 'LineString', coordinates: [[1, 2], [3, 4]] } }
+    ]
+  };
+  const f = Geo.parseGeoJson(gj)[0];
+  assert.equal(f.name, 'T');
+  assert.equal(f.desc, 'D');
+  assert.equal(f.style.color, '#ff5533');   // 非法颜色退回默认
+});
+
+test('geojson: 合法的颜色进 style', () => {
+  const gj = {
+    type: 'FeatureCollection',
+    features: [
+      { type: 'Feature', properties: { stroke: '#00ff00', fill: '#0000ff', 'stroke-width': 2 },
+        geometry: { type: 'Polygon', coordinates: [[[1, 2], [3, 4], [5, 6], [1, 2]]] } }
+    ]
+  };
+  const f = Geo.parseGeoJson(gj)[0];
+  assert.equal(f.style.color, '#00ff00');
+  assert.equal(f.style.fill, '#0000ff55');
+  assert.equal(f.style.width, 2);
+});
+
+test('parse: 按扩展名分派', () => {
+  assert.equal(Geo.parse('{"type":"Point","coordinates":[1,2]}', 'a.geojson').format, 'geojson');
+  assert.equal(Geo.parse('<kml></kml>', 'a.kml').format, 'kml');
+  assert.equal(Geo.parse('<gpx></gpx>', 'a.gpx').format, 'gpx');
+});
+
+test('parse: .json 也当 geojson，认不出的扩展名报错', () => {
+  assert.equal(Geo.parse('{"type":"Point","coordinates":[1,2]}', 'a.json').format, 'geojson');
+  assert.throws(() => Geo.parse('x', 'a.txt'), /不支持的文件类型/);
+});
+
 test('umd: 浏览器侧挂到 window.PhotoMap.Geo', () => {
   const src = fs.readFileSync(SOURCE_FILE, 'utf8');
   const sandbox = {};
