@@ -12,10 +12,20 @@ try {
     & $python -m pip install -q "pyinstaller>=6.22"
     if ($LASTEXITCODE -ne 0) { throw "安装 PyInstaller 失败" }
 
+    # 正在运行的 PhotonMap.exe 会锁住 dist\PhotonMap 里的 .pyd 等文件，
+    # PyInstaller 删旧产物时只会报一句「拒绝访问」，看不出是谁锁的
+    $running = Get-Process -Name PhotonMap -ErrorAction SilentlyContinue
+    if ($running) {
+        $ids = ($running | ForEach-Object { $_.Id }) -join ", "
+        throw "有 PhotonMap.exe 正在运行（PID $ids），请先关掉再打包：它锁着 dist\PhotonMap 里的文件"
+    }
+
     & $python -m PyInstaller --noconfirm --clean "packaging\photonmap.spec"
     if ($LASTEXITCODE -ne 0) { throw "打包失败" }
 
-    $exe = Join-Path $root "dist\PhotonMap.exe"
+    # 现在的产物是 onedir：dist\PhotonMap\PhotonMap.exe
+    # （根目录那个 dist\PhotonMap.exe 是旧的单文件版本，别拿它当结果）
+    $exe = Join-Path $root "dist\PhotonMap\PhotonMap.exe"
     if (-not (Test-Path $exe)) { throw "没有生成 $exe" }
 
     $mb = [math]::Round((Get-Item $exe).Length / 1MB, 1)
