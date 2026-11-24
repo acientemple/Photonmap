@@ -1,4 +1,4 @@
-"""前端单测的 pytest 包装：跑 node --test tests/js/。"""
+"""前端单测的 pytest 包装：跑 tests/js/ 下的 node 内置测试。"""
 
 import shutil
 import subprocess

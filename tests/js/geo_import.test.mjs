@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import Geo from '../../photonmap/templates/geo_import.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SOURCE_FILE = path.join(HERE, '..', '..', 'photonmap', 'templates', 'geo_import.js');
 
 test('xml: 元素、属性、文本', () => {
   const root = Geo.parseXml('<a x="1"><b>hello</b></a>');
@@ -77,4 +84,41 @@ test('xml: 未知实体原样保留', () => {
   const root = Geo.parseXml('<a t="&nbsp; &amp;">&unknown;</a>');
   assert.equal(root.attrs.t, '&nbsp; &');
   assert.equal(root.text, '&unknown;');
+});
+
+test('xml: 深层嵌套不爆调用栈', () => {
+  const depth = 20000;
+  const xml = '<n>'.repeat(depth) + 'x' + '</n>'.repeat(depth);
+  const root = Geo.parseXml(xml);
+  let found = null;
+  assert.doesNotThrow(() => {
+    found = Geo.findAll(root, 'n');
+  });
+  assert.equal(found.length, depth - 1);
+  assert.doesNotThrow(() => {
+    assert.ok(Geo.findFirst(root, 'n'));
+  });
+});
+
+test('xml: 引号没闭合时不丢掉已解析出的内容', () => {
+  const root = Geo.parseXml('<a b="c>');
+  assert.equal(root.name, 'a');
+  assert.equal(root.attrs.b, 'c');
+
+  const partial = Geo.parseXml('<a><b>hi</b><c d="e>');
+  assert.equal(partial.name, 'a');
+  assert.equal(Geo.findFirst(partial, 'b').text, 'hi');
+});
+
+test('umd: 浏览器侧挂到 window.PhotoMap.Geo', () => {
+  const src = fs.readFileSync(SOURCE_FILE, 'utf8');
+  const sandbox = {};
+  vm.createContext(sandbox);
+  // 浏览器里 window 就是全局对象
+  vm.runInContext('globalThis.window = globalThis;', sandbox);
+  // 沙箱里没有 document：源文件若在顶层碰 document 就会在这里抛错
+  vm.runInContext(src, sandbox);
+  assert.equal(typeof sandbox.PhotoMap.Geo.parseXml, 'function');
+  assert.equal(vm.runInContext('window === globalThis', sandbox), true);
+  assert.equal(sandbox.window.PhotoMap.Geo.parseXml('<a x="1"/>').attrs.x, '1');
 });

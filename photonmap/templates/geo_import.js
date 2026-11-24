@@ -1,5 +1,9 @@
 /* 地理信息文件导入：解析 KML/KMZ/GPX/GeoJSON 并画到地图上。
-   纯逻辑部分不碰 document，方便在 node 里单测。 */
+   纯逻辑部分不碰 document，方便在 node 里单测。
+
+   已知限制（最小解析器的有意取舍）：
+   - 裸 `<`（合法 XML 不允许）处理不一致：后面跟空白 → 该段（到下一个 `>` 为止）
+     被当成坏标签跳过；后面跟非空白 → 会造出一个假元素。KML/GPX 里不会出现裸 `<`。 */
 (function (root, factory) {
   'use strict';
   var api = factory();
@@ -180,7 +184,13 @@
       }
 
       var end = tagEnd(src, lt);
-      if (end < 0) break;
+      if (end < 0) {
+        /* 引号没闭合（文件被截断就是这个形状）：退一步用第一个 '>' 当标签结尾，
+           实在没有就把标签算到文件末尾。别在这里 break —— 那样会把已经解析出来的
+           内容一起丢掉，用户只看到「导入成功但一条要素都没有」。 */
+        end = src.indexOf('>', lt + 1);
+        if (end < 0) end = src.length;
+      }
       var body = src.slice(lt + 1, end);
       var selfClosing = /\/\s*$/.test(body);
       if (selfClosing) body = body.replace(/\/\s*$/, '');
@@ -204,37 +214,29 @@
     return root || makeNode('');
   }
 
-  /* 只在后代里找，不含 node 自身 */
+  /* 只在后代里找，不含 node 自身。
+     用显式栈迭代遍历（深嵌套的畸形文件不能靠递归，否则爆调用栈），
+     顺序与递归的前序遍历一致：先父后子、同层按文档顺序。 */
   function findAll(node, name) {
     var want = localName(name);
     var out = [];
-    (function walk(cur) {
-      if (!cur || !cur.children) return;
-      for (var i = 0; i < cur.children.length; i++) {
-        var child = cur.children[i];
-        if (child.local === want) out.push(child);
-        walk(child);
-      }
-    })(node);
+    if (!node || !node.children) return out;
+    var stack = [];
+    var i;
+    var kids = node.children;
+    for (i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    while (stack.length) {
+      var cur = stack.pop();
+      if (cur.local === want) out.push(cur);
+      var children = cur.children || [];
+      for (i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    }
     return out;
   }
 
   function findFirst(node, name) {
-    var want = localName(name);
-    var found = null;
-    (function walk(cur) {
-      if (found || !cur || !cur.children) return;
-      for (var i = 0; i < cur.children.length; i++) {
-        var child = cur.children[i];
-        if (child.local === want) {
-          found = child;
-          return;
-        }
-        walk(child);
-        if (found) return;
-      }
-    })(node);
-    return found;
+    var found = findAll(node, name);
+    return found.length ? found[0] : null;
   }
 
   /* 拼接匹配子节点的直接文本 */
