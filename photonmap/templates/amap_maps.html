@@ -97,11 +97,11 @@ const adapter = {
   container: document.getElementById('map'),
   getZoom: function () { return map.getZoom(); },
   toPixel: function (lat, lon) {
-    const pixel = map.lngLatToContainer([lon, lat]);
+    const pixel = map.lngLatToContainer(new AMap.LngLat(lat, lon));
     return { x: pixel.x, y: pixel.y };
   },
   fromPixel: function (x, y) {
-    const ll = map.containerToLngLat([x, y]);
+    const ll = map.containerToLngLat(new AMap.Pixel(x, y));
     return { lat: ll.lat, lon: ll.lng };
   },
   createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
