@@ -2,6 +2,7 @@ import base64
 import contextlib
 import io
 import json
+import logging
 import os
 import threading
 import time
@@ -376,6 +377,22 @@ def test_amap_js_page_has_controls_and_protocol(photo_dir, tmp_path):
         for msg in ("get-view", "goto", "edit-start", "edit-move", "edit-end",
                     "move-result", "thumb-ready", "open-photo"):
             assert msg in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_request_log_redacts_credentials(photo_dir, tmp_path, caplog):
+    """凭据在 iframe 的 URL 里带着，请求日志里必须脱敏。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with caplog.at_level(logging.DEBUG, logger="photonmap.server"):
+            urllib.request.urlopen(base + "/map/baidu?ak=SUPERSECRET")
+        assert "SUPERSECRET" not in caplog.text
+        assert "ak=***" in caplog.text
     finally:
         server.shutdown()
         server.server_close()

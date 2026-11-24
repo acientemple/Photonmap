@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -1350,7 +1351,7 @@ class LiveHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "key": key, "suggestions": suggestions})
 
     def log_message(self, fmt: str, *args) -> None:
-        log.debug("%s - %s", self.address_string(), fmt % args)
+        log.debug("%s - %s", self.address_string(), _redact_secrets(fmt % args))
 
     def _send_bytes(
         self,
@@ -1845,6 +1846,18 @@ def _ai_available() -> bool:
         return ai.available()[0]
     except Exception:  # pragma: no cover - 兜底
         return False
+
+
+# 凭据在 iframe 的 URL 里带着（页面上手填密钥的做法），请求日志里别原样记下来
+_CREDENTIAL_PARAMS = ("ak", "api_key", "amap_js_key", "amap_js_code")
+
+
+def _redact_secrets(text: str) -> str:
+    """把请求行里的密钥参数换成 ***（别把密钥写进日志）。"""
+    for name in _CREDENTIAL_PARAMS:
+        pattern = r'([?&]' + re.escape(name) + r'=)[^&\s"]*'
+        text = re.sub(pattern, lambda m: m.group(1) + '***', text)
+    return text
 
 
 def _option_names(spec: dict) -> list[str]:
