@@ -141,6 +141,16 @@ def test_html_export_copies_geo_import_js(photo_dir, tmp_path):
     assert (out / "files" / "geo_import.js").exists()
 
 
+def test_google_maps_export_has_geo_import_support(photo_dir, tmp_path):
+    """静态导出的 Google 页面同样能导入地理文件。"""
+    out = tmp_path / "google_out"
+    path = GoogleMapsExporter(api_key="TEST-KEY").export(_photos(photo_dir), out)
+    html = path.read_text(encoding="utf-8")
+    assert "Geo.mount(" in html
+    assert "createGeoPoint" in html
+    assert "geo_import.js" in html
+
+
 def test_baidu_export_uses_bd09(photo_dir, tmp_path):
     photos = _photos(photo_dir)
     out = tmp_path / "out"

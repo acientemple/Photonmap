@@ -43,6 +43,7 @@
 
 <script type="text/javascript" src="https://api.map.baidu.com/api?v=3.0&ak={{ options.ak }}"></script>
 <script src="{{ asset_prefix }}/photo_map.js"></script>
+<script src="{{ asset_prefix }}/geo_import.js"></script>
 <script>
 const LIVE = {{ options.live|tojson }};
 /* 发给父页面的目标 origin：静态导出走 file:// 时只能 '*' */
@@ -81,6 +82,26 @@ try {
 
 const list = document.getElementById('list');
 const lightbox = new PhotoMap.Lightbox(PHOTOS, { coordLabel: COORD_LABEL, mapLabel: COORD_LABEL });
+
+/* 导入的地理要素：记着才能整层显隐 */
+const geoHandles = [];
+
+/* 百度的图标只认图片 URL，SVG 不行 —— 用 canvas 画一个圆点转成 PNG */
+function geoDotIcon(color) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 12;
+  canvas.height = 12;
+  const ctx = canvas.getContext('2d');
+  ctx.beginPath();
+  ctx.arc(6, 6, 4, 0, Math.PI * 2);
+  ctx.fillStyle = color || '#ff5533';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  return new BMap.Icon(canvas.toDataURL('image/png'), new BMap.Size(12, 12),
+    { anchor: new BMap.Size(6, 6) });
+}
 
 /* 地图适配器：把三套地图各自的坐标/像素 API 抹平成同一套接口 */
 const adapter = {
@@ -179,8 +200,74 @@ const adapter = {
   onMove: function (cb) {
     map.addEventListener("moving", cb);
     return function () { map.removeEventListener("moving", cb); };
+  },
+  /* ---------------- 导入的地理内容 ---------------- */
+  createGeoPoint: function (lat, lon, style, onClick) {
+    const marker = new BMap.Marker(new BMap.Point(lon, lat), { icon: geoDotIcon(style.color) });
+    if (onClick) marker.addEventListener('click', onClick);
+    map.addOverlay(marker);
+    geoHandles.push(marker);
+    return marker;
+  },
+  createGeoLine: function (coords, style) {
+    const line = new BMap.Polyline(
+      coords.map(function (c) { return new BMap.Point(c[1], c[0]); }),
+      { strokeColor: style.color, strokeWeight: style.width, strokeOpacity: 0.9 }
+    );
+    map.addOverlay(line);
+    geoHandles.push(line);
+    return line;
+  },
+  createGeoArea: function (coords, style) {
+    const area = new BMap.Polygon(
+      coords.map(function (c) { return new BMap.Point(c[1], c[0]); }),
+      {
+        strokeColor: style.color,
+        strokeWeight: style.width,
+        fillColor: style.fill,
+        fillOpacity: 0.35
+      }
+    );
+    map.addOverlay(area);
+    geoHandles.push(area);
+    return area;
+  },
+  removeGeo: function (handle) {
+    map.removeOverlay(handle);
+    const index = geoHandles.indexOf(handle);
+    if (index >= 0) geoHandles.splice(index, 1);
+  },
+  fitBounds: function (minLat, minLon, maxLat, maxLon) {
+    map.setViewport(
+      [new BMap.Point(minLon, minLat), new BMap.Point(maxLon, maxLat)],
+      { margins: [40, 40, 40, 40] }
+    );
+  },
+  setGeoVisible: function (visible) {
+    geoHandles.forEach(function (handle) {
+      if (visible) handle.show();
+      else handle.hide();
+    });
   }
 };
+
+/* 导入地理文件：解析与绘制都在 geo_import.js 里 */
+const geo = PhotoMap.Geo.mount(map.getContainer(), adapter, {
+  convert: PhotoMap.coord.convert,
+  system: COORD_SYSTEM
+});
+
+/* 左上角那列工具：导入工具已经建好了，照片/视频开关与 3D 按钮并进去 */
+function mapTools() {
+  const host = map.getContainer();
+  let tools = host.querySelector('.pm-map-tools');
+  if (!tools) {
+    tools = document.createElement('div');
+    tools.className = 'pm-map-tools';
+    host.appendChild(tools);
+  }
+  return tools;
+}
 
 /* 3D 视角：百度的 v3.0 没有 setTilt（那是 JS API GL 的能力），
    所以这里先探测，探测不到就不显示按钮。 */
@@ -196,7 +283,7 @@ if (typeof map.setTilt === 'function') {
     tiltButton.classList.toggle('pm-tool-on', tiltOn);
     map.setTilt(tiltOn ? 45 : 0);
   });
-  map.getContainer().appendChild(tiltButton);
+  mapTools().appendChild(tiltButton);
 }
 
 /* 「照片」「视频」两个开关控制「是否参与地图」：关掉一类就从聚类输入里排除 */
@@ -212,20 +299,19 @@ hidePhotosButton.addEventListener('click', function () {
   hidePhotosButton.classList.toggle('pm-tool-on', !showPhotos);
   refreshClusters();
 });
-map.getContainer().appendChild(hidePhotosButton);
+mapTools().appendChild(hidePhotosButton);
 
 const hideVideosButton = document.createElement('button');
 hideVideosButton.type = 'button';
 hideVideosButton.className = 'pm-tool';
 hideVideosButton.textContent = '视频';
 hideVideosButton.title = '显示/隐藏地图上的视频（关闭后视频不参与聚类）';
-hideVideosButton.style.top = '118px';   // 排在「照片」按钮下面，不能叠在一起
 hideVideosButton.addEventListener('click', function () {
   showVideos = !showVideos;
   hideVideosButton.classList.toggle('pm-tool-on', !showVideos);
   refreshClusters();
 });
-map.getContainer().appendChild(hideVideosButton);
+mapTools().appendChild(hideVideosButton);
 
 let currentCluster = null;
 

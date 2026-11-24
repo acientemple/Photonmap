@@ -288,3 +288,21 @@ def test_leaflet_engine_page_has_geo_import_support(photo_dir, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_baidu_engine_page_has_geo_import_support(photo_dir, tmp_path):
+    """百度引擎也要能导入地理文件。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/map/baidu") as res:
+            page = res.read().decode("utf-8")
+        assert "Geo.mount(" in page
+        assert "createGeoPoint" in page
+        assert "createGeoLine" in page
+        assert "createGeoArea" in page
+    finally:
+        server.shutdown()
+        server.server_close()
