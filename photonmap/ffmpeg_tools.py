@@ -3,8 +3,9 @@
 拿不到 ffmpeg 时全部降级：`get_ffmpeg()` 返回 None，抽帧/转码直接返回 False，
 调用方保持原行为（照片功能不受影响）。
 
-找 ffmpeg 的顺序：imageio-ffmpeg 自带的二进制 → PATH 里的系统 ffmpeg。
-imageio-ffmpeg 是可选依赖（打包时也被排除），系统里装了 ffmpeg 同样能用。
+找 ffmpeg 的顺序：imageio-ffmpeg 包里自带的二进制 → 它自己的探测 → PATH 里的系统 ffmpeg。
+imageio-ffmpeg 是可选依赖，但**打包时会被一起打进去**（HEVC 的 livp 要靠它转码，
+二进制有 100MB，是 exe 变大的主因）；系统里装了 ffmpeg 同样能用。
 """
 
 from __future__ import annotations
@@ -28,6 +29,23 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _ffmpeg_path: str | None | bool = False
 
 
+def _find_bundled_ffmpeg(pkg_dir: Path) -> str | None:
+    """在 imageio-ffmpeg 包目录的 binaries/ 下找 ffmpeg。
+
+    打包出来的 exe 里二进制就在 `_internal/imageio_ffmpeg/binaries/`，
+    自己找比走 imageio-ffmpeg 的 importlib.resources 稳（冻结环境下
+    资源解析不一定能拿到磁盘上的文件）。
+    """
+    binaries = Path(pkg_dir) / "binaries"
+    if not binaries.is_dir():
+        return None
+    for pattern in ("ffmpeg*.exe", "ffmpeg*"):
+        for exe in sorted(binaries.glob(pattern)):
+            if exe.is_file():
+                return str(exe)
+    return None
+
+
 def get_ffmpeg() -> str | None:
     """返回 ffmpeg 可执行文件路径；不可用返回 None。结果进程内缓存。"""
     global _ffmpeg_path
@@ -37,12 +55,18 @@ def get_ffmpeg() -> str | None:
     try:
         import imageio_ffmpeg
 
-        candidate = imageio_ffmpeg.get_ffmpeg_exe()
+        candidate = _find_bundled_ffmpeg(Path(imageio_ffmpeg.__file__).parent)
     except Exception:  # 依赖缺失或平台不支持都算不可用
         candidate = None
     if not (candidate and Path(candidate).exists()):
-        # imageio-ffmpeg 没装或二进制缺失：退而找 PATH 里的系统 ffmpeg，
-        # 用户自己装了就用得上（打包出来的 exe 不带 ffmpeg，靠这条兜底）
+        try:
+            import imageio_ffmpeg
+
+            candidate = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            candidate = None
+    if not (candidate and Path(candidate).exists()):
+        # 都没有：退而找 PATH 里的系统 ffmpeg，用户自己装了就用得上
         found = shutil.which("ffmpeg")
         candidate = found if found and Path(found).exists() else None
     _ffmpeg_path = candidate or None

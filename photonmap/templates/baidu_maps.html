@@ -314,6 +314,8 @@ hideVideosButton.addEventListener('click', function () {
 mapTools().appendChild(hideVideosButton);
 
 let currentCluster = null;
+/* 打开胶卷时的缩放级别：「返回」回到它，不把地图缩小 */
+let stripZoomBefore = null;
 
 /* ---------------------------------------------------------------- 右键菜单
    只有 live 模式有写盘的通路：菜单画在 iframe 里，动作 postToParent 交给壳页面。 */
@@ -411,14 +413,15 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
     if (!currentCluster || !currentCluster.length) return;
     const pts = currentCluster.map(function (i) { return PHOTOS[i]; }).filter(Boolean);
     if (!pts.length) return;
+    /* 回到打开胶卷时的缩放级别，只挪位置不缩小 */
+    const zoom = stripZoomBefore === null ? map.getZoom() : stripZoomBefore;
     if (pts.length === 1) {
-      map.centerAndZoom(new BMap.Point(pts[0].lon, pts[0].lat), 17);
+      map.centerAndZoom(new BMap.Point(pts[0].lon, pts[0].lat), zoom);
       return;
     }
-    map.setViewport(
-      pts.map(function (p) { return new BMap.Point(p.lon, p.lat); }),
-      { margins: [40, 40, 40, 40] }
-    );
+    const lng = pts.reduce(function (a, p) { return a + p.lon / pts.length; }, 0);
+    const lat = pts.reduce(function (a, p) { return a + p.lat / pts.length; }, 0);
+    map.centerAndZoom(new BMap.Point(lng, lat), zoom);
   },
   /* 胶卷里改这个库的能力，只有 live 模式有写盘的通路 */
   canEdit: LIVE,
@@ -478,6 +481,7 @@ const clusterView = new PhotoMap.ClusterView(activePhotos, adapter, {
       .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
       .filter(function (i) { return i >= 0; });
     currentCluster = mapped;
+    stripZoomBefore = map.getZoom();
     strip.open(mapped);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条 */

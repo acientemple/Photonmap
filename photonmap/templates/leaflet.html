@@ -258,6 +258,8 @@ const geo = PhotoMap.Geo.mount(document.getElementById('map'), adapter, {
 });
 
 let currentCluster = null;
+/* 打开胶卷时的地图视图：「返回」要回到这里，而不是 fitBounds 把地图缩小 */
+let stripViewBefore = null;
 
 /* ---------------------------------------------------------------- 右键菜单
    只有 live 模式有写盘的通路：菜单画在 iframe 里（贴着鼠标，坐标天然准确），
@@ -359,13 +361,17 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
     if (!currentCluster || !currentCluster.length) return;
     const pts = currentCluster.map(function (i) { return PHOTOS[i]; }).filter(Boolean);
     if (!pts.length) return;
+    /* 回到打开胶卷时的缩放级别，只是把地图挪回这一簇的位置。
+       早先这里用 fitBounds，簇一散开就把地图缩到很小（看着像「最小化」）。 */
+    const zoom = stripViewBefore ? stripViewBefore.zoom : map.getZoom();
     if (pts.length === 1) {
-      map.setView([pts[0].lat, pts[0].lon], 17);
+      map.setView([pts[0].lat, pts[0].lon], zoom);
       return;
     }
-    map.fitBounds(
-      L.latLngBounds(pts.map(function (p) { return [p.lat, p.lon]; })).pad(0.2)
-    );
+    const center = pts.reduce(function (acc, p) {
+      return { lat: acc.lat + p.lat / pts.length, lon: acc.lon + p.lon / pts.length };
+    }, { lat: 0, lon: 0 });
+    map.setView([center.lat, center.lon], zoom);
   },
   /* 胶卷里改这个库的能力，只有 live 模式有写盘的通路 */
   canEdit: LIVE,
@@ -423,6 +429,7 @@ const clusterView = new PhotoMap.ClusterView(activePhotos, adapter, {
       .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
       .filter(function (i) { return i >= 0; });
     currentCluster = mapped;
+    stripViewBefore = { zoom: map.getZoom() };
     strip.open(mapped);
   },
   /* 单张照片的标记可以拖动改位置；松手先弹确认条，不直接写盘 */

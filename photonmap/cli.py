@@ -20,6 +20,7 @@ from .locate import read_sidecar, remove_sidecar, write_exif_gps, write_sidecar
 from .locations import load_locations, parse_location
 from .models import PhotoRecord
 from .scanner import scan_directory
+from .tiles import tiles_with_max_zoom
 
 log = logging.getLogger("photonmap")
 
@@ -151,12 +152,9 @@ def cmd_export(args) -> int:
 
 
 # 不带 --tile 时的默认底图
-DEFAULT_TILE = {
-    "name": "OpenStreetMap",
-    "url": "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-    "attribution": "&copy; OpenStreetMap contributors",
-    "coord_system": "wgs84",
-}
+# 默认底图：ArcGIS 卫星 + 街道（免密钥、WGS-84）。
+# 以前用 OSM 官方公共瓦片，但那套瓦片不许应用嵌入，会被 403 拦截。
+DEFAULT_TILES = tiles_with_max_zoom(18)
 
 
 def _split_system(url: str) -> tuple[str, str]:
@@ -201,9 +199,7 @@ def _build_tiles(args) -> list[dict]:
         )
 
     if not tiles:
-        default = dict(DEFAULT_TILE)
-        default["maxZoom"] = args.tile_max_zoom
-        tiles.append(default)
+        tiles.extend(tiles_with_max_zoom(args.tile_max_zoom))
     return tiles
 
 

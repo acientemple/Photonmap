@@ -281,6 +281,8 @@ function removeEditMarker() {
 }
 
 let currentCluster = null;
+/* 打开胶卷时的缩放级别：「返回」回到它，不把地图缩小 */
+let stripZoomBefore = null;
 
 const strip = new PhotoMap.Filmstrip(PHOTOS, {
   onPick: function (k, photoIndex, indices) {
@@ -294,12 +296,15 @@ const strip = new PhotoMap.Filmstrip(PHOTOS, {
     if (!currentCluster || !currentCluster.length) return;
     const pts = currentCluster.map(function (i) { return PHOTOS[i]; }).filter(Boolean);
     if (!pts.length) return;
+    /* 回到打开胶卷时的缩放级别，只挪位置不缩小 */
+    const zoom = stripZoomBefore === null ? map.getZoom() : stripZoomBefore;
     if (pts.length === 1) {
-      map.setZoomAndCenter(17, [pts[0].lon, pts[0].lat]);
+      map.setZoomAndCenter(zoom, [pts[0].lon, pts[0].lat]);
       return;
     }
-    const overlays = pts.map(function (p) { return new AMap.LngLat(p.lat, p.lon); });
-    map.setFitView(overlays, false, [60, 60, 60, 60]);
+    const lng = pts.reduce(function (a, p) { return a + p.lon / pts.length; }, 0);
+    const lat = pts.reduce(function (a, p) { return a + p.lat / pts.length; }, 0);
+    map.setZoomAndCenter(zoom, [lng, lat]);
   },
   canEdit: LIVE,
   onMoveSelected: LIVE ? function (indices) {
@@ -354,6 +359,7 @@ const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
       return;
     }
     currentCluster = group;
+    stripZoomBefore = map.getZoom();
     strip.open(group);
   },
   onDrag: LIVE ? function (photoIndex, point) {

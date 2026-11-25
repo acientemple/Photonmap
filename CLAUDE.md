@@ -72,7 +72,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `geocode.py` | 地址搜索（源跟随引擎） |
 | `ai.py` | 可选 AI 地名识别 |
 | `launcher.py` | tkinter 启动器 |
-| `templates/geo_import.js` | 地理文件导入（KML/KMZ/GPX/GeoJSON 解析 + 绘制） |
+| `tiles.py` | 默认底图（ArcGIS 卫星/街道，免密钥 WGS-84；不用 OSM 官方瓦片会被 403） |
 | `exporters/` / `templates/` | 见各自的 CLAUDE.md |
 
 ## 最常踩的坑（完整列表在 docs/architecture.md）

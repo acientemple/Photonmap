@@ -209,3 +209,46 @@ def test_trash_endpoints_require_session(photo_dir, tmp_path):
             with pytest.raises(urllib.error.HTTPError) as excinfo:
                 _post_json(base, path, {"session": "wrong", "id": "x"})
             assert excinfo.value.code == 409
+
+
+def test_trash_purge_all_endpoint(tmp_path):
+    """一键清空回收站。"""
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    write_gps_photo(photos / "a.jpg", 31.0, 121.0, datetime(2024, 5, 1, 10, 0, 0))
+    write_gps_photo(photos / "b.jpg", 31.1, 121.1, datetime(2024, 5, 1, 11, 0, 0))
+    server = build_server(photos, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        rows = _get_json(base, "/api/photos")["photos"]
+        keys = [row["key"] for row in rows]
+        _post_trash(base, server, keys)
+        assert len(_get_json(base, "/api/trash")["items"]) == 2
+
+        with _post_json(base, "/api/trash/purge-all", {"session": server.session}) as res:
+            body = json.loads(res.read().decode("utf-8"))
+        assert body["ok"] is True
+        assert body["deleted"] == 2
+        assert _get_json(base, "/api/trash")["items"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_trash_purge_all_requires_session(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    write_gps_photo(photos / "a.jpg", 31.0, 121.0, datetime(2024, 5, 1, 10, 0, 0))
+    server = build_server(photos, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/trash/purge-all", {})
+        assert excinfo.value.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()

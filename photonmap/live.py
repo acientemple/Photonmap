@@ -159,7 +159,8 @@ def _is_ip_literal(hostname: str) -> bool:
 
 ENGINES = {
     "leaflet": {
-        "label": "Leaflet",
+        # 用 WGS-84 原始坐标看照片的唯一引擎（高德 GCJ-02、百度 BD-09 都有偏移）
+        "label": "原始坐标",
         "template": "leaflet.html",
         "coord_system": "wgs84",
         "option": None,  # Leaflet 用自带的瓦片，不需要密钥
@@ -532,6 +533,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._handle_trash_action("restore")
             elif path == "/api/trash/purge":
                 self._handle_trash_action("purge")
+            elif path == "/api/trash/purge-all":
+                self._handle_trash_purge_all()
             elif path == "/api/ai/locate":
                 self._handle_ai_locate()
             elif path == "/api/bye":
@@ -1190,6 +1193,22 @@ class LiveHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             log.exception("回收站操作失败")
             self._send_error_json(500, f"操作失败：{exc}")
+
+    def _handle_trash_purge_all(self) -> None:
+        """清空回收站（不可恢复，一次性删掉所有）。"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+        deleted, failed = self.server.trash.purge_all()
+        print(
+            f"[{time.strftime('%H:%M:%S')}] 已清空回收站：{deleted} 张"
+            + (f"（{len(failed)} 张失败）" if failed else ""),
+            flush=True,
+        )
+        self._send_json({"ok": True, "deleted": deleted, "failed": failed})
 
     def _folders_payload(self) -> dict:
         """当前正在看的照片目录列表。"""

@@ -62,13 +62,20 @@
 
 | 引擎 | 底图 | 密钥 | 坐标基准 |
 |---|---|---|---|
-| Leaflet | `--tile` 瓦片（默认 OSM） | 不需要 | WGS-84 |
+| 原始坐标（id 仍是 `leaflet`） | ArcGIS 卫星/街道（默认）或 `--tile` 瓦片 | 不需要 | WGS-84 |
 | Google | 官方瓦片 `mt1.google.com/vt/lyrs=m\|s\|y` | 不需要 | 逐层不同（路网 GCJ-02 / 卫星·混合 WGS-84） |
 | 高德 | `webrd0*`（路网）/ `webst0*`（卫星·混合） | 不需要 | GCJ-02 |
 | 百度 | 百度 JS API | 要 AK | BD-09 |
 | 高德官方 | 高德 JS API 2.0（自带工具条/比例尺/路网卫星切换） | 要 key + 安全密钥 | GCJ-02 |
 
 - 壳页面默认高德（`PREFERRED_ENGINE='amap'`），`AMAP_TILES` 混合层排第一。
+- **默认底图不用 OSM 官方公共瓦片**：它们的瓦片使用政策不许应用嵌入，被识别出来直接
+  403「Access blocked」整屏黄黑图（早期「Leaflet」页签就是这么废的）。
+  改用 ArcGIS World Imagery / World Street Map（免密钥、WGS-84、国内可达，
+  见 `photonmap/tiles.py`）。**ArcGIS 的瓦片路径是 `{z}/{y}/{x}`**，与 OSM 的
+  `{z}/{x}/{y}` 相反，写反了会拿到错位置的瓦片。
+- 引擎标签「原始坐标」而不是「Leaflet」：这一页的价值是**零偏移看原始 WGS-84 坐标**
+  （高德是 GCJ-02、百度是 BD-09，都有几百米偏移）；渲染器仍是 Leaflet。
 - Google/高德都用 `leaflet.html` 渲染；切换底图必须按新基准重新取坐标并重建标记。
 - 高德「混合」= 卫星瓦片 + 透明路网叠加（`overlay` 字段）。
 - `--tile "名称=URL@gcj02"` 可带基准。

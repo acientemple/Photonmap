@@ -251,6 +251,11 @@
                                   border-radius: 4px; cursor: pointer; }
   #trash-list .trash-row button:hover:not(:disabled) { background: #262e37; }
   #trash-list .trash-row button.danger { border-color: #7a3b3b; color: #f0a0a0; }
+  #trash-head .danger { margin-left: 6px; padding: 2px 8px; font-size: 11px; font-family: inherit;
+                       background: #1d242b; color: #f0a0a0; border: 1px solid #7a3b3b;
+                       border-radius: 4px; cursor: pointer; }
+  #trash-head .danger:hover:not(:disabled) { background: #2a2326; }
+  #trash-head .danger:disabled { opacity: .5; cursor: not-allowed; }
 
   /* 定位确认浮层 */
   /* 定位浮层不再自带地图：直接在下面的主地图上拖动标记，这里只是底部工具栏 */
@@ -308,7 +313,9 @@
   <div id="geo-results"></div>
   <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前 -->
   <div id="settings" hidden>
-    <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span></div>
+    <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span>
+      <button type="button" id="trash-purge-all" class="danger" hidden>清空</button>
+    </div>
     <div id="trash-list" hidden></div>
 
     <label>百度地图 AK</label>
@@ -2668,10 +2675,48 @@ document.getElementById('import-ok').addEventListener('click', async function ()
 
 /* ---------------------------------------------------------------- 回收站 */
 
-document.getElementById('trash-head').addEventListener('click', async function () {
+document.getElementById('trash-head').addEventListener('click', async function (event) {
+  /* 点「清空」不要顺手把列表也展开了 */
+  if (event.target && event.target.id === 'trash-purge-all') return;
   const list = document.getElementById('trash-list');
   list.hidden = !list.hidden;
   if (!list.hidden) await renderTrash();
+});
+
+/* 一键清空回收站：不可恢复，所以要再确认一次 */
+document.getElementById('trash-purge-all').addEventListener('click', async function (event) {
+  event.stopPropagation();
+  const button = this;
+  let count = 0;
+  try {
+    const res = await fetch('/api/trash', { cache: 'no-store' });
+    count = ((await res.json()).items || []).length;
+  } catch (err) {
+    alert('读取回收站失败：' + err.message);
+    return;
+  }
+  if (!count) return;
+  if (!window.confirm('清空回收站里的 ' + count + ' 张照片？这一步不可恢复。')) return;
+  button.disabled = true;
+  try {
+    const res = await fetch('/api/trash/purge-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session: SESSION })
+    });
+    const body = await res.json().catch(function () { return {}; });
+    if (!res.ok || body.ok === false) throw new Error(body.error || ('HTTP ' + res.status));
+    if (body.failed && body.failed.length) {
+      alert('已删除 ' + body.deleted + ' 张，有 ' + body.failed.length + ' 张删不掉（可能正被其它程序占用），可以再试一次。');
+    }
+    version = -1;
+    await refreshNow();
+    await renderTrash();
+  } catch (err) {
+    alert('清空失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 /* 列表折叠时只更新计数（一次轻量 GET），展开时才渲染条目 */
@@ -2684,6 +2729,9 @@ async function renderTrash() {
     return;
   }
   document.getElementById('trash-count').textContent = String(items.length);
+  const purgeAll = document.getElementById('trash-purge-all');
+  purgeAll.hidden = items.length === 0;
+  purgeAll.textContent = items.length > 1 ? '清空（' + items.length + '）' : '清空';
   const list = document.getElementById('trash-list');
   if (list.hidden) return;
 

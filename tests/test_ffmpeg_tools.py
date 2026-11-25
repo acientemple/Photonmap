@@ -75,3 +75,24 @@ def test_transcode_h264_from_real_video(tmp_path):
 
 def test_extract_frame_false_for_missing_source(tmp_path):
     assert extract_frame(tmp_path / "missing.mp4", tmp_path / "x.jpg") is False
+
+
+def test_find_bundled_ffmpeg(tmp_path):
+    """打包出来的 exe 里 ffmpeg 在包目录的 binaries/ 下，要能找到。"""
+    from photonmap.ffmpeg_tools import _find_bundled_ffmpeg
+
+    pkg = tmp_path / "imageio_ffmpeg"
+    (pkg / "binaries").mkdir(parents=True)
+    exe = pkg / "binaries" / "ffmpeg-win-x86_64-v9.0.2.exe"
+    exe.write_bytes(b"stub")
+    assert _find_bundled_ffmpeg(pkg) == str(exe)
+
+
+def test_find_bundled_ffmpeg_missing(tmp_path):
+    """没有 binaries 目录或目录里没有 ffmpeg 时返回 None。"""
+    from photonmap.ffmpeg_tools import _find_bundled_ffmpeg
+
+    assert _find_bundled_ffmpeg(tmp_path / "nothing") is None
+    pkg = tmp_path / "imageio_ffmpeg"
+    (pkg / "binaries").mkdir(parents=True)
+    assert _find_bundled_ffmpeg(pkg) is None

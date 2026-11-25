@@ -54,7 +54,8 @@ class TrashStore:
     def __init__(self, workdir: Path):
         self._dir = Path(workdir) / TRASH_DIR_NAME
         self._index_file = self._dir / INDEX_NAME
-        self._lock = threading.Lock()
+        # 可重入：purge_all() 持锁后再调 purge()，普通 Lock 会自锁死
+        self._lock = threading.RLock()
         self._items: list[dict] | None = None
 
     @property
@@ -253,6 +254,26 @@ class TrashStore:
         except OSError as exc:
             log.warning("还原旁车文件到 %s 失败：%s", destination.name, exc)
             discard(temp)
+
+    def purge_all(self) -> tuple[int, list[str]]:
+        """清空回收站：彻底删除里面所有照片（不可恢复）。
+
+        返回 (删除成功数, 失败的文件名)。单个文件删不掉不影响其它，
+        失败的那些留在索引里，用户还能单独重试。
+        """
+        deleted = 0
+        failed: list[str] = []
+        with self._lock:
+            items = self._load_locked()
+            for entry in list(items):
+                item_id = entry.get("id")
+                if not item_id:
+                    continue
+                if self.purge(item_id):
+                    deleted += 1
+                else:
+                    failed.append(entry.get("name") or item_id)
+        return deleted, failed
 
     def purge(self, item_id: str) -> bool:
         """彻底删除回收站里的照片（不可恢复）。"""

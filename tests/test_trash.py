@@ -234,3 +234,18 @@ def test_concurrent_moves_do_not_lose_entries(tmp_path):
 
     assert len(store.list()) == 8
     assert len(list(store.directory.glob("*.jpg"))) == 8
+
+
+def test_purge_all_removes_everything(tmp_path):
+    store = TrashStore(tmp_path / "work")
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        store.move(_photo(tmp_path, name), "asset-" + name)
+    assert len(store.list()) == 3
+
+    deleted, failed = store.purge_all()
+    assert deleted == 3
+    assert failed == []
+    assert store.list() == []
+    # 索引文件本身留着（空索引），别的都得删干净
+    leftovers = [p.name for p in store.directory.iterdir() if p.name != "index.json"]
+    assert leftovers == []
