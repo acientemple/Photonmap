@@ -51,6 +51,18 @@ class YikeAuthError(YikeError):
     """Cookie 失效或没登录。"""
 
 
+class YikeDownloadError(YikeError):
+    """下载直链被拒（多半是直链过期，不是登录态问题）。
+
+    跟 ``YikeAuthError`` 分开是有意的：直链过期重新取一次直链就能救，
+    登录态失效重取多少次直链都没用。
+    """
+
+    def __init__(self, message: str, code: int = 0):
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass
 class YikeAlbum:
     """一个相册。"""
@@ -155,6 +167,9 @@ class YikeClient:
         self.bdstoken = bdstoken.strip()
         self.timeout = timeout
         self._opener = opener or _build_opener()
+        # 下载走另一个 opener：CDN 直链偶尔还会 302 换节点，
+        # 这种跳转要跟过去，不能像接口那样只取 Location。
+        self._download_opener = opener if opener is not None else urllib.request.build_opener()
 
     # ---------- 底层 ----------
 
@@ -296,7 +311,12 @@ class YikeClient:
     # ---------- 下载 ----------
 
     def file_download_url(self, fsid: int) -> str:
-        """根目录文件的下载直链。"""
+        """取一个文件的下载直链。
+
+        这个路由对相册里的文件同样有效（实测），返回的 dlink 自带签名
+        （bkt/sign/expires，约 8 小时有效），不用带 Cookie 就能直连
+        CDN 把原图下下来。
+        """
         payload = self._get_json(f"{FILE_API_V2}/download", {"fsid": fsid})
         dlink = str(payload.get("dlink") or "")
         if not dlink:
@@ -304,7 +324,11 @@ class YikeClient:
         return dlink
 
     def album_file_download_url(self, item: YikeFile) -> str:
-        """相册里文件的下载直链（接口直接 302 到 CDN）。"""
+        """相册里文件的下载直链（接口直接 302 到 CDN）。
+
+        实测这个接口对 HEAD 请求回 400，不太可靠；主流程用
+        ``file_download_url``，这里留着备用。
+        """
         return self._get_location(
             f"{ALBUM_API}/download",
             {
@@ -323,7 +347,7 @@ class YikeClient:
         destination.parent.mkdir(parents=True, exist_ok=True)
         temp = destination.with_name(destination.name + ".part")
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
+            with self._download_opener.open(request, timeout=self.timeout) as response:
                 with temp.open("wb") as handle:
                     shutil.copyfileobj(response, handle)
             temp.replace(destination)
@@ -346,12 +370,35 @@ class YikeClient:
         except urllib.error.HTTPError as exc:
             if exc.code == 403 and not with_cookie:
                 log.info("直链 403，带 Cookie 重试：%s", url)
-                return self._download(url, destination, True)
-            if exc.code in (401, 403):
-                raise YikeAuthError(
-                    f"下载被拒 {exc.code}（直链可能过期，或 Cookie 无效）：{url}"
+                try:
+                    return self._download(url, destination, True)
+                except urllib.error.HTTPError as retry_exc:
+                    exc = retry_exc
+            if exc.code == 401:
+                raise YikeAuthError(f"下载被拒 401（Cookie 无效）：{url}") from exc
+            if exc.code == 403:
+                raise YikeDownloadError(
+                    f"下载被拒 403（直链可能过期）：{url}", code=403
                 ) from exc
-            raise YikeError(f"下载失败 {exc.code}：{url}") from exc
+            raise YikeDownloadError(f"下载失败 {exc.code}：{url}", code=exc.code) from exc
+
+    def download_file(self, item: YikeFile, destination: Path, retries: int = 2) -> Path:
+        """按 fsid 下载一个文件：取直链 → 直连 CDN 下载。
+
+        直链是带签名的临时链接，放久了会 403（实测过一次）。这时重新
+        取一次直链再下就好——所以重试是「换直链」，不是「换请求头」。
+        """
+        last: YikeDownloadError | None = None
+        for attempt in range(1, max(1, retries) + 1):
+            dlink = self.file_download_url(item.fsid)
+            try:
+                return self.download_to(dlink, destination)
+            except YikeDownloadError as exc:
+                last = exc
+                if attempt >= retries:
+                    break
+                log.info("直链被拒（%s），重新取直链重试：%s", exc.code, item.name)
+        raise last if last is not None else YikeDownloadError("下载失败")
 
 
 @dataclass
@@ -448,8 +495,9 @@ def sync_album(
             continue
 
         try:
-            url = client.album_file_download_url(item)
-            client.download_to(url, target)
+            # 走 file/v2/download 取直链：相册的 302 路由实测对 HEAD 回 400，
+            # 而这个路由对相册文件照样有效，且直链免 Cookie 可直连 CDN。
+            client.download_file(item, target)
         except YikeError as exc:
             report.failed += 1
             report.errors.append(f"{item.name}: {exc}")

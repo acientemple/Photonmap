@@ -142,14 +142,42 @@ EXIF GPS。**只读**——不删、不移、不传。
 - 关键接口（都在 `https://photo.baidu.com/youai` 下）：
   - `album/v1/list` → 相册列表（`album_id` / `tid` / `title`）
   - `album/v1/listfile?album_id=` → 相册里的文件（`fsid` / `path` / `size` / `mtime` / `md5`）
-  - `album/v1/download?fsid=&album_id=&tid=&uk=` → **302 到 CDN 直链**（相册里的文件）
-  - `file/v2/download?fsid=` → 返回 `dlink`（根目录文件）
+  - `file/v2/download?fsid=` → 返回 `dlink`（**相册里的文件也走这个，实测有效**）
+  - `album/v1/download?fsid=&album_id=&tid=&uk=` → 302 到 CDN 直链（**实测对 HEAD 回 400，不可靠**）
 - 下载直链要带 `Referer: https://photo.baidu.com/` 和浏览器 UA，否则被拒。
+  直链自签（`bkt`/`sign`/`expires`，约 8 小时），**免 Cookie 也能直连 CDN 下原图**。
+- **直链会过期**：拿到 403 不是登录态的问题，是这条链接过期了。`download_file()`
+  的做法是「重新取一次直链再下」，而不是换个请求头重试（`YikeDownloadError` 和
+  `YikeAuthError` 分开就是为了这个区分）。
 - 一刻相册没有多级目录（相册就是一级目录），`path` 里那一层是云端自己的结构。
 - 断点续跑靠 `.photonmap-yike.json` 清单：记 `fsid → (size, mtime)`，云端没变就跳过。
 - **PNG / WebP 在传输中会丢掉创建时间**，云端的 `shoot_time` 字段能补上（清单里存了）。
+  实测这个字段跟本地 EXIF/文件名时间对得上（84 个样本里 83 个差 <2 分钟）。
 - 体检用 `exif_reader.read_exif`，跟 `scan` / `serve` 是同一套逻辑，所以结论就是
   「photonmap 眼里这些照片有没有位置」。
+
+### 实测：EXIF GPS 保留率
+
+真实相册抽 93 个文件下载后体检（80 张普通照片 + 10 个 livp + 3 个 mov）：
+
+| 格式 | 样本 | 带 GPS | 保留率 |
+|---|---|---|---|
+| `.jpg` | 69 | 62 | 89.9% |
+| `.jpeg` | 4 | 1 | 25.0% |
+| `.png` | 6 | 0 | 0% |
+| `.heic` | 1 | 1 | 100% |
+| `.livp` | 10 | 10 | 100% |
+| `.mov` | 3 | 2 | 66.7% |
+| 普通照片合计 | 80 | 64 | **80.0%** |
+| 总计 | 93 | 76 | **81.7%** |
+
+按命名形态细分更能说明问题：相机原图（`IMGxxxx`）**54/56 = 96%**，导出命名
+（`2020-01-01 123456.jpg`）8/13 = 62%，`.jpeg` 导出命名 1/4，`.png` 导出命名 **0/6**。
+
+**没有 GPS 的那些文件，EXIF 里本来就是空的**（Model/Software 都是 None，也没有
+GPSInfo）——是被导出或后期处理过的图（PNG 截图、Adobe Photos 处理过的 JPEG），
+不是云端把位置剥掉了。所以后面要给它们补位置，只能靠 `locate` 人工补录或用
+云端的「地点相册」，改读取逻辑没用。
 
 ## 打包（Windows 安装包）
 

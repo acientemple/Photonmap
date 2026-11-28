@@ -191,6 +191,21 @@ def test_album_file_download_url_follows_302():
     assert client.album_file_download_url(item) == "https://d.pcs.baidu.com/file/xyz.jpg"
 
 
+def test_file_download_url_uses_file_v2_route():
+    """实测：file/v2/download 对相册文件同样有效，且直链免 Cookie 可下载。"""
+    client, opener = make_client({
+        "/file/v2/download": json_response({
+            "errno": 0,
+            "dlink": "https://d.pcs.baidu.com/file/xyz.jpg?sign=abc",
+        }),
+    })
+
+    dlink = client.file_download_url(7)
+
+    assert dlink.startswith("https://d.pcs.baidu.com/file/xyz.jpg")
+    assert "/file/v2/download?fsid=7" in opener.requests[0]
+
+
 def test_download_to_writes_file(tmp_path):
     payload = b"\xff\xd8\xff\xe0 fake jpeg bytes"
     client, _ = make_client({"https://cdn.example/": FakeResponse(payload)})
@@ -222,7 +237,9 @@ def test_sync_album_downloads_then_skips(tmp_path):
 
     client, _ = make_client({
         "/album/v1/listfile": listfile,
-        "/album/v1/download": redirect("https://cdn.example/one.jpg"),
+        "/file/v2/download": json_response({
+            "errno": 0, "dlink": "https://cdn.example/one.jpg",
+        }),
         "https://cdn.example/": download,
     })
     album = yike.YikeAlbum(album_id="a1", tid=1, title="旅行")
@@ -257,16 +274,82 @@ def test_download_to_retries_with_cookie_on_403(tmp_path):
     assert target.read_bytes() == b"ok"
 
 
+def test_download_to_raises_download_error_when_403_persists(tmp_path):
+    """带 Cookie 也 403：这是直链过期，不是登录态问题，交给上层重取直链。"""
+    def download(request):
+        raise urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+
+    client, _ = make_client({"https://cdn.example/": download})
+    target = tmp_path / "a.jpg"
+
+    with pytest.raises(yike.YikeDownloadError) as excinfo:
+        client.download_to("https://cdn.example/a.jpg", target)
+
+    assert excinfo.value.code == 403
+    assert not target.exists()
+
+
+def test_download_file_refreshes_link_on_403(tmp_path):
+    """实测：直链会过期，403 之后重新取一次直链就能下下来。"""
+    calls = {"link": 0}
+
+    def dlink(request):
+        calls["link"] += 1
+        if calls["link"] == 1:
+            return json_response({"errno": 0, "dlink": "https://cdn.example/expired.jpg"})
+        return json_response({"errno": 0, "dlink": "https://cdn.example/fresh.jpg"})
+
+    def download(request):
+        if "expired.jpg" in request.full_url:
+            raise urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+        return FakeResponse(b"ok")
+
+    client, _ = make_client({
+        "/file/v2/download": dlink,
+        "https://cdn.example/": download,
+    })
+    item = yike.YikeFile(fsid=7, path="/x.jpg")
+    target = tmp_path / "x.jpg"
+
+    client.download_file(item, target)
+
+    assert calls["link"] == 2          # 换了一次直链
+    assert target.read_bytes() == b"ok"
+
+
+def test_download_file_gives_up_after_retries(tmp_path):
+    """一直 403：重试到头就抛错，不能无限刷直链。"""
+    calls = {"link": 0}
+
+    def dlink(request):
+        calls["link"] += 1
+        return json_response({"errno": 0, "dlink": "https://cdn.example/x.jpg"})
+
+    def download(request):
+        raise urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+
+    client, _ = make_client({
+        "/file/v2/download": dlink,
+        "https://cdn.example/": download,
+    })
+    item = yike.YikeFile(fsid=7, path="/x.jpg")
+
+    with pytest.raises(yike.YikeDownloadError):
+        client.download_file(item, tmp_path / "x.jpg")
+
+    assert calls["link"] == 2          # 默认重试两次
+
+
 def test_sync_album_records_failure_but_keeps_going(tmp_path):
     items = [
         {"fsid": 1, "path": "/p/one.jpg", "size": 5, "mtime": 7},
         {"fsid": 2, "path": "/p/two.jpg", "size": 5, "mtime": 8},
     ]
 
-    def album_download(request):
+    def dlink(request):
         # 直链里带上 fsid，才能分辨是哪个文件
         fsid = "one" if "fsid=1" in request.full_url else "two"
-        return redirect(f"https://cdn.example/{fsid}.jpg")
+        return json_response({"errno": 0, "dlink": f"https://cdn.example/{fsid}.jpg"})
 
     def download(request):
         if "one.jpg" in request.full_url:
@@ -275,7 +358,7 @@ def test_sync_album_records_failure_but_keeps_going(tmp_path):
 
     client, _ = make_client({
         "/album/v1/listfile": _album_files_route(items),
-        "/album/v1/download": album_download,
+        "/file/v2/download": dlink,
         "https://cdn.example/": download,
     })
     album = yike.YikeAlbum(album_id="a1", tid=1, title="旅行")

@@ -92,6 +92,10 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   5.1 会先找到 PS7 的 `Microsoft.PowerShell.Security` 而加载失败，`Get-Acl` 直接失效。
 - 一刻相册接口靠**网页登录态**（Cookie + bdstoken），没有正式开放平台；下载直链要带
   `Referer: https://photo.baidu.com/`，`bdstoken` 能用 Cookie 自动换。
+- 一刻相册取直链走 `file/v2/download`（相册文件也有效），**别用 `album/v1/download`**
+  （对 HEAD 回 400）。直链约 8 小时有效，**403 是链接过期不是没登录** → 重新取直链再下。
+- 一刻相册拉下来的图里，**相机原图 96% 保留 EXIF GPS，导出/后期处理过的 PNG、JPEG 保留率
+  0%~25%**（那些图本来就没 EXIF，不是云端剥掉的）。
 
 ## 测试
 
