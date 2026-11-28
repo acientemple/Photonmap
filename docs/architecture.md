@@ -126,10 +126,30 @@
 
 ## CLI
 
-- 子命令：`scan` / `export` / `serve` / `locate`。
+- 子命令：`scan` / `export` / `serve` / `locate` / `yike`。
 - 密钥走环境变量：`GOOGLE_MAPS_API_KEY`、`BAIDU_MAP_AK`。
 - `--location` / `--locations` 兜底坐标；`locate` 支持 `--apply-candidates/--set/--clear/--embed-sidecars`。
 - 退出码：0 成功、1 没有带 GPS 的照片、2 路径不存在。
+
+## 云相册（一刻相册）
+
+`photonmap/cloud/yike.py`：把百度一刻相册里的原图拉到本地目录，拉完顺手体检
+EXIF GPS。**只读**——不删、不移、不传。
+
+- 一刻相册没有面向第三方的正式开放平台，用的是它网页版自己的接口，鉴权靠
+  **浏览器登录态**（Cookie）。`bdstoken` 可以用 Cookie 去百度网盘自动换。
+  接口形态照着 AList 的 `baidu_photo` 驱动写（它也用 Cookie）。
+- 关键接口（都在 `https://photo.baidu.com/youai` 下）：
+  - `album/v1/list` → 相册列表（`album_id` / `tid` / `title`）
+  - `album/v1/listfile?album_id=` → 相册里的文件（`fsid` / `path` / `size` / `mtime` / `md5`）
+  - `album/v1/download?fsid=&album_id=&tid=&uk=` → **302 到 CDN 直链**（相册里的文件）
+  - `file/v2/download?fsid=` → 返回 `dlink`（根目录文件）
+- 下载直链要带 `Referer: https://photo.baidu.com/` 和浏览器 UA，否则被拒。
+- 一刻相册没有多级目录（相册就是一级目录），`path` 里那一层是云端自己的结构。
+- 断点续跑靠 `.photonmap-yike.json` 清单：记 `fsid → (size, mtime)`，云端没变就跳过。
+- **PNG / WebP 在传输中会丢掉创建时间**，云端的 `shoot_time` 字段能补上（清单里存了）。
+- 体检用 `exif_reader.read_exif`，跟 `scan` / `serve` 是同一套逻辑，所以结论就是
+  「photonmap 眼里这些照片有没有位置」。
 
 ## 打包（Windows 安装包）
 

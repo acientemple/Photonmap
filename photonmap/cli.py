@@ -458,6 +458,96 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def _read_cookie(args) -> str:
+    """拿一刻相册的 Cookie。
+
+    优先级：--cookie-file > --cookie > 环境变量 YIKE_COOKIE_FILE > YIKE_COOKIE。
+    """
+    if getattr(args, "cookie_file", None):
+        path = Path(args.cookie_file)
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"读不了 Cookie 文件 {path}：{exc}") from exc
+    if getattr(args, "cookie", None):
+        return args.cookie.strip()
+    env_file = os.environ.get("YIKE_COOKIE_FILE")
+    if env_file:
+        try:
+            return Path(env_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"读不了 Cookie 文件 {env_file}：{exc}") from exc
+    env_cookie = os.environ.get("YIKE_COOKIE")
+    if env_cookie:
+        return env_cookie.strip()
+    raise ValueError(
+        "没给 Cookie。取法：① 浏览器登录 https://photo.baidu.com "
+        "② F12 → Network → 刷新页面 → 点任意一个请求 → Request Headers → "
+        "复制整串 Cookie（要含 BDUSS）③ 存成文本文件，用 --cookie-file 指向它"
+        "（别把 Cookie 直接写在命令行里，会进命令历史）"
+    )
+
+
+def cmd_yike(args) -> int:
+    """从一刻相册拉一个相册到本地目录，并体检 EXIF GPS。"""
+    from .cloud import yike
+
+    cookie = _read_cookie(args)
+    client = yike.YikeClient(cookie, bdstoken=args.bdstoken or "")
+
+    if args.list_albums:
+        albums = client.list_albums()
+        if not albums:
+            print("一个相册都没有")
+            return 1
+        print(f"共 {len(albums)} 个相册：")
+        for album in albums:
+            print(f"  {album.album_id}  {album.title}（{album.file_count} 张）")
+        return 0
+
+    if not args.album:
+        print("错误: 要么用 --list-albums 看相册，要么用 --album 指定相册", file=sys.stderr)
+        return 2
+    if not args.output:
+        print("错误: --album 拉取时必须给 -o/--output 输出目录", file=sys.stderr)
+        return 2
+
+    album = yike.resolve_album(client, args.album)
+    print(f"相册「{album.title}」（{album.album_id}）")
+
+    def progress(done: int, total: int, path, action: str) -> None:
+        if action == "download":
+            print(f"  [{done}/{total}] 下载 {path.name}")
+
+    report = yike.sync_album(
+        client,
+        album,
+        Path(args.output),
+        limit=args.limit,
+        skip_existing=not args.force,
+        progress=progress,
+    )
+    print(report.summary())
+    for message in report.errors[:10]:
+        print(f"  失败：{message}", file=sys.stderr)
+    if report.errors:
+        print(f"  （另有 {len(report.errors) - 10} 条失败没显示）", file=sys.stderr)
+
+    if args.no_verify:
+        return 0
+
+    exif = yike.verify_exif(Path(args.output), limit=args.verify_limit)
+    print(f"EXIF 体检：{exif.summary()}")
+    for name, lat, lon in exif.samples:
+        print(f"  {name:<32} {lat:10.6f}, {lon:11.6f}")
+    if exif.total and exif.with_gps == 0:
+        print(
+            "提示：这些照片没有 GPS。可以试试云端的「地点相册」，"
+            "或者用 locate 子命令人工补录位置。"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photonmap",
@@ -623,6 +713,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_locate.add_argument("--no-recursive", action="store_true", help="不递归子目录")
     p_locate.set_defaults(func=cmd_locate)
+
+    p_yike = sub.add_parser(
+        "yike", help="从一刻相册（百度网盘云相册）拉相册到本地，并体检 EXIF GPS"
+    )
+    p_yike.add_argument(
+        "--cookie", default=None, help="浏览器登录 photo.baidu.com 后的整串 Cookie"
+    )
+    p_yike.add_argument(
+        "--cookie-file", default=None, help="存放 Cookie 的文本文件（推荐，别把 Cookie 写进命令历史）"
+    )
+    p_yike.add_argument("--bdstoken", default=None, help="不给就用 Cookie 自动换一个")
+    p_yike.add_argument("--list-albums", action="store_true", help="只列出所有相册")
+    p_yike.add_argument("--album", default=None, help="相册 id 或标题")
+    p_yike.add_argument("-o", "--output", default=None, help="下载到哪个目录")
+    p_yike.add_argument("--limit", type=int, default=0, help="最多拉几个文件（先小试就用它）")
+    p_yike.add_argument("--force", action="store_true", help="忽略清单，重新下载")
+    p_yike.add_argument("--no-verify", action="store_true", help="拉完不做 EXIF 体检")
+    p_yike.add_argument(
+        "--verify-limit", type=int, default=0, help="体检时最多检查几个文件（默认全查）"
+    )
+    p_yike.set_defaults(func=cmd_yike)
     return parser
 
 

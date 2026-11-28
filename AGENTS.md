@@ -8,7 +8,8 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - Install deps: `.venv/Scripts/python.exe -m pip install -e ".[dev]"`（Linux/macOS 用 `.venv/bin/python`）
 - 可选依赖：`".[ai]"`（AI 猜地名）、`".[video]"`（自带 ffmpeg）、`".[build]"`（PyInstaller 打包）
 - Start dev: `.venv/Scripts/python.exe -m photonmap.cli serve <照片目录> --port 8765`
-- CLI: `... -m photonmap.cli {scan,export,locate,serve}`；GUI 启动器 `... -m photonmap.launcher`
+- CLI: `... -m photonmap.cli {scan,export,locate,serve,yike}`；GUI 启动器 `... -m photonmap.launcher`
+- 云相册（一刻相册）：`... -m photonmap.cli yike --list-albums --cookie-file cookie.txt`
 - Build: `.\build_exe.ps1` → `dist/PhotonMap/`（onedir，含 ffmpeg）
 - Test: `.venv/Scripts/python.exe -m pytest -q`
 - JS 测试: `node --test tests/js/geo_import.test.mjs`
@@ -19,6 +20,7 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - `photonmap/` — 核心包（scanner / exif_reader / coords / locate / live / server）
 - `photonmap/exporters/` — KML、GeoJSON、Leaflet/Google/百度/高德 HTML 导出器
 - `photonmap/templates/` — 前端页面与 `photo_map.js`（与 Python 无关的静态资源）
+- `photonmap/cloud/` — 网络相册接入（`yike.py`：一刻相册只读客户端）
 - `tests/` — pytest；`tests/js/` 另跑 node --test
 - `packaging/` — PyInstaller spec、Inno Setup 安装包脚本（`create_master_setup.py` 管安装包私有目录的 ACL）
 - `docs/architecture.md` — 架构与踩坑记录（比本文件详细，按需读对应章节）

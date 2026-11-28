@@ -40,6 +40,10 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 # 启动器（双击版）与打包
 .venv/Scripts/python.exe -m photonmap.launcher [照片目录]
 .\build_exe.ps1        # 产出 dist/PhotonMap/（onedir，无控制台、不含 AI 依赖；含 ffmpeg，HEVC 动图要靠它转码）
+
+# 云相册（一刻相册）：拉相册到本地，顺带体检 EXIF GPS
+.venv/Scripts/python.exe -m photonmap.cli yike --list-albums --cookie-file cookie.txt
+.venv/Scripts/python.exe -m photonmap.cli yike --album <相册id或标题> -o out --limit 20 --cookie-file cookie.txt
 ```
 
 **没有 lint / format 配置，也没有 CI。不要臆造 `ruff` / `black` 命令。**
@@ -73,6 +77,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `ai.py` | 可选 AI 地名识别 |
 | `launcher.py` | tkinter 启动器 |
 | `tiles.py` | 默认底图（ArcGIS 卫星/街道，免密钥 WGS-84；不用 OSM 官方瓦片会被 403） |
+| `cloud/yike.py` | 一刻相册（百度网盘云相册）只读客户端：列相册、拉原图到本地、EXIF GPS 体检 |
 | `exporters/` / `templates/` | 见各自的 CLAUDE.md |
 
 ## 最常踩的坑（完整列表在 docs/architecture.md）
@@ -85,6 +90,8 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - 视频转码判断：非 H.264 / 分辨率 >1080p / PCM 音频 → 都走转码。
 - 打包脚本调 PowerShell 要**自己指定 `PSModulePath`**：继承机器环境变量时，
   5.1 会先找到 PS7 的 `Microsoft.PowerShell.Security` 而加载失败，`Get-Acl` 直接失效。
+- 一刻相册接口靠**网页登录态**（Cookie + bdstoken），没有正式开放平台；下载直链要带
+  `Referer: https://photo.baidu.com/`，`bdstoken` 能用 Cookie 自动换。
 
 ## 测试
 
