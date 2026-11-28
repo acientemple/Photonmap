@@ -157,6 +157,10 @@ EXIF GPS。**只读**——不删、不移、不传。
 - **直链会过期**：拿到 403 不是登录态的问题，是这条链接过期了。`download_file()`
   的做法是「重新取一次直链再下」，而不是换个请求头重试（`YikeDownloadError` 和
   `YikeAuthError` 分开就是为了这个区分）。
+- **CDN 中途断流会静默下出半个文件**：`shutil.copyfileobj` 读到 EOF 就结束，不报错，
+  文件却缺一截（实测 5.1MB 的文件只下了 3.6MB，EXIF 还在、GPS 判定没错，所以很难发现）。
+  现在 `_download()` 会拿云端给的 `size` 对一下，**对不上就删掉重试**，不完整的文件
+  绝不落地。
 - 一刻相册没有多级目录（相册就是一级目录），`path` 里那一层是云端自己的结构。
 - 断点续跑靠 `.photonmap-yike.json` 清单：记 `fsid → (size, mtime)`，云端没变就跳过。
 - **PNG / WebP 在传输中会丢掉创建时间**，云端的 `shoot_time` 字段能补上（清单里存了）。
@@ -220,6 +224,23 @@ GPSInfo）——是被导出或后期处理过的图（PNG 截图、Adobe Photos
 
 结论：**「云相册原图直接当本地照片目录用」这条路是通的**——相机原图 96% 保留位置，
 拿到手就能喂给 `scan` / `serve` / `export`。
+
+### 实测：纯 Python 路径（带真实 Cookie）
+
+整条链路都用项目自己的 `photonmap.cloud.yike` 走了一遍，没有浏览器帮忙：
+
+- `list_albums` / `list_album_files` / `file/v2/download` → 真实接口正常返回。
+- `photonmap.cli yike --album 网盘导入 -o <目录> --limit 30` → **30/30 下载成功，
+  0 失败，164.1 MB**，CLI 自带的体检输出「21 个带 GPS（70.0%）」（这批是 livp/mov
+  为主，格式构成不同）。
+- 分层抽样 70 个文件（jpg 30 / jpeg 12 / png 12 / heic 8 / livp 8）→ **70/70 下载
+  成功，0 失败**，按格式：heic 100%、livp 100%、jpeg 25%、png 0%、jpg 26.7%
+  （这批 jpg 全是导出命名的，没有相机原图，所以比全相册数字低）。
+- **md5 逐字节校验**：CLI 那 30 个 + 分层样本那 70 个，共 100 个文件，本地 md5 与
+  云端 `listfile` 给的 md5 **全部一致** → Python 路径下到的就是原图本身，
+  上面那张保留率表对 Python 路径同样成立。
+- 和最早那批（浏览器取 dlink）下载的文件逐个对比：同名文件的 GPS 判定与坐标
+  **完全一致**。
 
 ## 打包（Windows 安装包）
 

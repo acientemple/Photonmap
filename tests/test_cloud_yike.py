@@ -396,6 +396,53 @@ def test_download_file_gives_up_after_retries(tmp_path):
     assert calls["link"] == 2          # 默认重试两次
 
 
+def test_download_rejects_truncated_file(monkeypatch, tmp_path):
+    """CDN 中途断流会静默下出半个文件：按云端给的 size 对一下，不对就重试。"""
+    monkeypatch.setattr(yike, "NET_BACKOFF", (0,))
+    payload = b"12345"
+
+    def download(request):
+        # 只给一半就收尾，模拟断流
+        return FakeResponse(payload[:2])
+
+    client, _ = make_client({"https://cdn.example/": download})
+    target = tmp_path / "a.jpg"
+
+    with pytest.raises(yike.YikeDownloadError):
+        client.download_to("https://cdn.example/a.jpg", target, expected_size=len(payload))
+
+    assert not target.exists()        # 不完整的文件不能落地
+    assert not target.with_name("a.jpg.part").exists()
+
+
+def test_download_file_retries_when_size_mismatch(monkeypatch, tmp_path):
+    """下到一半的文件要重下，不能就这么留在库里。"""
+    monkeypatch.setattr(yike, "NET_BACKOFF", (0,))
+    calls = {"dl": 0, "link": 0}
+
+    def dlink(request):
+        calls["link"] += 1
+        return json_response({"errno": 0, "dlink": "https://cdn.example/x.jpg"})
+
+    def download(request):
+        calls["dl"] += 1
+        if calls["dl"] == 1:
+            return FakeResponse(b"12")      # 第一次只给一半
+        return FakeResponse(b"12345")        # 第二次给全
+
+    client, _ = make_client({
+        "/file/v2/download": dlink,
+        "https://cdn.example/": download,
+    })
+    item = yike.YikeFile(fsid=7, path="/x.jpg", size=5)
+    target = tmp_path / "x.jpg"
+
+    client.download_file(item, target)
+
+    assert calls["dl"] == 2
+    assert target.read_bytes() == b"12345"
+
+
 def test_sync_album_records_failure_but_keeps_going(tmp_path):
     items = [
         {"fsid": 1, "path": "/p/one.jpg", "size": 5, "mtime": 7},

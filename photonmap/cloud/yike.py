@@ -494,7 +494,9 @@ class YikeClient:
             },
         )
 
-    def _download(self, url: str, destination: Path, with_cookie: bool) -> Path:
+    def _download(
+        self, url: str, destination: Path, with_cookie: bool, expected_size: int = 0
+    ) -> Path:
         headers = {"User-Agent": USER_AGENT, "Referer": REFERER}
         if with_cookie:
             headers["Cookie"] = self.cookie
@@ -506,6 +508,12 @@ class YikeClient:
                 with self._download_opener.open(request, timeout=self.timeout) as response:
                     with temp.open("wb") as handle:
                         shutil.copyfileobj(response, handle)
+                # CDN 中途断流时 copyfileobj 会静默收尾，下出一个缺尾巴的文件。
+                # 云端给了 size，对一下再落地，不对就重试。
+                got = temp.stat().st_size
+                if expected_size and got != expected_size:
+                    temp.unlink(missing_ok=True)
+                    raise urllib.error.URLError(f"下载不完整：{got}/{expected_size} 字节")
                 temp.replace(destination)
                 return destination
             except urllib.error.HTTPError:
@@ -514,29 +522,41 @@ class YikeClient:
             except urllib.error.URLError as exc:
                 temp.unlink(missing_ok=True)
                 if attempt >= NET_RETRY:
-                    raise YikeError(f"下载中断：{exc.reason}") from exc
+                    raise
                 delay = NET_BACKOFF[min(attempt - 1, len(NET_BACKOFF) - 1)]
                 log.warning(
                     "下载中断（%s），%.0f 秒后重试：%s", exc.reason, delay, url
                 )
                 time.sleep(delay)
-        raise YikeError("下载失败")
+        raise urllib.error.URLError("下载失败")
 
-    def download_to(self, url: str, destination: Path, with_cookie: bool = False) -> Path:
+    def download_to(
+        self,
+        url: str,
+        destination: Path,
+        with_cookie: bool = False,
+        expected_size: int = 0,
+    ) -> Path:
         """下载一个直链到本地文件（先写 .part 再改名）。
 
         CDN 直链一般不用带 Cookie；但直链有时仍指向 photo.baidu.com，
         403 就带着 Cookie 再试一次。
+
+        ``expected_size`` 是云端给的文件大小，给了就校验完整性。
         """
         try:
-            return self._download(url, destination, with_cookie)
+            return self._download(url, destination, with_cookie, expected_size)
         except urllib.error.HTTPError as exc:
             if exc.code == 403 and not with_cookie:
                 log.info("直链 403，带 Cookie 重试：%s", url)
                 try:
-                    return self._download(url, destination, True)
+                    return self._download(url, destination, True, expected_size)
                 except urllib.error.HTTPError as retry_exc:
                     exc = retry_exc
+                except urllib.error.URLError as retry_exc:
+                    raise YikeDownloadError(
+                        f"下载中断：{retry_exc.reason}"
+                    ) from retry_exc
             if exc.code == 401:
                 raise YikeAuthError(f"下载被拒 401（Cookie 无效）：{url}") from exc
             if exc.code == 403:
@@ -544,6 +564,9 @@ class YikeClient:
                     f"下载被拒 403（直链可能过期）：{url}", code=403
                 ) from exc
             raise YikeDownloadError(f"下载失败 {exc.code}：{url}", code=exc.code) from exc
+        except urllib.error.URLError as exc:
+            # 网络断了或者文件没下全：换个直链再来一次
+            raise YikeDownloadError(f"下载中断：{exc.reason}") from exc
 
     def download_file(self, item: YikeFile, destination: Path, retries: int = 2) -> Path:
         """按 fsid 下载一个文件：取直链 → 直连 CDN 下载。
@@ -555,7 +578,7 @@ class YikeClient:
         for attempt in range(1, max(1, retries) + 1):
             dlink = self.file_download_url(item.fsid)
             try:
-                return self.download_to(dlink, destination)
+                return self.download_to(dlink, destination, expected_size=item.size)
             except YikeDownloadError as exc:
                 last = exc
                 if attempt >= retries:
