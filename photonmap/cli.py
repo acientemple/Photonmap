@@ -718,10 +718,15 @@ def build_parser() -> argparse.ArgumentParser:
         "yike", help="从一刻相册（百度网盘云相册）拉相册到本地，并体检 EXIF GPS"
     )
     p_yike.add_argument(
-        "--cookie", default=None, help="浏览器登录 photo.baidu.com 后的整串 Cookie"
+        "--cookie",
+        default=None,
+        help="浏览器登录 photo.baidu.com 后的整串 Cookie（也可用环境变量 YIKE_COOKIE）",
     )
     p_yike.add_argument(
-        "--cookie-file", default=None, help="存放 Cookie 的文本文件（推荐，别把 Cookie 写进命令历史）"
+        "--cookie-file",
+        default=None,
+        help="存放 Cookie 的文本文件（推荐，别把 Cookie 写进命令历史；"
+        "也可用环境变量 YIKE_COOKIE_FILE）",
     )
     p_yike.add_argument("--bdstoken", default=None, help="不给就用 Cookie 自动换一个")
     p_yike.add_argument("--list-albums", action="store_true", help="只列出所有相册")
