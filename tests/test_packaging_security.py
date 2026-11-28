@@ -59,7 +59,10 @@ def _load(name: str):
 
 def test_vendored_language_file_matches_pinned_digest():
     assert ISL_PATH.exists(), "中文语言包应随仓库走，不要联网下载"
-    actual = hashlib.sha256(ISL_PATH.read_bytes()).hexdigest()
+    # 摘要按 LF 版算：git 的 core.autocrlf=true 会在 checkout 时把工作区文件
+    # 写成 CRLF，直接哈希原始字节的话，Windows 上重新 clone 必然对不上。
+    raw = ISL_PATH.read_bytes().replace(b"\r\n", b"\n")
+    actual = hashlib.sha256(raw).hexdigest()
     assert actual == ISL_SHA256, "语言包内容变了：确认后再更新 ISL_SHA256"
 
 
