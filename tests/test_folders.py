@@ -1,0 +1,167 @@
+import base64
+import contextlib
+import io
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from conftest import write_gps_photo, write_livp, write_mov, write_timed_photo
+from PIL import Image
+
+from photonmap import coords
+from photonmap import server as server_module
+from photonmap.exif_reader import read_photo
+from photonmap.locate import remove_sidecar, sidecar_path, write_sidecar
+from photonmap.server import (
+    AMAP_TILES,
+    GOOGLE_TILES,
+    PhotoLibrary,
+    asset_key,
+    build_server,
+)
+from test_helpers import (
+    TILES,
+    _get_json,
+    _group_tokens,
+    _import,
+    _jpeg_b64,
+    _library,
+    _open_token,
+    _open_tokens,
+    _post_json,
+    _post_thumb,
+    _post_trash,
+    _raw_get,
+    _running,
+    _shell_engines,
+    _trash_items,
+    _video_root,
+)
+
+
+def test_folders_api_switches_roots(photo_dir, tmp_path):
+    other = tmp_path / "other"
+    write_gps_photo(other / "x.jpg", 30.0, 120.0, datetime(2024, 6, 1, 9, 0, 0))
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/api/folders") as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["roots"] == [str(photo_dir)]
+
+        with _post_json(base, "/api/folders", {
+            "session": server.session, "folders": [str(other)],
+        }) as res:
+            payload = json.loads(res.read().decode("utf-8"))
+        assert payload["ok"] is True
+        assert payload["roots"] == [str(other)]
+
+        with urllib.request.urlopen(base + "/api/photos") as res:
+            rows = json.loads(res.read().decode("utf-8"))
+        assert [row["name"] for row in rows["photos"]] == ["x.jpg"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_folders_api_rejects_missing_dir(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/folders", {
+                "session": server.session, "folders": [str(tmp_path / "nope")],
+            })
+        assert excinfo.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browse_lists_subdirectories(photo_dir, tmp_path):
+    (photo_dir / "sub1").mkdir()
+    (photo_dir / "sub2").mkdir()
+    (photo_dir / "file.jpg").write_bytes(b"x")
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "session": server.session, "path": str(photo_dir),
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        names = [item["name"] for item in data["dirs"]]
+        assert "sub1" in names and "sub2" in names
+        assert "file.jpg" not in names
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browse_requires_session_and_is_post_only(photo_dir, tmp_path):
+    """目录浏览要 session，而且不再是 GET（避免被当成普通链接/预取）。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/browse", {"path": str(photo_dir)})
+        assert excinfo.value.code == 409
+
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(
+                base + "/api/browse?path=" + urllib.parse.quote(str(photo_dir))
+            )
+        assert excinfo.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browse_rejects_unc_paths(photo_dir, tmp_path):
+    """目录浏览不接受 UNC / 设备路径（避免被拿来探测内网共享）。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "session": server.session, "path": r"\server\share",
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browse_caps_listing(photo_dir, tmp_path):
+    """目录里条目再多也只返回 500 个，不会把整个目录排序一遍。"""
+    for index in range(520):
+        (photo_dir / f"d{index:04d}").mkdir()
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "session": server.session, "path": str(photo_dir),
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert len(data["dirs"]) == 500
+    finally:
+        server.shutdown()
+        server.server_close()

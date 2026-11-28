@@ -18,6 +18,11 @@ IMAGE_EXTENSIONS = {
     ".livp",  # vivo 的 Live Photo 容器，内嵌静态图
 }
 
+# 视频：只有 serve 模式会把它们纳入扫描（导出器仍只认图片）
+VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
+
+MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+
 
 def scan_directory(
     root: str | Path,

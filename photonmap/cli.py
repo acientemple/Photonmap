@@ -16,14 +16,15 @@ from pathlib import Path
 from . import __version__, coords
 from .exif_reader import filename_timestamp, read_exif, read_photo
 from .geo import prepare_timeline, suggest_sorted
-from .locate import read_sidecar, remove_sidecar, write_sidecar
+from .locate import read_sidecar, remove_sidecar, write_exif_gps, write_sidecar
 from .locations import load_locations, parse_location
 from .models import PhotoRecord
 from .scanner import scan_directory
+from .tiles import tiles_with_max_zoom
 
 log = logging.getLogger("photonmap")
 
-FORMATS = ("kml", "geojson", "leaflet", "google", "baidu")
+FORMATS = ("kml", "geojson", "leaflet", "google", "baidu", "amap")
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -91,6 +92,7 @@ def cmd_scan(args) -> int:
 
 def _build_exporters(args) -> list:
     from .exporters import (
+        AmapMapExporter,
         BaiduMapExporter,
         GeoJsonExporter,
         GoogleMapsExporter,
@@ -112,6 +114,13 @@ def _build_exporters(args) -> list:
             exporters.append(GoogleMapsExporter(api_key=args.google_key))
         elif fmt == "baidu":
             exporters.append(BaiduMapExporter(ak=args.baidu_ak))
+        elif fmt == "amap":
+            exporters.append(
+                AmapMapExporter(
+                    amap_js_key=args.amap_js_key,
+                    amap_js_code=args.amap_js_code,
+                )
+            )
     return exporters
 
 
@@ -143,12 +152,9 @@ def cmd_export(args) -> int:
 
 
 # 不带 --tile 时的默认底图
-DEFAULT_TILE = {
-    "name": "OpenStreetMap",
-    "url": "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-    "attribution": "&copy; OpenStreetMap contributors",
-    "coord_system": "wgs84",
-}
+# 默认底图：ArcGIS 卫星 + 街道（免密钥、WGS-84）。
+# 以前用 OSM 官方公共瓦片，但那套瓦片不许应用嵌入，会被 403 拦截。
+DEFAULT_TILES = tiles_with_max_zoom(18)
 
 
 def _split_system(url: str) -> tuple[str, str]:
@@ -193,9 +199,7 @@ def _build_tiles(args) -> list[dict]:
         )
 
     if not tiles:
-        default = dict(DEFAULT_TILE)
-        default["maxZoom"] = args.tile_max_zoom
-        tiles.append(default)
+        tiles.extend(tiles_with_max_zoom(args.tile_max_zoom))
     return tiles
 
 
@@ -221,12 +225,87 @@ def cmd_locate(args) -> int:
 
     dry_run = bool(args.dry_run)
 
-    if not (args.apply_candidates or args.set or args.clear):
+    if not (
+        args.apply_candidates
+        or args.set
+        or args.clear
+        or args.embed_sidecars
+        or args.prune_sidecars
+    ):
         print(
-            "错误: 至少要指定一种动作：--apply-candidates / --set / --clear",
+            "错误: 至少要指定一种动作：--apply-candidates / --set / --clear / "
+            "--embed-sidecars / --prune-sidecars",
             file=sys.stderr,
         )
         return 2
+
+    if args.prune_sidecars:
+        selected = _select_files(files, args.files, args.all or not args.files)
+        if not selected:
+            print("没有匹配到照片", file=sys.stderr)
+            return 1
+        removed = 0
+        kept = 0
+        for path in selected:
+            sidecar = read_sidecar(path)
+            if sidecar is None:
+                continue
+            exif = read_exif(path)
+            if not exif.has_gps:
+                kept += 1
+                if dry_run:
+                    print(f"[dry-run] 保留旁车 {path.name}（EXIF 里没有坐标）")
+                continue
+            if abs(exif.lat - sidecar[0]) > 1e-5 or abs(exif.lon - sidecar[1]) > 1e-5:
+                kept += 1
+                if dry_run:
+                    print(f"[dry-run] 保留旁车 {path.name}（EXIF 与旁车坐标不一致）")
+                continue
+            if dry_run:
+                print(f"[dry-run] 删除旁车 {path.name}")
+                removed += 1
+                continue
+            if remove_sidecar(path):
+                removed += 1
+            else:
+                kept += 1
+        verb = "将删除" if dry_run else "已删除"
+        extra = f"，保留 {kept} 个（EXIF 没有坐标或不一致）" if kept else ""
+        print(f"{verb}旁车 {removed} 个{extra}")
+        return 0
+
+    if args.embed_sidecars:
+        selected = _select_files(files, args.files, args.all or not args.files)
+        if not selected:
+            print("没有匹配到照片", file=sys.stderr)
+            return 1
+        if args.backup_dir:
+            backup_dir = Path(args.backup_dir)
+        else:
+            from .server import default_workdir
+
+            backup_dir = default_workdir(src) / "backups"
+        embedded = 0
+        skipped = 0
+        for path in selected:
+            sidecar = read_sidecar(path)
+            if sidecar is None:
+                skipped += 1
+                continue
+            if dry_run:
+                print(f"[dry-run] {path.name}: {sidecar[0]:.6f}, {sidecar[1]:.6f}")
+                embedded += 1
+                continue
+            if write_exif_gps(path, sidecar[0], sidecar[1], backup_dir=backup_dir):
+                embedded += 1
+                if args.delete_sidecar:
+                    remove_sidecar(path)
+            else:
+                skipped += 1
+        verb = "将写入" if dry_run else "已写入"
+        extra = f"，跳过 {skipped} 张（没有旁车或不支持该格式）" if skipped else ""
+        print(f"{verb} EXIF {embedded} 张{extra}")
+        return 0
 
     if args.apply_candidates:
         # --apply-candidates 不指定范围时，默认处理目录里的全部照片
@@ -368,6 +447,8 @@ def cmd_serve(args) -> int:
             api_key=args.google_key or os.environ.get("GOOGLE_MAPS_API_KEY"),
             baidu_ak=args.baidu_ak or os.environ.get("BAIDU_MAP_AK"),
             amap_key=args.amap_key or os.environ.get("AMAP_API_KEY"),
+            amap_js_key=args.amap_js_key or os.environ.get("AMAP_JS_KEY"),
+            amap_js_code=args.amap_js_code or os.environ.get("AMAP_JS_CODE"),
             write_exif=args.write_exif,
             open_browser=not args.no_open,
         )
@@ -463,6 +544,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="高德 Web 服务 key（默认读环境变量 AMAP_API_KEY）；给了它地址搜索在境内更准",
     )
+    for p in (p_serve, p_export):
+        p.add_argument(
+            "--amap-js-key",
+            default=None,
+            help="高德 JS API Key（默认读环境变量 AMAP_JS_KEY）；「高德官方」引擎要用",
+        )
+        p.add_argument(
+            "--amap-js-code",
+            default=None,
+            help="高德安全密钥（默认读环境变量 AMAP_JS_CODE）；2021-12-02 之后申请的 key 必须配",
+        )
     for p in (p_scan, p_export, p_serve):
         p.add_argument(
             "--location",
@@ -496,6 +588,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear",
         action="store_true",
         help="清除选中的照片的人工定位（退回相机 GPS 或待确认）",
+    )
+    p_locate.add_argument(
+        "--embed-sidecars",
+        action="store_true",
+        help="把旁车文件里的坐标写进照片 EXIF（会先备份原图）",
+    )
+    p_locate.add_argument(
+        "--delete-sidecar",
+        action="store_true",
+        help="与 --embed-sidecars 配合：写入成功后删掉旁车文件",
+    )
+    p_locate.add_argument(
+        "--prune-sidecars",
+        action="store_true",
+        help="删除「EXIF 坐标与旁车一致」的照片的旁车文件（不改原图）",
+    )
+    p_locate.add_argument(
+        "--backup-dir",
+        default=None,
+        help="改写 EXIF 前的备份目录（默认放在工作目录的 backups 下）",
     )
     p_locate.add_argument(
         "--files",

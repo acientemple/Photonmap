@@ -15,8 +15,10 @@ from pathlib import Path
 
 from PIL import ExifTags
 
-from .imaging import HEIF_AVAILABLE, open_image
+from .imaging import HEIF_AVAILABLE, extract_livp_video, open_image
 from .models import PhotoRecord
+from .scanner import VIDEO_EXTENSIONS
+from .video_meta import read_video_location, read_video_location_bytes
 
 log = logging.getLogger(__name__)
 
@@ -225,21 +227,47 @@ def read_photo(
     """把照片读成 PhotoRecord。
 
     EXIF 里没有 GPS 时，若给了 fallback 就用它代替坐标；两者都没有则返回 None。
+    视频走另一条解析路径：没有 GPS 直接返回 None（不进待确认，也不用 fallback 兜底）。
     """
     path = Path(path)
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        location = read_video_location(path)
+        if location is None:
+            return None
+        return PhotoRecord(
+            path=path,
+            lat=location.lat,
+            lon=location.lon,
+            altitude=location.altitude,
+            # 文件名是时间格式时以它为准：转存后的容器时间常被改错
+            taken_at=filename_timestamp(path) or location.taken_at,
+            kind="video",
+        )
+
     data = read_exif(path)
+    altitude = data.altitude
     if data.has_gps:
         lat, lon = data.lat, data.lon
-    elif fallback is not None:
-        lat, lon = fallback
     else:
-        return None
+        # livp 的静态图可能没 GPS，但内嵌视频里有：有明确位置就直接定位
+        video = extract_livp_video(path) if path.suffix.lower() == ".livp" else None
+        location = read_video_location_bytes(video) if video else None
+        if location is not None:
+            lat, lon = location.lat, location.lon
+            if location.altitude is not None:
+                altitude = location.altitude
+        elif fallback is not None:
+            lat, lon = fallback
+        else:
+            return None
 
-    taken_at = data.taken_at or filename_timestamp(path)
+    # 文件名是时间格式时以它为准：转存后的 EXIF 时间常被改错
+    taken_at = filename_timestamp(path) or data.taken_at
     return PhotoRecord(
         path=path,
         lat=lat,
         lon=lon,
-        altitude=data.altitude,
+        altitude=altitude,
         taken_at=taken_at,
+        livp=path.suffix.lower() == ".livp",
     )

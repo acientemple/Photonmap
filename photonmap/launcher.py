@@ -20,7 +20,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .cli import DEFAULT_TILE
+from .tiles import tiles_with_max_zoom
 from .server import Watcher, build_server
 
 _LOG_NAME = "launcher.log"
@@ -171,7 +171,7 @@ class LauncherServer:
         self._port = find_free_port(host, 8765) if port is None else port
         self.server = build_server(
             roots,
-            tiles=[dict(DEFAULT_TILE)],
+            tiles=tiles_with_max_zoom(18),
             workdir=Path(workdir) if workdir else None,
             host=host,
             port=self._port,

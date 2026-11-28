@@ -1,0 +1,369 @@
+import base64
+import contextlib
+import io
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from conftest import write_gps_photo, write_livp, write_mov, write_timed_photo
+from PIL import Image
+
+from photonmap import coords
+from photonmap import server as server_module
+from photonmap.exif_reader import read_photo
+from photonmap.locate import remove_sidecar, sidecar_path, write_sidecar
+from photonmap.server import (
+    AMAP_TILES,
+    GOOGLE_TILES,
+    PhotoLibrary,
+    asset_key,
+    build_server,
+)
+from test_helpers import (
+    TILES,
+    _get_json,
+    _group_tokens,
+    _import,
+    _jpeg_b64,
+    _library,
+    _open_token,
+    _open_tokens,
+    _post_json,
+    _post_thumb,
+    _post_trash,
+    _raw_get,
+    _running,
+    _shell_engines,
+    _trash_items,
+    _video_root,
+)
+
+
+def test_server_serves_page_and_api(photo_dir, tmp_path):
+    server = build_server(
+        photo_dir,
+        TILES,
+        workdir=tmp_path / "work",
+        port=0,
+        poll_ms=500,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        with urllib.request.urlopen(base + "/") as res:
+            shell = res.read().decode("utf-8")
+        assert "照片地图" in shell
+        assert "id=\"tabs\"" in shell
+        assert "/map/" in shell
+
+        with urllib.request.urlopen(base + "/map/leaflet") as res:
+            page = res.read().decode("utf-8")
+        assert "tile.example" in page
+        assert "/files/vendor/leaflet.js" in page
+
+        with urllib.request.urlopen(base + "/api/photos") as res:
+            payload = json.loads(res.read().decode("utf-8"))
+        assert len(payload["photos"]) == 3
+        assert payload["version"] >= 1
+
+        row = payload["photos"][0]
+        with urllib.request.urlopen(base + row["marker"]) as res:
+            assert res.status == 200
+            assert res.headers["Content-Type"] == "image/jpeg"
+
+        with urllib.request.urlopen(base + row["full"]) as res:
+            assert res.status == 200
+            assert res.headers["Content-Type"] == "image/jpeg"
+            assert res.read()[:2] == b"\xff\xd8"  # JPEG magic
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_server_rejects_path_traversal(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(base + "/files/../../../secret.txt")
+        assert excinfo.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geocode_endpoint_passes_selected_engine(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    calls = []
+
+    def fake_search(query, limit=5, engine=None):
+        calls.append((query, engine))
+        return [{"label": "西湖", "detail": "", "lat": 30.25, "lon": 120.15, "source": "baidu"}]
+
+    server.geocoder.search = fake_search
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/api/geocode?q=%E8%A5%BF%E6%B9%96&engine=amap") as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert data["results"][0]["label"] == "西湖"
+        assert calls == [("西湖", "amap")]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_watcher_pauses_when_scan_is_slower_than_interval():
+    """大目录一次扫描比轮询间隔还久：扫完要歇一下，不能不间断扫盘。"""
+    from photonmap.server import Watcher
+
+    watcher = Watcher(library=None, interval=0.5)
+    watcher.interval = 0.05  # __init__ 会把间隔夹到 0.5 以上，测试里直接改小
+    started = time.monotonic()
+    watcher._pause(0.12)
+    spent = time.monotonic() - started
+    assert spent >= 0.09
+    assert spent < 0.4
+
+    started = time.monotonic()
+    watcher._pause(0.01)
+    assert time.monotonic() - started < 0.05
+
+
+def test_photos_payload_is_gzipped_when_client_accepts(photo_dir, tmp_path):
+    """照片列表动辄几 MB，压缩后只有几百 KB。"""
+    import gzip
+
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        request = urllib.request.Request(base + "/api/photos", headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(request) as res:
+            assert res.headers.get("Content-Encoding") == "gzip"
+            body = gzip.decompress(res.read())
+        data = json.loads(body.decode("utf-8"))
+        assert len(data["photos"]) == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_full_cache_evicts_by_total_bytes():
+    from photonmap.server import _FullCache
+
+    cache = _FullCache(maxsize=10, max_bytes=25)
+    cache.put("a", b"x" * 10)
+    cache.put("b", b"x" * 10)
+    cache.put("c", b"x" * 10)  # 30 字节超过预算，最老的 a 被淘汰
+    assert cache.get("a") is None
+    assert cache.get("b") == b"x" * 10
+    assert cache.get("c") == b"x" * 10
+
+
+def test_images_are_not_gzipped(photo_dir, tmp_path):
+    """JPEG 已经压过，再 gzip 一遍纯属浪费 CPU——一页几千张图时更明显。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        row = server.library.rows()["photos"][0]
+        request = urllib.request.Request(base + row["marker"], headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(request) as res:
+            assert res.headers.get("Content-Encoding") is None
+            assert res.read()[:2] == b"\xff\xd8"  # JPEG 魔数
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rejects_dns_rebinding_host(photo_dir, tmp_path):
+    """Host 不是本机地址时一律 403（防 DNS rebinding）。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        request = urllib.request.Request(base + "/api/photos", headers={"Host": "evil.example"})
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request)
+        assert excinfo.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rejects_cross_origin_post(photo_dir, tmp_path):
+    """跨站 POST 一律 403（Origin 不是本服务）。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        request = urllib.request.Request(
+            base + "/api/locate/open",
+            data=json.dumps({"key": "x", "session": server.session}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "http://evil.example"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request)
+        assert excinfo.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_post_requires_json_content_type(photo_dir, tmp_path):
+    """非 application/json 的请求体直接 415，挡掉跨站「简单请求」。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        request = urllib.request.Request(
+            base + "/api/locate/open",
+            data=b"key=x",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request)
+        assert excinfo.value.code == 415
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ai_endpoint_requires_session(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post_json(base, "/api/ai/locate", {"key": "x"})
+        assert excinfo.value.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rejects_cross_site_fetch_without_origin(photo_dir, tmp_path):
+    """Sec-Fetch-Site: cross-site 即使没有 Origin 也要拒。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        request = urllib.request.Request(
+            base + "/api/photos", headers={"Sec-Fetch-Site": "cross-site"}
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request)
+        assert excinfo.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_exposed_server_allows_ip_host_but_not_domain(photo_dir, tmp_path):
+    """--host 0.0.0.0 时局域网用 IP 能访问，域名（rebinding 用的）一律拒。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0, host="0.0.0.0")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        ok = urllib.request.Request(base + "/api/photos", headers={"Host": f"192.168.1.50:{port}"})
+        with urllib.request.urlopen(ok) as res:
+            assert res.status == 200
+
+        bad = urllib.request.Request(base + "/api/photos", headers={"Host": f"evil.example:{port}"})
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(bad)
+        assert excinfo.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_loopback_server_rejects_lan_ip_host(photo_dir, tmp_path):
+    """只监听本机时，哪怕 Host 是 IP 字面量（局域网地址）也不认。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/photos",
+            headers={"Host": f"192.168.1.50:{port}"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request)
+        assert excinfo.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_bye_endpoint_flags_shutdown_and_new_request_clears_it(photo_dir, tmp_path):
+    """页面关闭发 /api/bye；随后又有请求（刷新）就把关停信号清掉。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        request = urllib.request.Request(
+            base + "/api/bye?session=" + server.session, data=b"", method="POST"
+        )
+        with urllib.request.urlopen(request) as res:
+            assert res.status == 204
+        assert server.bye_at is not None
+
+        with urllib.request.urlopen(base + "/api/photos") as res:
+            assert res.status == 200
+        assert server.bye_at is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_bye_requires_session(photo_dir, tmp_path):
+    """关停信号要带 session，否则别的站点能把本地服务关掉。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(
+                urllib.request.Request(base + "/api/bye", data=b"", method="POST")
+            )
+        assert excinfo.value.code == 403
+        assert server.bye_at is None
+
+        with urllib.request.urlopen(
+            urllib.request.Request(
+                base + "/api/bye?session=" + server.session, data=b"", method="POST"
+            )
+        ) as res:
+            assert res.status == 204
+        assert server.bye_at is not None
+    finally:
+        server.shutdown()
+        server.server_close()

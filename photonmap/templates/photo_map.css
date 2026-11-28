@@ -94,6 +94,23 @@
 
 .pm-stage.pm-dragging { cursor: grabbing; }
 
+/* livp 的 LIVE 按钮：叠在静态图左下角，点了播放内嵌视频 */
+.pm-live-btn {
+  position: absolute;
+  left: 18px;
+  bottom: 18px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-family: inherit;
+  color: #fff;
+  background: rgba(0, 0, 0, .6);
+  border: 1px solid #6ea8fe;
+  border-radius: 14px;
+  cursor: pointer;
+}
+.pm-live-btn:hover { background: rgba(29, 78, 134, .9); }
+.pm-live-btn[hidden] { display: none; }
+
 .pm-full {
   max-width: 92%;
   max-height: 92%;
@@ -105,6 +122,28 @@
 }
 
 .pm-full.pm-zoomed { cursor: grab; transition: none; }
+
+/* 视频播放：尺寸与灯箱图片一致，不参与缩放平移 */
+.pm-video {
+  max-width: 92%;
+  max-height: 92%;
+  background: #000;
+}
+.pm-video[hidden] { display: none; }
+
+.pm-video-error {
+  max-width: 80%;
+  padding: 16px 20px;
+  color: #c3c9d0;
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: center;
+  background: #12161b;
+  border: 1px solid #2f3740;
+  border-radius: 6px;
+}
+.pm-video-error a { color: #8ab4f8; }
+.pm-video-error[hidden] { display: none; }
 
 .pm-panel {
   width: 320px;
@@ -238,25 +277,8 @@
   color: #ffd79a;
 }
 
-/* 地图上的小工具按钮（3D 视角等） */
-.pm-tool {
-  position: absolute;
-  right: 10px;
-  bottom: 34px;
-  z-index: 1000;
-  min-width: 34px;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid #3a424c;
-  border-radius: 4px;
-  background: rgba(16, 20, 24, .92);
-  color: #e8eaed;
-  font-size: 12px;
-  font-family: inherit;
-  cursor: pointer;
-}
-.pm-tool:hover { background: #262e37; }
-.pm-tool-on { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
+/* 地图上的小工具按钮（3D 视角、照片/视频开关、导入工具）。
+   定位交给 .pm-map-tools 容器（flex 竖排），按钮本身不绝对定位。 */
 
 /* 胶卷视图 */
 .pm-strip {
@@ -349,6 +371,9 @@
   color: #fff;
 }
 .pm-strip-bar .pm-strip-apply:disabled { background: #1d242b; border-color: #2f3740; color: #e8eaed; }
+.pm-strip-bar .pm-strip-trash { border-color: #6b3530; color: #ff8f85; }
+.pm-strip-bar .pm-strip-trash:hover:not(:disabled) { background: #4a211d; }
+.pm-strip-bar .pm-strip-trash:disabled { background: #1d242b; border-color: #2f3740; color: #e8eaed; }
 
 /* 选择态：缩略图右上角打勾，选中的描边高亮 */
 .pm-strip.pm-selecting .pm-strip-item { position: relative; }
@@ -373,6 +398,65 @@
   border-color: #6ea8fe;
 }
 .pm-strip-item.pm-selected img { border-color: #6ea8fe; }
+
+/* 右键菜单：在胶卷（800）与拖动确认条（900）之上、灯箱（9999）之下 */
+.pm-menu {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 950;
+  display: none;
+  min-width: 152px;
+  padding: 4px;
+  font-family: system-ui, "Microsoft YaHei", sans-serif;
+  background: rgba(16, 20, 24, .98);
+  border: 1px solid #2f3740;
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .5);
+}
+
+.pm-menu.pm-open { display: block; }
+
+.pm-menu-item {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  color: #e8eaed;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.pm-menu-item:hover:not(:disabled) { background: #262e37; }
+.pm-menu-item:disabled { opacity: .45; cursor: not-allowed; }
+.pm-menu-item.pm-menu-danger { color: #ff8f85; }
+.pm-menu-item.pm-menu-danger:hover:not(:disabled) { background: #4a211d; }
+
+/* 一句话的轻提示（复制坐标等）。放顶部中间：左下角是缩放控件、
+   右上角是图层控件、底部是胶卷与拖动确认条，只有这里是空的。 */
+.pm-toast {
+  position: fixed;
+  left: 50%;
+  top: 16px;
+  transform: translateX(-50%) translateY(-8px);
+  z-index: 950;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-family: system-ui, "Microsoft YaHei", sans-serif;
+  color: #e8eaed;
+  background: rgba(16, 20, 24, .96);
+  border: 1px solid #2f3740;
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .15s ease-out, transform .15s ease-out;
+}
+
+.pm-toast.pm-open { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 /* 拖动标记后的确认条 */
 .pm-drag-bar {
@@ -425,15 +509,16 @@
 /* 「隐藏照片」时把标记和角标都藏起来，只留底图 */
 body.pm-hide-markers .leaflet-marker-pane,
 body.pm-hide-markers .pm-cluster-layer,
-body.pm-hide-markers .BMap_Marker,
-body.pm-hide-markers .BMap_Label { display: none !important; }
+body.pm-hide-markers .BMap_Marker { display: none !important; }
+
+/* 视频标记独立开关：Leaflet 用独立 pane，百度用带 .pm-video-marker 的 Label */
+body.pm-hide-video-markers .leaflet-pmVideo-pane,
+body.pm-hide-video-markers .pm-video-marker,
+body.pm-hide-video-markers .pm-video-layer { display: none !important; }
 
 /* 地图角落的小工具按钮（仅百度用：没有图层控件可以挂） */
 .pm-tool {
-  position: absolute;
-  top: 84px;
-  left: 10px;
-  z-index: 1000;
+  position: static;
   padding: 3px 7px;
   font-size: 11px;
   font-family: system-ui, "Microsoft YaHei", sans-serif;
@@ -445,6 +530,24 @@ body.pm-hide-markers .BMap_Label { display: none !important; }
 }
 .pm-tool:hover { background: #262e37; }
 .pm-tool-on { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
+
+/* 地图左上角的竖排工具列：照片/视频开关、导入工具都在这一列里 */
+.pm-map-tools { position: absolute; top: 84px; left: 10px; z-index: 1000;
+                display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+/* 导入时的源坐标基准选择 */
+.pm-geo-source { font-size: 11px; font-family: inherit; color: #e8eaed;
+                 background: rgba(16, 20, 24, .88); border: 1px solid #2f3740;
+                 border-radius: 4px; padding: 2px 4px; }
+/* 导入的地理要素的点标记 */
+.pm-geo-dot { width: 12px; height: 12px; border-radius: 50%;
+              background: rgba(255, 85, 51, .9); border: 2px solid #fff; }
+/* 点中导入要素后底部弹出的信息条 */
+.pm-geo-info { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%);
+               max-width: 70%; z-index: 1000; padding: 8px 12px; border-radius: 6px;
+               background: rgba(16, 20, 24, .94); color: #e8eaed; font-size: 12px; }
+.pm-geo-info[hidden] { display: none; }
+.pm-geo-info-close { margin-left: 8px; border: none; background: none; color: #9aa0a6;
+                     cursor: pointer; font-size: 14px; line-height: 1; }
 
 /* 就地改位置时地图上的圆点标记（iframe 里也要有样式） */
 .pm-locate-pin {

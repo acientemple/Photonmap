@@ -24,6 +24,8 @@ except Exception:  # pragma: no cover - 取决于环境
 
 # .livp 容器里静态图的扩展名
 _LIVP_IMAGE_SUFFIXES = (".heic", ".heif", ".jpg", ".jpeg")
+# .livp 容器里视频的扩展名
+_LIVP_VIDEO_SUFFIXES = (".mov", ".mp4")
 
 
 def extract_livp_image(path: Path) -> bytes:
@@ -33,6 +35,15 @@ def extract_livp_image(path: Path) -> bytes:
             if name.lower().endswith(_LIVP_IMAGE_SUFFIXES):
                 return archive.read(name)
     raise ValueError(f"容器里没有静态照片: {path}")
+
+
+def extract_livp_video(path: Path) -> bytes | None:
+    """从 .livp 容器里取出内嵌的视频；没有就返回 None。"""
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            if name.lower().endswith(_LIVP_VIDEO_SUFFIXES):
+                return archive.read(name)
+    return None
 
 
 @contextmanager

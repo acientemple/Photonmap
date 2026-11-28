@@ -161,3 +161,63 @@ def test_locate_apply_candidates_respects_files(photo_dir):
     main(["locate", str(photo_dir), "--apply-candidates", "--files", "a.jpg"])
     assert read_sidecar(photo_dir / "a.jpg") is not None
     assert read_sidecar(photo_dir / "b.jpg") is None
+
+
+def test_locate_embed_sidecars_writes_exif(photo_dir, tmp_path, capsys):
+    """--embed-sidecars 把旁车坐标写进 EXIF，并留下备份。"""
+    from photonmap.exif_reader import read_exif
+
+    main(["locate", str(photo_dir), "--set", "30.5555,120.6666", "--files", "IMG_0001.jpg"])
+    code = main([
+        "locate", str(photo_dir), "--embed-sidecars",
+        "--files", "IMG_0001.jpg", "--backup-dir", str(tmp_path / "bk"),
+    ])
+    assert code == 0
+    data = read_exif(photo_dir / "IMG_0001.jpg")
+    assert round(data.lat, 4) == 30.5555
+    assert round(data.lon, 4) == 120.6666
+    assert list((tmp_path / "bk").glob("*")), "应该留下原图备份"
+    assert "已写入 EXIF 1 张" in capsys.readouterr().out
+
+
+def test_locate_embed_sidecars_dry_run(photo_dir, tmp_path, capsys):
+    from photonmap.exif_reader import read_exif
+
+    main(["locate", str(photo_dir), "--set", "30.5555,120.6666", "--files", "IMG_0001.jpg"])
+    before = read_exif(photo_dir / "IMG_0001.jpg")
+    code = main([
+        "locate", str(photo_dir), "--embed-sidecars",
+        "--files", "IMG_0001.jpg", "--backup-dir", str(tmp_path / "bk"), "--dry-run",
+    ])
+    assert code == 0
+    after = read_exif(photo_dir / "IMG_0001.jpg")
+    assert after.lat == before.lat, "dry-run 不应改写原图"
+    assert "[dry-run]" in capsys.readouterr().out
+
+
+def test_locate_prune_sidecars_removes_matching(photo_dir):
+    from photonmap.exif_reader import read_exif
+    from photonmap.locate import read_sidecar
+
+    original = read_exif(photo_dir / "IMG_0001.jpg")
+    main([
+        "locate", str(photo_dir), "--set", f"{original.lat},{original.lon}",
+        "--files", "IMG_0001.jpg",
+    ])
+    assert read_sidecar(photo_dir / "IMG_0001.jpg") is not None
+    code = main([
+        "locate", str(photo_dir), "--prune-sidecars", "--files", "IMG_0001.jpg"
+    ])
+    assert code == 0
+    assert read_sidecar(photo_dir / "IMG_0001.jpg") is None
+
+
+def test_locate_prune_sidecars_keeps_mismatched(photo_dir):
+    from photonmap.locate import read_sidecar
+
+    main(["locate", str(photo_dir), "--set", "1.0,2.0", "--files", "IMG_0001.jpg"])
+    code = main([
+        "locate", str(photo_dir), "--prune-sidecars", "--files", "IMG_0001.jpg"
+    ])
+    assert code == 0
+    assert read_sidecar(photo_dir / "IMG_0001.jpg") is not None

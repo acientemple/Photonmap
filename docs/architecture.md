@@ -1,0 +1,148 @@
+# PhotonMap 架构细节
+
+> 这份文档承接 `CLAUDE.md` 省略的实现细节。需要深入某一块时再读对应章节，
+> 不要一次性全读（它比 CLAUDE.md 长得多）。
+
+## 两种运行形态
+
+- **export**：一次性产出静态文件，照片列表内嵌在 HTML 里。
+- **serve**：本地服务，后台轮询照片目录，页面按版本号增量拉 `/api/photos`。
+
+两者共用 `templates/photo_map.js`，差别只在照片列表从哪来。
+
+## 模块地图
+
+| 模块 | 职责 |
+|---|---|
+| `scanner.py` | 目录遍历（`os.scandir`），`IMAGE_EXTENSIONS` / `VIDEO_EXTENSIONS` / `MEDIA_EXTENSIONS` |
+| `models.py` | `PhotoRecord`（`kind` 为 photo/video，`livp` 标记 Live Photo） |
+| `exif_reader.py` | EXIF GPS/时间；视频走 `video_meta`；文件名时间优先 |
+| `video_meta.py` | 纯标准库解析 MOV/MP4：ISO6709 坐标、mvhd 时间、stsd 编码/宽高、PCM 音频检测 |
+| `ffmpeg_tools.py` | ffmpeg 抽帧、转码 H.264；`CREATE_NO_WINDOW` 避免弹窗；找 ffmpeg 顺序＝imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg，都没有时全部降级 |
+| `imaging.py` | `open_image()` 统一入口；`.livp` 解压静态图/视频 |
+| `geo.py` / `groups.py` | 候选推断、时间簇与簇级推断 |
+| `locate.py` | 旁车读写、写 EXIF（按文件内容判断 JPEG/MPO/HEIF）、备份 |
+| `importer.py` / `trash.py` | 导入照片、回收站（移入/还原/彻底删除） |
+| `server.py` | `PhotoLibrary`（扫描/缓存/行数据）、`LiveHandler`（HTTP）、`LiveServer` |
+| `geocode.py` | 地址搜索，数据源跟随引擎，坐标折回 WGS-84 |
+| `ai.py` | 可选：AI 识别地名（只出地名，不出坐标） |
+| `launcher.py` | tkinter 启动器（exe 入口） |
+| `exporters/` | KML / GeoJSON / Leaflet / Google / 百度导出（见该目录 CLAUDE.md） |
+| `templates/` | 壳页面 + 三套地图模板 + 共享前端 JS/CSS（见该目录 CLAUDE.md） |
+
+## 定位
+
+- `geo.suggest()`：按时间找最近的已定位照片；夹在两张已定位之间时给时间插值点（跨度 ≤2h、距离 ≤50km）。
+- 置信度：≤30min 很可能 / ≤3h 可能 / 同一天 存疑；跨天不给。
+- 存储默认写旁车 `<照片名>.photonmap.json`；`--write-exif` 或页面开关「定位后直接写入照片 EXIF」时改写原图（先备份）。
+- 备份按路径哈希命名（`locate.backup_name()`），只备份第一次，避免把带人工坐标的版本当成原文件。
+- 改写 EXIF 按**文件内容**判断格式：iPhone 的 `.heic` 实际是 MPO（JPEG 基底），走 piexif；真 HEIF 走 pillow_heif；`.livp` 只写旁车。
+- 一次性令牌：`/api/locate/open` 签发（绑定 key、5 分钟过期），确认必须带；`TokenStore` 用掉即作废。
+- 批量 `/api/locate/batch` 三种模式：`assign` / `same` / `shift`。批量写旁车，请求带 `write_exif=true` 时也写 EXIF。
+
+## 时间簇
+
+- `groups.build_groups()`：已定位与待确认混排，相邻 >2h 才分簇；无时间单独一簇。
+- `groups.infer()`：时间插值 → 簇内中位数（彼此 ≤5km）→ 最近邻 → 全库最近邻（≤24h）。
+- 侧栏只列 `pending_count > 0` 的簇；支持按文件夹合并、手动合并、多簇同点。
+- **视频不参与定位推断**（时间口径不同，避免污染照片候选）。
+
+## 视频与 livp
+
+- 扫描纳入 `.mov/.mp4/.m4v`（仅 serve）。
+- 坐标：`moov/udta/©xyz` 或 `moov/meta/ilst`（meta 有无 version/flags 两种布局都支持）。
+- 缩略图：服务端 ffmpeg 抽首帧；前端截帧作为兜底。
+- 播放：`/api/transcode/<key>`——H.264 且 ≤1080p 且非 PCM 音频时直接流式；否则转码成 H.264 并缓存到 `assets/transcoded/`（超过 2GB 按 mtime 清理）。
+- `/api/media/<key>` 仍是原始文件流式（供「打开原文件」）。
+- livp：静态图为主显示，灯箱有 LIVE 按钮播放内嵌视频（`/api/livp/<key>`，解压到 `assets/livp/` 后按需转码）。
+- **编码探测要按视频轨取**：`video_codec()` 不能取 moov 里第一个 stsd —— 很多手机（vivo 的 livp 尤其明显）把**音轨**排在视频轨前面，取第一个会读到音频编码（`mp4a`），误判成「不是 H.264」而白白走一遍转码；没有 ffmpeg 时就干脆播不出来。正确做法是按 `trak/mdia/hdlr` 的 handler 找 `vide` 的轨，文件没写 hdlr 时退回「挑一个像视频编码的」。
+- 视频和照片一起聚类；「照片标记/视频标记」开关控制是否参与聚类。
+
+## 地图引擎
+
+| 引擎 | 底图 | 密钥 | 坐标基准 |
+|---|---|---|---|
+| 原始坐标（id 仍是 `leaflet`） | ArcGIS 卫星/街道（默认）或 `--tile` 瓦片 | 不需要 | WGS-84 |
+| Google | 官方瓦片 `mt1.google.com/vt/lyrs=m\|s\|y` | 不需要 | 逐层不同（路网 GCJ-02 / 卫星·混合 WGS-84） |
+| 高德 | `webrd0*`（路网）/ `webst0*`（卫星·混合） | 不需要 | GCJ-02 |
+| 百度 | 百度 JS API | 要 AK | BD-09 |
+| 高德官方 | 高德 JS API 2.0（自带工具条/比例尺/路网卫星切换） | 要 key + 安全密钥 | GCJ-02 |
+
+- 壳页面默认高德（`PREFERRED_ENGINE='amap'`），`AMAP_TILES` 混合层排第一。
+- **默认底图不用 OSM 官方公共瓦片**：它们的瓦片使用政策不许应用嵌入，被识别出来直接
+  403「Access blocked」整屏黄黑图（早期「Leaflet」页签就是这么废的）。
+  改用 ArcGIS World Imagery / World Street Map（免密钥、WGS-84、国内可达，
+  见 `photonmap/tiles.py`）。**ArcGIS 的瓦片路径是 `{z}/{y}/{x}`**，与 OSM 的
+  `{z}/{x}/{y}` 相反，写反了会拿到错位置的瓦片。
+- 引擎标签「原始坐标」而不是「Leaflet」：这一页的价值是**零偏移看原始 WGS-84 坐标**
+  （高德是 GCJ-02、百度是 BD-09，都有几百米偏移）；渲染器仍是 Leaflet。
+- Google/高德都用 `leaflet.html` 渲染；切换底图必须按新基准重新取坐标并重建标记。
+- 高德「混合」= 卫星瓦片 + 透明路网叠加（`overlay` 字段）。
+- `--tile "名称=URL@gcj02"` 可带基准。
+- **`own_basemap`**：自带底图的引擎（百度、高德官方）坐标基准由引擎自己声明，不被 `--tile` 覆盖；
+  吃 `--tile` 的引擎（Leaflet 系）照旧跟随瓦片声明的基准。
+- **「高德官方」要两个凭据**：JS API Key 与安全密钥（2021-12-02 之后申请的 key 必须配）。
+  安全密钥要写进页面的 `window._AMapSecurityConfig`，且必须在高德脚本**之前**赋值。
+  凭据在 iframe 的 URL 里带着，所以访问日志里要脱敏（`live._redact_secrets`）。
+- 地图页可以导入 KML/KMZ/GPX/GeoJSON，解析与绘制都在前端 `templates/geo_import.js`。
+- 百度无 AK 时置灰；齿轮里可填 AK。
+
+## 页面与前端
+
+- 三套 SDK iframe 隔离，postMessage 通信，只认同源消息。
+- 消息：`pending-click`、`goto`、`move-photos`、`drag-move`、`move-result`、`thumb-ready`。
+- 侧栏宽度可拖、单击吸边；`#mapframe` 宽度自己算（`calc(100% - var(--side-w) - 6px)`）。
+- 模板变量：`asset_prefix`、`coord_system`、`tiles`、`pending`、`version`、`poll_ms`。
+
+## 服务端要点
+
+- `PhotoLibrary`：按 `(mtime, size, 旁车 mtime)` 判变化；`asset_key()` 路径哈希；`index.json` 缓存（`_INDEX_VERSION` 变了整份重扫）。
+- 大图 `/files/full/<key>` 按需转码，内存缓存 32 项 + 64MB 双封顶。
+- 静态资源复制到工作目录 `%LOCALAPPDATA%\photonmap\<hash>`。
+- 安全：目录穿越防护、Host/Origin/Sec-Fetch-Site 校验、POST 只收 JSON、安全响应头、iframe 不向不透明 origin 发消息、`/api/bye` 带 session。
+- 响应 gzip（≥1KB 文本）；`request_queue_size=128`；分组结果按版本缓存；`/api/photos?system=` 按引擎换基准。
+- 定位接口的 `write_exif` 可由请求覆盖（页面开关）。
+
+## 坐标系
+
+- `PhotoRecord.lat/lon` 永远 WGS-84；转换只在展示时（`coords.py`）。
+- GCJ-02 只在中国境内生效（境外原样返回）；GCJ→WGS 用 30 步迭代。
+- BD-09 偏移常量：正向 `+0.006`（lat）/ `+0.0065`（lon），逆向反之。
+- 导入的地理文件同样按 WGS-84 存储：文件自己的基准由 `sourceSystem` 标明，
+  画的时候按当前底图基准换算；底图换了要重画（`geo.redraw(system)`）。
+
+## 容器格式与 EXIF
+
+- `open_image()` 统一入口；`.livp` 是 zip（含 HEIC + MOV）。
+- 拍摄时间：文件名时间优先（`2026-10-01 100701` 等格式），其次 EXIF/容器。
+- `read_exif()` 不抛异常；`read_photo()` 无 GPS 且无 fallback 返回 None（视频无 GPS 直接跳过）。
+- 派生资源原子写（`.part` → 改名）；写入/改名遇同步软件锁定用 `fsutil` 重试。
+
+## 缩略图与导出
+
+- `thumbnail.ensure_thumbnails()` 序号命名（导出用）；serve 用路径哈希（照片增删不漂移）。
+- 导出器契约见 `photonmap/exporters/CLAUDE.md`。
+- 前端聚类/adapter/胶卷/灯箱细节见 `photonmap/templates/CLAUDE.md`。
+
+## CLI
+
+- 子命令：`scan` / `export` / `serve` / `locate`。
+- 密钥走环境变量：`GOOGLE_MAPS_API_KEY`、`BAIDU_MAP_AK`。
+- `--location` / `--locations` 兜底坐标；`locate` 支持 `--apply-candidates/--set/--clear/--embed-sidecars`。
+- 退出码：0 成功、1 没有带 GPS 的照片、2 路径不存在。
+
+## 打包（Windows 安装包）
+
+- 三份 Python 脚本（`create_master_setup.py` / `setup_builder.py` / `setup_launcher.py`）
+  各自独立、代码基本一致：下载 Inno Setup → 校验 SHA-256 → 校验 Authenticode 签名 →
+  收紧 ACL。`packaging/*.ps1` 是同一套逻辑的 PowerShell 版本。
+- **调 PowerShell 必须自己指定 `PSModulePath`**：机器上的环境变量常常把
+  PowerShell 7 的模块目录排在 Windows PowerShell 前面（装过 PS7 就有）。5.1 先在
+  那个目录里找到 `Microsoft.PowerShell.Security`，程序集不兼容加载失败，
+  `Get-Acl` 直接变成「找不到命令」——属主被解析成空串，ACL 检查误报成
+  「目录不可信」，真正的错误还被 stderr 丢掉。三个脚本统一走 `run_powershell()`
+  （5.1 配 WindowsPowerShell 模块目录，再退回 `pwsh`）；`.ps1` 脚本自己改
+  `$env:PSModulePath`。
+- **`Get-Acl` 失败要报错，不能静默当成「不可信」**：属主为空时直接抛异常，
+  否则真正的错误会被一句误导性的结论盖掉。
+

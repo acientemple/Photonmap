@@ -127,7 +127,7 @@ class Geocoder:
     def _sources(self, engine: str | None) -> list[tuple[str, object]]:
         """按选中的地图引擎给出一串数据源，前面的优先。"""
         osm = [("nominatim", self._nominatim), ("photon", self._photon)]
-        if engine == "amap":
+        if engine in ("amap", "amap-js"):
             # 高德没有免密钥的搜索接口：配了 key 就用高德官方，
             # 没有就用百度网页搜索兜底（国内覆盖比 OSM 好得多）。
             chain: list[tuple[str, object]] = []

@@ -24,3 +24,6 @@ docs/superpowers/
 # 调试截图
 /lightbox.png
 /locate-*.png
+
+# 根目录临时/调试截图（手册图片在 docs/images/ 下，不受影响）
+/*.png

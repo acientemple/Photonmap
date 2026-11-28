@@ -23,11 +23,12 @@
     return a === '' ? '' : a + ', ' + b;
   }
 
-  /* Escape 只交给最上层的 UI（灯箱 > 胶卷）。在 capture 阶段先定归属，
+  /* Escape 只交给最上层的 UI（灯箱 > 右键菜单 > 胶卷）。在 capture 阶段先定归属，
      这样与各组件 keydown 监听器的注册顺序无关。 */
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape') return;
     if (document.querySelector('.pm-backdrop.pm-open')) event.__pmEscOwner = 'lightbox';
+    else if (document.querySelector('.pm-menu.pm-open')) event.__pmEscOwner = 'menu';
     else if (document.querySelector('.pm-strip.pm-open')) event.__pmEscOwner = 'strip';
   }, true);
 
@@ -160,6 +161,8 @@
     this.onSelect = options.onSelect || function () {};
     /* 单张照片的标记可以被拖动改位置（只有 live 模式给这个回调） */
     this.onDrag = options.onDrag || null;
+    /* 右键标记：回调收到 (照片下标, clientX, clientY)，由模板弹菜单 */
+    this.onMarkerContext = options.onMarkerContext || null;
     this.markers = [];
     this.clusters = [];
     this.badges = [];
@@ -181,7 +184,14 @@
         self.markers.push(null);
         return;
       }
-      var handle = self.adapter.createMarker(p.lat, p.lon, p, function () { self.select(i); });
+      var handle = self.adapter.createMarker(
+        p.lat, p.lon, p, function () { self.select(i); }, 0,
+        self.onMarkerContext
+          ? (function (index) {
+              return function (cx, cy) { self.onMarkerContext(index, cx, cy); };
+            })(i)
+          : null
+      );
       self.markers.push(handle);
     });
 
@@ -376,6 +386,8 @@
     this.photos = photos || [];
     this.adapter = adapter;
     this.onSelect = options.onSelect || function () {};
+    /* 右键待确认标记：菜单里给的是「定位到这里…」而不是「改动位置」 */
+    this.onMarkerContext = options.onMarkerContext || null;
     this.markers = [];
     this.badges = [];
     this.init();
@@ -400,7 +412,12 @@
       /* 待确认的「?」标记压在已定位照片下面：
          同一位置有真有假时，点击优先给已定位的那张 */
       var handle = self.adapter.createMarker(
-        point.lat, point.lon, p, function () { self.select(i); }, -1000
+        point.lat, point.lon, p, function () { self.select(i); }, -1000,
+        self.onMarkerContext
+          ? (function (index) {
+              return function (cx, cy) { self.onMarkerContext(index, cx, cy); };
+            })(i)
+          : null
       );
       self.markers.push(handle);
     });
@@ -481,9 +498,15 @@
     this.photos = photos || [];
     this.onPick = options.onPick || function () {};
     this.onClose = options.onClose || function () {};
-    /* 胶卷里多选照片、一键移动到某个点（只有 serve 模式给这个能力） */
+    /* 改这个库的能力（只有 serve 模式给）：多选移动 / 导入 / 删除。
+       静态导出没有写盘的通路，三个回调都不给，工具栏整条不显示。 */
     this.onMoveSelected = options.onMoveSelected || null;
-    this.canMove = !!options.canMove && !!this.onMoveSelected;
+    this.onAddPhotos = options.onAddPhotos || null;
+    this.onTrashSelected = options.onTrashSelected || null;
+    /* 「返回」：把地图移回这一簇所在的位置 */
+    this.onReturn = options.onReturn || null;
+    this.canEdit = !!options.canEdit &&
+      !!(this.onMoveSelected || this.onAddPhotos || this.onTrashSelected);
     this.indices = [];
     this.rendered = [];
     this.keys = [];
@@ -496,13 +519,30 @@
   Filmstrip.prototype.build = function () {
     var root = document.createElement('div');
     root.className = 'pm-strip';
-    var bar = this.canMove ? [
+    /* 「改变位置」和「删除」是两个入口、同一个勾选态：点任一个进去，
+       进去之后两个动作按钮同时出现，用户点哪个就执行哪个。
+       不为删除单独做一套勾选逻辑。 */
+    var entries = [];
+    if (this.canEdit) {
+      if (this.onMoveSelected) {
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-move">移位</button>');
+      }
+      if (this.onAddPhotos) {
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-add">添加</button>');
+      }
+      if (this.onTrashSelected) {
+        entries.push('<button type="button" class="pm-strip-btn pm-strip-del">删除</button>');
+      }
+    }
+    var bar = entries.length ? [
       '<div class="pm-strip-bar">',
       '  <span class="pm-strip-info"></span>',
-      '  <button type="button" class="pm-strip-btn pm-strip-move">改变位置</button>',
+      entries.join(''),
       '  <button type="button" class="pm-strip-btn pm-strip-all" hidden>全选</button>',
-      '  <button type="button" class="pm-strip-btn pm-strip-apply" hidden>移动到…</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-apply" hidden>移位</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-trash pm-strip-danger" hidden>删除</button>',
       '  <button type="button" class="pm-strip-btn pm-strip-cancel" hidden>取消</button>',
+      '  <button type="button" class="pm-strip-btn pm-strip-return">返回</button>',
       '</div>'
     ].join('') : '';
     root.innerHTML = [
@@ -515,9 +555,13 @@
     this.track = root.querySelector('.pm-strip-track');
     this.info = root.querySelector('.pm-strip-info');
     this.moveBtn = root.querySelector('.pm-strip-move');
+    this.addBtn = root.querySelector('.pm-strip-add');
+    this.delBtn = root.querySelector('.pm-strip-del');
     this.allBtn = root.querySelector('.pm-strip-all');
     this.applyBtn = root.querySelector('.pm-strip-apply');
+    this.trashBtn = root.querySelector('.pm-strip-trash');
     this.cancelBtn = root.querySelector('.pm-strip-cancel');
+    this.returnBtn = root.querySelector('.pm-strip-return');
   };
 
   Filmstrip.prototype.bind = function () {
@@ -527,12 +571,17 @@
       self.close();
     });
 
-    if (this.canMove) {
-      this.moveBtn.addEventListener('click', function () { self.enterSelect(); });
-      this.allBtn.addEventListener('click', function () { self.toggleAll(); });
-      this.applyBtn.addEventListener('click', function () { self.applySelection(); });
-      this.cancelBtn.addEventListener('click', function () { self.exitSelect(); });
+    function on(node, handler) {
+      if (node) node.addEventListener('click', handler);
     }
+    on(this.moveBtn, function () { self.enterSelect(); });
+    on(this.delBtn, function () { self.enterSelect(); });
+    on(this.addBtn, function () { self.applyAdd(); });
+    on(this.allBtn, function () { self.toggleAll(); });
+    on(this.applyBtn, function () { self.applyMove(); });
+    on(this.trashBtn, function () { self.applyTrash(); });
+    on(this.cancelBtn, function () { self.exitSelect(); });
+    on(this.returnBtn, function () { self.applyReturn(); });
 
     this.track.addEventListener('click', function (event) {
       var node = event.target;
@@ -609,6 +658,8 @@
       self.track.appendChild(fig);
       self.rendered.push(index);
     });
+    /* 整簇照片都被删掉时别留一个空框在屏幕上 */
+    if (!this.rendered.length) { this.close(); return; }
     this.el.classList.add('pm-open');
     this.syncSelection();
   };
@@ -634,7 +685,7 @@
   };
 
   Filmstrip.prototype.exitSelect = function () {
-    if (!this.canMove) return;
+    if (!this.canEdit) return;
     this.selecting = false;
     this.selected = {};
     this.syncSelection();
@@ -672,32 +723,402 @@
 
   Filmstrip.prototype.syncSelection = function () {
     var self = this;
-    if (!this.canMove) return;
+    if (!this.canEdit) return;
     var count = this.selectedCount();
     var total = this.rendered.length;
-    this.el.classList.toggle('pm-selecting', this.selecting);
-    this.moveBtn.hidden = this.selecting;
-    this.allBtn.hidden = !this.selecting;
-    this.applyBtn.hidden = !this.selecting;
-    this.cancelBtn.hidden = !this.selecting;
-    this.applyBtn.disabled = count === 0;
-    this.applyBtn.textContent = count ? '移动到所选（' + count + '）' : '移动到…';
-    this.allBtn.textContent = count && count === total ? '取消全选' : '全选';
-    this.info.textContent = this.selecting
-      ? '点缩略图勾选要移动的照片'
-      : (this.photos.length ? '' : '');
+    var selecting = this.selecting;
+    this.el.classList.toggle('pm-selecting', selecting);
+
+    /* 按钮按回调是否存在生成，所以每个都可能为 null */
+    function show(node, visible) { if (node) node.hidden = !visible; }
+    show(this.moveBtn, !selecting);
+    show(this.addBtn, !selecting);
+    show(this.delBtn, !selecting);
+    show(this.allBtn, selecting);
+    show(this.applyBtn, selecting && !!this.onMoveSelected);
+    show(this.trashBtn, selecting && !!this.onTrashSelected);
+    show(this.cancelBtn, selecting);
+
+    if (this.applyBtn) {
+      this.applyBtn.disabled = count === 0;
+      this.applyBtn.textContent = count ? '移动到所选（' + count + '）' : '移动到…';
+    }
+    if (this.trashBtn) {
+      this.trashBtn.disabled = count === 0;
+      this.trashBtn.textContent = count ? '删除所选（' + count + '）' : '删除所选';
+    }
+    if (this.allBtn) this.allBtn.textContent = count && count === total ? '取消全选' : '全选';
+    if (this.info) {
+      this.info.textContent = selecting ? '点缩略图勾选照片，再选下面的操作' : '';
+    }
     Array.prototype.forEach.call(this.track.children, function (fig) {
       var k = Number(fig.dataset.index);
       fig.classList.toggle('pm-selected', !!self.selected[k]);
     });
   };
 
-  Filmstrip.prototype.applySelection = function () {
+  /* 「+ 添加照片」不进勾选态：导入的目标是整簇的位置，跟勾选无关。
+     传当前解析出的下标，模板据此算簇中心与所在文件夹。 */
+  Filmstrip.prototype.applyAdd = function () {
+    if (!this.onAddPhotos) return;
+    this.onAddPhotos(this.rendered.slice());
+  };
+
+  Filmstrip.prototype.applyMove = function () {
     var indices = this.selectedIndices();
     if (!indices.length || !this.onMoveSelected) return;
     var handler = this.onMoveSelected;
     this.exitSelect();
     handler(indices);
+  };
+
+  Filmstrip.prototype.applyTrash = function () {
+    var indices = this.selectedIndices();
+    if (!indices.length || !this.onTrashSelected) return;
+    var handler = this.onTrashSelected;
+    this.exitSelect();
+    handler(indices);
+  };
+
+  Filmstrip.prototype.applyReturn = function () {
+    if (this.onReturn) this.onReturn();
+  };
+
+  /* 右键菜单：和角标、胶卷一样是 body 级 fixed DOM 层，
+     三套地图共用，不依赖各家的 Popup / InfoWindow API（行为与 z-index 差异太大）。
+     items = [{label, danger, disabled, onSelect}] */
+  function ContextMenu(options) {
+    options = options || {};
+    this.onClose = options.onClose || function () {};
+    this.bound = false;
+    this.build();
+  }
+
+  ContextMenu.prototype.build = function () {
+    var root = document.createElement('div');
+    root.className = 'pm-menu';
+    document.body.appendChild(root);
+    this.el = root;
+  };
+
+  ContextMenu.prototype.isOpen = function () {
+    return this.el.classList.contains('pm-open');
+  };
+
+  ContextMenu.prototype.open = function (clientX, clientY, items) {
+    var self = this;
+    this.close(true);
+    this.el.innerHTML = '';
+    (items || []).forEach(function (item) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'pm-menu-item' + (item.danger ? ' pm-menu-danger' : '');
+      button.textContent = item.label || '';
+      if (item.disabled) {
+        button.disabled = true;
+      } else {
+        button.addEventListener('click', function () {
+          self.close();
+          if (item.onSelect) item.onSelect();
+        });
+      }
+      self.el.appendChild(button);
+    });
+    /* 先显示再量尺寸：贴着视口右/下边缘时要翻回来，不能溢出屏幕 */
+    this.el.classList.add('pm-open');
+    var width = this.el.offsetWidth;
+    var height = this.el.offsetHeight;
+    this.el.style.left = Math.min(Math.max(8, clientX), window.innerWidth - width - 8) + 'px';
+    this.el.style.top = Math.min(Math.max(8, clientY), window.innerHeight - height - 8) + 'px';
+    this.bind();
+  };
+
+  ContextMenu.prototype.close = function (silent) {
+    var wasOpen = this.isOpen();
+    this.el.classList.remove('pm-open');
+    this.unbind();
+    if (wasOpen && !silent) this.onClose();
+  };
+
+  /* 关闭时机挂在 open/close 上，不常驻：菜单没开时不该拦任何事件 */
+  ContextMenu.prototype.bind = function () {
+    if (this.bound) return;
+    var self = this;
+    this.bound = true;
+    this._onPointerDown = function (event) {
+      if (self.el.contains(event.target)) return;
+      self.close();
+    };
+    this._onKey = function (event) {
+      if (event.key !== 'Escape') return;
+      if (event.__pmEscOwner && event.__pmEscOwner !== 'menu') return;
+      self.close();
+    };
+    this._onViewport = function () { self.close(); };
+    document.addEventListener('pointerdown', this._onPointerDown, true);
+    document.addEventListener('keydown', this._onKey);
+    window.addEventListener('resize', this._onViewport);
+    window.addEventListener('scroll', this._onViewport, true);
+  };
+
+  ContextMenu.prototype.unbind = function () {
+    if (!this.bound) return;
+    this.bound = false;
+    document.removeEventListener('pointerdown', this._onPointerDown, true);
+    document.removeEventListener('keydown', this._onKey);
+    window.removeEventListener('resize', this._onViewport);
+    window.removeEventListener('scroll', this._onViewport, true);
+  };
+
+  /* 一句话的轻提示：复制坐标这类操作需要反馈，但 alert() 会挡住地图 */
+  var toastTimer = null;
+  function toast(text) {
+    var el = document.querySelector('.pm-toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'pm-toast';
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.classList.add('pm-open');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.classList.remove('pm-open');
+      toastTimer = null;
+    }, 1400);
+  }
+
+  /* ---------------------------------------------------------------- 视频缩略图
+     视频没有 Pillow 能解的帧，只能借浏览器的解码器在页面里截首帧，
+     传回服务端缓存（/api/thumb），之后就和照片的缩略图一样用。
+     截不出来的（多半是 HEVC 编解码不支持）只记一次，不再反复下载。 */
+
+  var VIDEO_PLACEHOLDER = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">' +
+    '<rect width="64" height="64" rx="10" fill="#1d242b" stroke="#4a5560" stroke-width="2"/>' +
+    '<path d="M26 20l16 12-16 12z" fill="#c3c9d0"/></svg>'
+  );
+  var VIDEO_MAX_BYTES = 200 * 1024 * 1024;
+  var VIDEO_FAILED_KEY = 'photonmap.videoThumbFailed';
+  var VIDEO_TIMEOUT_MS = 15000;
+
+  function videoFailedList() {
+    try {
+      var list = JSON.parse(localStorage.getItem(VIDEO_FAILED_KEY) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function rememberVideoFailure(key) {
+    try {
+      var list = videoFailedList();
+      if (list.indexOf(key) < 0) {
+        list.push(key);
+        if (list.length > 500) list = list.slice(list.length - 500);
+        localStorage.setItem(VIDEO_FAILED_KEY, JSON.stringify(list));
+      }
+    } catch (e) {}
+  }
+
+  /* photos 里只挑 kind==="video" 且还没有缩略图的；并发 2。
+     onThumb(key, thumbUrl, markerUrl) 由页面负责替换所有该 key 的图片。 */
+  /* 视频标记：不参与照片聚类（视频通常远少于照片），独立成一层，
+     好在图层控件里单独开关。 */
+  function VideoMarkers(photos, adapter, options) {
+    options = options || {};
+    this.adapter = adapter;
+    this.onSelect = options.onSelect || function () {};
+    this.onMarkerContext = options.onMarkerContext || null;
+    this.photos = [];
+    this.markers = [];
+    this.setPhotos(photos || []);
+  }
+
+  VideoMarkers.prototype.setPhotos = function (photos) {
+    var self = this;
+    this.clear();
+    this.photos = photos || [];
+    this.photos.forEach(function (photo, index) {
+      if (!validLatLng(photo.lat, photo.lon)) {
+        self.markers.push(null);
+        return;
+      }
+      var handle = self.adapter.createVideoMarker(
+        photo.lat,
+        photo.lon,
+        photo,
+        function () { self.onSelect(index, photo); },
+        self.onMarkerContext
+          ? (function (i) {
+              return function (cx, cy) { self.onMarkerContext(i, cx, cy); };
+            })(index)
+          : null
+      );
+      self.markers.push(handle);
+    });
+  };
+
+  VideoMarkers.prototype.clear = function () {
+    var self = this;
+    this.markers.forEach(function (handle) {
+      if (handle && self.adapter.removeMarker) self.adapter.removeMarker(handle);
+    });
+    this.markers = [];
+  };
+
+  VideoMarkers.prototype.destroy = function () { this.clear(); };
+
+  function VideoThumb(photos, options) {
+    options = options || {};
+    this.session = options.session || '';
+    this.onThumb = options.onThumb || function () {};
+    this.maxConcurrent = options.maxConcurrent || 2;
+    this.failed = videoFailedList();
+    this.seen = {};
+    this.queue = [];
+    this.running = 0;
+    this.setPhotos(photos || []);
+  }
+
+  VideoThumb.prototype.placeholder = function () { return VIDEO_PLACEHOLDER; };
+
+  VideoThumb.prototype.setPhotos = function (photos) {
+    var self = this;
+    photos.forEach(function (p) {
+      if (!p || p.kind !== 'video' || p.thumb) return;
+      if (self.failed.indexOf(p.key) >= 0 || self.seen[p.key]) return;
+      self.seen[p.key] = true;
+      self.watch(p);
+    });
+  };
+
+  /* 只截视口附近的视频：几百个视频同时预载会把磁盘和网络打满 */
+  VideoThumb.prototype.watch = function (photo) {
+    var self = this;
+    var img = this.findThumb(photo.key);
+    if (!window.IntersectionObserver || !img) {
+      this.enqueue(photo);
+      return;
+    }
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        self.enqueue(photo);
+      });
+    }, { rootMargin: '200px' });
+    observer.observe(img);
+  };
+
+  VideoThumb.prototype.findThumb = function (key) {
+    var selector = 'img[data-pm-key="' +
+      (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]';
+    return document.querySelector(selector);
+  };
+
+  VideoThumb.prototype.enqueue = function (photo) {
+    this.queue.push(photo);
+    this.pump();
+  };
+
+  VideoThumb.prototype.pump = function () {
+    var self = this;
+    while (this.running < this.maxConcurrent && this.queue.length) {
+      var photo = this.queue.shift();
+      this.running++;
+      this.extract(photo, function () {
+        self.running--;
+        self.pump();
+      });
+    }
+  };
+
+  VideoThumb.prototype.extract = function (photo, done) {
+    var self = this;
+    var finished = false;
+    var video = document.createElement('video');
+    var timer = null;
+    function finish(ok) {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      video.removeAttribute('src');
+      try { video.load(); } catch (e) {}
+      if (!ok) {
+        rememberVideoFailure(photo.key);
+        if (self.failed.indexOf(photo.key) < 0) self.failed.push(photo.key);
+      }
+      done();
+    }
+    if (!photo.media || (photo.size && photo.size > VIDEO_MAX_BYTES)) {
+      finish(false);
+      return;
+    }
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.addEventListener('error', function () { finish(false); });
+    video.addEventListener('loadeddata', function () {
+      try {
+        var target = isFinite(video.duration) && video.duration > 0.2
+          ? Math.min(0.1, video.duration / 2)
+          : 0;
+        if (target <= 0) { self.grab(video, photo, finish); return; }
+        video.currentTime = target;
+      } catch (e) { finish(false); }
+    });
+    video.addEventListener('seeked', function () { self.grab(video, photo, finish); });
+    timer = setTimeout(function () { finish(false); }, VIDEO_TIMEOUT_MS);
+    video.src = photo.media;
+  };
+
+  VideoThumb.prototype.grab = function (video, photo, finish) {
+    var self = this;
+    try {
+      var w = video.videoWidth;
+      var h = video.videoHeight;
+      if (!w || !h) { finish(false); return; }
+      var scale = Math.min(1, 640 / Math.max(w, h));
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob(function (blob) {
+        if (!blob) { finish(false); return; }
+        self.upload(photo.key, blob, finish);
+      }, 'image/jpeg', 0.8);
+    } catch (e) {
+      finish(false);
+    }
+  };
+
+  VideoThumb.prototype.upload = function (key, blob, finish) {
+    var self = this;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      var comma = text.indexOf(',');
+      var data = comma >= 0 ? text.slice(comma + 1) : text;
+      fetch('/api/thumb', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: self.session, key: key, data: data })
+      }).then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }).then(function (body) {
+        if (body && body.ok) {
+          self.onThumb(key, body.thumb, body.marker);
+          finish(true);
+        } else {
+          finish(false);
+        }
+      }).catch(function () { finish(false); });
+    };
+    reader.onerror = function () { finish(false); };
+    reader.readAsDataURL(blob);
   };
 
   function Lightbox(photos, options) {
@@ -718,7 +1139,10 @@
     var root = document.createElement('div');
     root.className = 'pm-backdrop';
     root.innerHTML = [
-      '<div class="pm-stage"><img class="pm-full" alt="" /></div>',
+      '<div class="pm-stage"><img class="pm-full" alt="" />' +
+      '<video class="pm-video" controls playsinline preload="metadata" hidden></video>' +
+      '<div class="pm-video-error" hidden></div>' +
+      '<button type="button" class="pm-live-btn" hidden>LIVE</button></div>',
       '<div class="pm-panel">',
       '  <div class="pm-info"></div>',
       '  <div class="pm-tools">',
@@ -737,6 +1161,9 @@
 
     this.el = root;
     this.img = root.querySelector('.pm-full');
+    this.video = root.querySelector('.pm-video');
+    this.videoError = root.querySelector('.pm-video-error');
+    this.liveBtn = root.querySelector('.pm-live-btn');
     this.info = root.querySelector('.pm-info');
     this.actions = root.querySelector('.pm-actions');
     this.counter = root.querySelector('.pm-counter');
@@ -746,6 +1173,16 @@
     var self = this;
 
     this.el.querySelector('.pm-close').addEventListener('click', function () { self.close(); });
+    /* livp：静态图上的 LIVE 按钮，点了播放内嵌视频 */
+    this.liveBtn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      self.playLivp();
+    });
+    /* 视频编码不受支持时（常见于 HEVC），<video> 只会静默失败 */
+    this.video.addEventListener('error', function () {
+      if (!self.video.getAttribute('src')) return;
+      self.showVideoError();
+    });
     this.el.querySelector('.pm-prev').addEventListener('click', function () { self.step(-1); });
     this.el.querySelector('.pm-next').addEventListener('click', function () { self.step(1); });
     /* 点图片本身、点图片外的空白、点背景都算关闭；但拖拽平移之后那一下不算 */
@@ -818,8 +1255,21 @@
     this.index = (index + this.photos.length) % this.photos.length;
     var p = this.photos[this.index];
 
-    this.img.src = p.full || p.thumb || '';
-    this.img.alt = p.name || '';
+    this.resetVideo();
+    if (p.kind === 'video') {
+      this.img.hidden = true;
+      this.img.removeAttribute('src');
+      this.liveBtn.hidden = true;
+      this.video.hidden = false;
+      this.video.src = p.media || '';
+      this.watchVideoSize();
+      this.tryPlay();
+    } else {
+      this.img.hidden = false;
+      this.img.src = p.full || p.thumb || '';
+      this.img.alt = p.name || '';
+      this.liveBtn.hidden = !p.livp_media;
+    }
     this.scale = 1;
     this.panX = 0;
     this.panY = 0;
@@ -879,7 +1329,68 @@
   };
 
   Lightbox.prototype.close = function () {
+    this.resetVideo();
     this.el.classList.remove('pm-open');
+  };
+
+  /* 切到别的照片或关闭灯箱时，把播放器停掉并清空 src，别让它在后台继续解码 */
+  Lightbox.prototype.resetVideo = function () {
+    if (!this.video) return;
+    try { this.video.pause(); } catch (e) {}
+    this.video.removeAttribute('src');
+    try { this.video.load(); } catch (e) {}
+    this.video.hidden = true;
+    this.videoError.hidden = true;
+  };
+
+  /* 打开视频（或 livp 的 LIVE）后直接播，不用再点播放键。
+     浏览器可能因自动播放策略拒绝（非用户手势时），忽略即可，用户仍可手动点。 */
+  Lightbox.prototype.tryPlay = function () {
+    var video = this.video;
+    if (!video) return;
+    var result = video.play();
+    if (result && result.catch) result.catch(function () {});
+  };
+
+  /* livp：在灯箱里切换到内嵌视频；关掉灯箱再打开会回到静态图 */
+  Lightbox.prototype.playLivp = function () {
+    var p = this.photos[this.index];
+    if (!p || !p.livp_media) return;
+    this.resetVideo();
+    this.img.hidden = true;
+    this.liveBtn.hidden = true;
+    this.video.hidden = false;
+    this.video.src = p.livp_media;
+    this.watchVideoSize();
+    this.tryPlay();
+  };
+
+  Lightbox.prototype.showVideoError = function () {    var p = this.photos[this.index];
+    this.video.hidden = true;
+    this.videoError.hidden = false;
+    /* 两种可能：浏览器不支持这个编码，或者服务端转码失败（缺 ffmpeg）。
+       分不出来，所以两种都写上，别让用户以为是浏览器的问题。 */
+    this.videoError.innerHTML = '视频播不出来（浏览器不支持该编码，或服务端转码失败），可 ' +
+      '<a href="' + esc((p && p.media) || '') + '" target="_blank" rel="noopener">打开原文件</a>';
+  };
+
+  /* 不支持的编码不一定触发 error：浏览器会把时间轴走完，但 videoWidth 一直是 0，
+     表现就是黑屏。所以元数据就绪后量一下画面尺寸，为 0 就当不支持。
+     注意：HEVC 视频首次点开要等服务端转码几秒，这期间 readyState 还是 0，
+     不能因此判成「不支持」——必须等真正拿到元数据（readyState >= 1）再判断。 */
+  Lightbox.prototype.watchVideoSize = function () {
+    var self = this;
+    var video = this.video;
+    if (!video) return;
+    var checked = false;
+    function check() {
+      if (checked || !video.getAttribute('src')) return;
+      if (video.readyState < 1) return;
+      checked = true;
+      if (video.videoWidth === 0) self.showVideoError();
+    }
+    video.addEventListener('loadedmetadata', check, { once: true });
+    setTimeout(check, 2500);
   };
 
   /* 打开全局图集（侧边栏点击、单独一簇的照片）。 */
@@ -913,9 +1424,12 @@
       var el = document.createElement('div');
       el.className = 'item';
       el.dataset.index = String(i);
+      var thumbSrc = p.thumb || (p.kind === 'video' ? VIDEO_PLACEHOLDER : '');
+      var imgHtml = thumbSrc
+        ? '<img src="' + esc(thumbSrc) + '" data-pm-key="' + esc(p.key || '') + '" loading="lazy" decoding="async" alt="" />'
+        : '<span class="noimg"></span>';
       el.innerHTML =
-        (p.thumb ? '<img src="' + esc(p.thumb) + '" alt="" />' : '<span class="noimg"></span>') +
-        '<span class="nm">' + esc(p.name) + '</span>';
+        imgHtml + '<span class="nm">' + esc(p.name) + '</span>';
       el.addEventListener('click', function () {
         Array.prototype.forEach.call(container.children, function (child) {
           child.classList.toggle('active', child === el);
@@ -1045,7 +1559,9 @@
     return { lat: lat, lon: lon };
   }
 
-  global.PhotoMap = {
+  /* 合并而不是覆盖：geo_import.js 也往 PhotoMap 上挂东西，
+     谁先加载都不能把对方的抹掉 */
+  global.PhotoMap = Object.assign(global.PhotoMap || {}, {
     esc: esc,
     num: num,
     coordText: coordText,
@@ -1053,7 +1569,12 @@
     ClusterView: ClusterView,
     PendingView: PendingView,
     Filmstrip: Filmstrip,
+    ContextMenu: ContextMenu,
+    toast: toast,
     Lightbox: Lightbox,
+    VideoThumb: VideoThumb,
+    VIDEO_PLACEHOLDER: VIDEO_PLACEHOLDER,
+    VideoMarkers: VideoMarkers,
     renderList: renderList,
     highlight: highlight,
     coordCount: coordCount,
@@ -1065,5 +1586,5 @@
       gcj02ToBd09: gcj02ToBd09,
       bd09ToGcj02: bd09ToGcj02
     }
-  };
+  });
 })(window);

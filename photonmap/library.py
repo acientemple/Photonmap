@@ -1,0 +1,789 @@
+"""照片库：扫描目录、解析 EXIF、生成派生资源、维护坐标与分组推断。
+
+从 ``server`` 拆出来的数据层；HTTP 服务在 ``live`` 里。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+from . import coords
+from .exif_reader import filename_timestamp, read_exif, read_photo
+from .exporters.html_base import photo_row
+from .ffmpeg_tools import extract_frame
+from .fsutil import write_text_atomic
+from .geo import prepare_timeline, suggest_sorted
+from .groups import infer
+from .locate import read_sidecar, sidecar_path
+from .models import PhotoRecord, finite_or_none
+from .scanner import MEDIA_EXTENSIONS, VIDEO_EXTENSIONS
+from .thumbnail import make_thumbnail, safe_stem
+from .video_meta import read_video_location
+
+log = logging.getLogger("photonmap.server")
+
+
+def _server_dep(name: str):
+    """取入口模块 ``photonmap.server`` 里的同名协作者。
+
+    ``server`` 继续 re-export 这些函数，测试会 monkeypatch
+    ``photonmap.server.<name>``；拆分类之后沿用它，行为与拆分前一致。
+    """
+    from . import server
+
+    return getattr(server, name)
+
+
+# 页面里引用静态资源时用的前缀（页面在 /map/xxx 下，相对路径会解析错）
+ASSET_PREFIX = "/files"
+
+
+_ASSET_KEY_CACHE: dict[str, str] = {}
+
+
+def asset_key(path: Path) -> str:
+    """按文件绝对路径生成稳定的资源名。
+
+    照片会随目录内容增删，序号命名会让已有资源的文件名漂移，
+    所以这里用路径哈希做前缀，保证同一张照片永远对应同一个文件。
+
+    结果按路径缓存：resolve() 在云盘目录上是一次真实的文件系统调用，
+    一次重建要调好几百次，不缓存的话光是取 key 就要一秒多。
+    """
+    cache_key = str(path)
+    cached = _ASSET_KEY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:10]
+    key = f"{digest}_{safe_stem(path)}"
+    _ASSET_KEY_CACHE[cache_key] = key
+    return key
+
+
+def _file_stamp(path: Path) -> tuple | None:
+    """文件的变化标记。
+
+    旁车文件的改动也要算进来——用户确认位置后只写旁车文件，
+    原图本身没动，不把它算进去的话缓存不会失效。
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    try:
+        sidecar_stamp = sidecar_path(path).stat().st_mtime
+    except OSError:
+        sidecar_stamp = 0.0
+    return (stat.st_mtime, stat.st_size, sidecar_stamp)
+
+
+def _sort_key(record: PhotoRecord) -> tuple:
+    """按拍摄时间排序；没有时间的排最后。
+
+    EXIF 里的时间有的是带时区的、有的是不带，直接比较会抛异常，
+    所以统一换成时间戳再比。
+    """
+    taken = record.taken_at
+    if taken is None:
+        return (1, 0.0, str(record.path))
+    try:
+        stamp = taken.timestamp()
+    except (OverflowError, OSError, ValueError):
+        stamp = 0.0
+    return (0, stamp, str(record.path))
+
+
+_INDEX_VERSION = 3
+
+
+def _record_to_json(record: PhotoRecord) -> dict:
+    return {
+        "path": str(record.path),
+        "lat": record.lat,
+        "lon": record.lon,
+        "altitude": finite_or_none(record.altitude),
+        "taken_at": record.taken_at.isoformat() if record.taken_at else None,
+        "source": record.source,
+        "kind": record.kind,
+        "livp": record.livp,
+        "thumbnail": str(record.thumbnail) if record.thumbnail else None,
+        "marker": str(record.marker) if record.marker else None,
+    }
+
+
+def _entry_to_json(entry: dict) -> dict:
+    return {
+        "name": entry["name"],
+        "stamp": list(entry["stamp"]),
+        "pending": bool(entry["pending"]),
+        "record": _record_to_json(entry["record"]),
+    }
+
+
+def _entry_from_json(raw) -> dict | None:
+    """还原一条索引缓存；格式不对就丢掉（宁可重扫，也不能用坏数据）。"""
+    if not isinstance(raw, dict):
+        return None
+    record_raw = raw.get("record")
+    stamp = raw.get("stamp")
+    if not isinstance(record_raw, dict) or not isinstance(stamp, list) or len(stamp) != 3:
+        return None
+    try:
+        taken_at = record_raw.get("taken_at")
+        record = PhotoRecord(
+            path=Path(record_raw["path"]),
+            lat=float(record_raw["lat"]),
+            lon=float(record_raw["lon"]),
+            altitude=record_raw.get("altitude"),
+            taken_at=datetime.fromisoformat(taken_at) if taken_at else None,
+            thumbnail=Path(record_raw["thumbnail"]) if record_raw.get("thumbnail") else None,
+            marker=Path(record_raw["marker"]) if record_raw.get("marker") else None,
+            source=record_raw.get("source", "exif"),
+            kind=record_raw.get("kind", "photo"),
+            livp=bool(record_raw.get("livp")),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {
+        "name": raw.get("name") or asset_key(record.path),
+        "record": record,
+        "stamp": tuple(stamp),
+        "pending": bool(raw.get("pending")),
+    }
+
+
+class PhotoLibrary:
+    """跟踪一个目录里的照片，并维护它们的派生资源。
+
+    照片分两类：**已定位**（EXIF 或旁车文件里有坐标）与
+    **待确认**（两者都没有）。待确认的会按同目录其它照片的拍摄时间
+    推断出候选位置，交给用户在地图上确认。
+
+    只在文件真正变化（增删改）时才重新解析 EXIF、重新生成缩略图，
+    其余情况直接复用，因此轮询的开销很小。
+    """
+
+    def __init__(
+        self,
+        root: Path | list[Path],
+        assets_dir: Path,
+        coord_system: str = "wgs84",
+        recursive: bool = True,
+        default_location: tuple[float, float] | None = None,
+        location_table: dict[str, tuple[float, float]] | None = None,
+        write_exif: bool = False,
+        backup_dir: Path | None = None,
+    ):
+        roots = [Path(item) for item in (root if isinstance(root, (list, tuple)) else [root])]
+        if not roots:
+            raise FileNotFoundError("至少要有一个照片目录")
+        self.roots = roots
+        # 多个根目录同名时（比如两个 photos 文件夹）只靠 basename 会撞车：
+        # 侧栏按文件夹合并时会把不相干照片并到一起，批处理就改错文件了
+        names = [item.name for item in roots]
+        self._root_labels = {
+            item: (f"{item.name}#{index + 1}" if names.count(item.name) > 1 else item.name)
+            for index, item in enumerate(roots)
+        }
+        # self.root 保留给只关心单个目录的老代码（导出器、CLI）
+        self.root = roots[0]
+        self.assets_dir = Path(assets_dir)
+        self.coord_system = coord_system
+        self.recursive = recursive
+        self.default_location = default_location
+        self.location_table = location_table or {}
+        self.write_exif = write_exif
+        self.backup_dir = backup_dir
+
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict] = {}
+        self._stamps: dict[str, tuple[float, int]] = {}
+        self._rows: list[dict] = []
+        self._pending: list[dict] = []
+        self._sources: dict[str, Path] = {}
+        # 原始记录（坐标一律 WGS-84），簇分组与位置读写都要用
+        self._located_records: list[PhotoRecord] = []
+        self._pending_records: list[PhotoRecord] = []
+        self._records_by_key: dict[str, PhotoRecord] = {}
+        self._version = 0
+        self._index_loaded = False
+        # 分组推断结果按版本缓存：库变了（version+1）才重算
+        self._groups_cache: dict[str, tuple[int, list[dict]]] = {}
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def _index_file(self) -> Path:
+        return self.assets_dir.parent / "index.json"
+
+    def _load_index(self) -> None:
+        """载入上次扫描的结果，第二次打开同一目录就不用再读 EXIF。"""
+        if self._index_loaded:
+            return
+        self._index_loaded = True
+        try:
+            data = json.loads(self._index_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict) or data.get("version") != _INDEX_VERSION:
+            return
+        stored = data.get("roots")
+        if isinstance(stored, list):
+            if [str(item) for item in self.roots] != stored:
+                return
+        elif len(self.roots) != 1 or data.get("root") != str(self.root):
+            # 老格式只记了一个 root
+            return
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, dict):
+            return
+        restored: dict[str, dict] = {}
+        for key, raw in raw_entries.items():
+            entry = _entry_from_json(raw)
+            if entry is None:
+                continue
+            record = entry["record"]
+            # 缩略图或标记图被删了就得重新生成，否则页面上是破图
+            if not (record.thumbnail and record.thumbnail.exists()):
+                continue
+            if not (record.marker and record.marker.exists()):
+                continue
+            restored[key] = entry
+        self._entries = restored
+
+    def _save_index(self) -> None:
+        payload = {
+            "version": _INDEX_VERSION,
+            "root": str(self.root),
+            "roots": [str(item) for item in self.roots],
+            "entries": {key: _entry_to_json(entry) for key, entry in self._entries.items()},
+        }
+        try:
+            write_text_atomic(self._index_file(), json.dumps(payload, ensure_ascii=False))
+        except OSError as exc:  # 缓存写不进去不影响正常使用
+            log.warning("索引缓存写入失败: %s", exc)
+
+    def refresh(self, progress=None) -> bool:
+        """重新扫描目录；内容有变化时返回 True。
+
+        progress(done, total) 每处理完一张照片回调一次，供启动器显示进度。
+        """
+        self._load_index()
+        files: list[Path] = []
+        seen: set[str] = set()
+        for base in self.roots:
+            try:
+                found = _server_dep("scan_directory")(
+                    base, recursive=self.recursive, extensions=MEDIA_EXTENSIONS
+                )
+            except FileNotFoundError:
+                log.warning("照片目录不存在，跳过：%s", base)
+                continue
+            for path in found:
+                key = str(path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                files.append(path)
+        files.sort()
+        stamps: dict[str, tuple] = {}
+        for path in files:
+            stamp = _file_stamp(path)
+            if stamp is not None:
+                stamps[str(path)] = stamp
+
+        with self._lock:
+            if stamps == self._stamps:
+                return False
+            self._rebuild(files, stamps, progress)
+            self._stamps = stamps
+            self._version += 1
+            self._save_index()
+            return True
+
+    def apply_sidecars(self, paths) -> int:
+        """写完（或删掉）旁车文件后，只更新这几张照片，不重新遍历目录。
+
+        确认一次位置如果重扫几千张照片的目录要好几秒，页面上就像卡住了。
+        返回实际更新的张数；一张都没更新时调用方可以退回整目录 refresh。
+        """
+        targets = [Path(path) for path in paths]
+        with self._lock:
+            keys = {str(path) for path in targets}
+            located = [r for r in self._located_records if str(r.path) not in keys]
+            pending = [
+                (r, asset_key(r.path))
+                for r in self._pending_records
+                if str(r.path) not in keys
+            ]
+            changed = 0
+            for path in targets:
+                key = str(path)
+                entry = self._entries.get(key)
+                if entry is None:
+                    continue
+                record, waiting = self._read_record(path)
+                source = record if record is not None else waiting
+                if source is None:
+                    continue
+                prepared = self._prepare(source, entry["name"])
+                if prepared is None:
+                    continue
+                entry["record"] = prepared
+                entry["pending"] = record is None
+                stamp = _file_stamp(path)
+                if stamp is not None:
+                    # 同步更新 stamp，免得下一次轮询又当成长了变化
+                    entry["stamp"] = stamp
+                    self._stamps[key] = stamp
+                if record is not None:
+                    located.append(prepared)
+                else:
+                    pending.append((prepared, entry["name"]))
+                changed += 1
+            if not changed:
+                return 0
+            self._reindex(
+                located, pending, {k: e["name"] for k, e in self._entries.items()}
+            )
+            self._version += 1
+            self._save_index()
+            return changed
+
+    def _read_record(self, path: Path) -> tuple[PhotoRecord | None, PhotoRecord | None]:
+        """读一张照片，返回 (已定位的记录, 待确认的记录)，两者至多一个非空。
+
+        优先级：旁车文件（人工标定过的位置）> EXIF GPS > --locations/--location 兜底。
+        旁车排在最前，是因为人工标定的位置必须能盖过相机 GPS——
+        否则「随时改一下位置」对已经有 GPS 的照片根本不生效。
+        """
+        fallback = self.location_table.get(path.name) or self.default_location
+
+        # 人工确认过的位置优先
+        sidecar = read_sidecar(path)
+        if sidecar is not None:
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                # 视频没有 EXIF，重建时必须沿用容器里的时间并保留 kind，
+                # 否则「改位置」会把视频悄悄变成照片记录
+                location = read_video_location(path)
+                return (
+                    PhotoRecord(
+                        path=path,
+                        lat=sidecar[0],
+                        lon=sidecar[1],
+                        altitude=location.altitude if location else None,
+                        taken_at=filename_timestamp(path)
+                        or (location.taken_at if location else None),
+                        source="sidecar",
+                        kind="video",
+                    ),
+                    None,
+                )
+            exif = read_exif(path)
+            return (
+                PhotoRecord(
+                    path=path,
+                    lat=sidecar[0],
+                    lon=sidecar[1],
+                    altitude=exif.altitude,
+                    taken_at=filename_timestamp(path) or exif.taken_at,
+                    source="sidecar",
+                ),
+                None,
+            )
+
+        record = read_photo(path, fallback=fallback)
+        if record is not None:
+            exif = read_exif(path)
+            return replace(record, source="exif" if exif.has_gps else "fallback"), None
+
+        # 视频没有 GPS 就彻底跳过：它本来也不该用 fallback 兜底，
+        # 更不能像照片那样进待确认队列
+        if path.suffix.lower() in VIDEO_EXTENSIONS:
+            return None, None
+
+        if fallback is None:
+            # 既没有坐标也没法推断 → 进入待确认队列
+            exif = read_exif(path)
+            return None, PhotoRecord(
+                path=path,
+                lat=0.0,
+                lon=0.0,
+                altitude=exif.altitude,
+                taken_at=filename_timestamp(path) or exif.taken_at,
+                source="none",
+            )
+        return None, None
+
+    def _rebuild(
+        self,
+        files: list[Path],
+        stamps: dict[str, tuple[float, int]],
+        progress=None,
+    ) -> None:
+        entries: dict[str, dict] = {}
+        located: list[PhotoRecord] = []
+        pending: list[tuple[PhotoRecord, str]] = []
+
+        total = len(files)
+        done = 0
+        # 先把需要重新解析/生成缩略图的挑出来；解码与编码在 Pillow 的 C 层，
+        # 放线程池里能真吃满多核。上百张照片的目录首次扫描会快好几倍。
+        todo: list[tuple[str, str, PhotoRecord, tuple, bool]] = []
+        for path in files:
+            key = str(path)
+            stamp = stamps[key]
+            cached = self._entries.get(key)
+            if cached and cached["stamp"] == stamp:
+                entries[key] = cached
+                if cached["pending"]:
+                    pending.append((cached["record"], cached["name"]))
+                else:
+                    located.append(cached["record"])
+                done += 1
+                if progress is not None:
+                    progress(done, total)
+                continue
+
+            record, waiting = self._read_record(path)
+            source = record if record is not None else waiting
+            if source is None:
+                done += 1
+                if progress is not None:
+                    progress(done, total)
+                continue
+            todo.append((key, asset_key(path), source, stamp, record is None))
+
+        if todo:
+            workers = min(8, os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                prepared_list = list(
+                    pool.map(lambda item: self._prepare(item[2], item[1]), todo)
+                )
+            for (key, name, _source, stamp, is_pending), prepared in zip(todo, prepared_list):
+                done += 1
+                if progress is not None:
+                    progress(done, total)
+                if prepared is None:
+                    # 图片还没同步完（解码失败），先不显示，免得地图上出现破图
+                    continue
+                entries[key] = {
+                    "name": name,
+                    "record": prepared,
+                    "stamp": stamp,
+                    "pending": is_pending,
+                }
+                if is_pending:
+                    pending.append((prepared, name))
+                else:
+                    located.append(prepared)
+
+        self._entries = entries
+        self._reindex(located, pending, {k: e["name"] for k, e in entries.items()})
+
+    def _prepare(self, record: PhotoRecord, name: str) -> PhotoRecord | None:
+        """生成缩略图与标记图；已存在则复用。解码不出来就返回 None。"""
+        thumbs = self.assets_dir / "thumbs"
+        markers = self.assets_dir / "markers"
+        thumbs.mkdir(parents=True, exist_ok=True)
+        markers.mkdir(parents=True, exist_ok=True)
+
+        thumb = thumbs / f"{name}.jpg"
+        marker = markers / f"{name}.jpg"
+        if record.kind == "video":
+            # 视频没有 Pillow 能解的帧：先用 ffmpeg 抽首帧；抽不出来就保留占位，
+            # 记录本身照常返回（不能像照片解码失败那样丢掉）
+            if not thumb.exists():
+                extract_frame(record.path, thumb)
+            if thumb.exists():
+                if not marker.exists():
+                    _server_dep("make_square_thumbnail")(thumb, marker)
+                return replace(record, thumbnail=thumb, marker=marker)
+            return record
+        if not thumb.exists():
+            make_thumbnail(record.path, thumb)
+        if not marker.exists() and thumb.exists():
+            # 标记图从缩略图裁，避免再解码一次原图（首次扫描能快近一倍）
+            _server_dep("make_square_thumbnail")(thumb, marker)
+        if not (thumb.exists() and marker.exists()):
+            return None
+        return replace(record, thumbnail=thumb, marker=marker)
+
+    def _reindex(
+        self,
+        located: list[PhotoRecord],
+        pending: list[tuple[PhotoRecord, str]],
+        names: dict[str, str] | None = None,
+    ) -> None:
+        """整理出前端要的行数据，并给待确认的照片算出候选位置。
+
+        names 是「路径 → 资源名」的现成映射（entries 里就有）：
+        不用再对每张照片跑一次 resolve() 去算哈希。
+        """
+        names = names or {}
+        located.sort(key=_sort_key)
+        rows: list[dict] = []
+        sources: dict[str, Path] = {}
+        for record in located:
+            key = str(record.path)
+            name = names.get(key) or asset_key(record.path)
+            sources[name] = record.path
+            row = photo_row(
+                record,
+                self.assets_dir,
+                coord_system=self.coord_system,
+                original="",
+                prefix=ASSET_PREFIX,
+            )
+            row["key"] = name
+            # 照片所在文件夹：导入对话框拿它当默认目标目录，
+            # 让新照片落进这一簇本来就在的那个相册
+            row["folder"] = self._folder_label(record)
+            # 大图由服务端按需转码，不落盘
+            row["full"] = f"{ASSET_PREFIX}/full/{name}"
+            row["original"] = f"api/original/{name}"
+            # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
+            row["media"] = f"/api/transcode/{name}"
+            row["livp_media"] = f"/api/livp/{name}" if record.livp else ""
+            try:
+                row["size"] = record.path.stat().st_size
+            except OSError:
+                row["size"] = 0
+            rows.append(row)
+
+        # 已定位照片按时间排一次序，给所有待确认照片复用，
+        # 否则每张都要重排一遍，几千张的目录会卡上几分钟
+        timeline = prepare_timeline(located)
+        pending_rows: list[dict] = []
+        for record, name in sorted(pending, key=lambda item: _sort_key(item[0])):
+            sources[name] = record.path
+            candidates = suggest_sorted(timeline, record)
+            row = photo_row(
+                record,
+                self.assets_dir,
+                coord_system=self.coord_system,
+                original="",
+                prefix=ASSET_PREFIX,
+            )
+            row["key"] = name
+            row["status"] = "pending"
+            row["folder"] = self._folder_label(record)
+            row["full"] = f"{ASSET_PREFIX}/full/{name}"
+            row["original"] = f"api/original/{name}"
+            # 视频播放用绝对路径：引擎页面在 /map/<engine> 下，相对路径会解析错
+            row["media"] = f"/api/transcode/{name}"
+            row["livp_media"] = f"/api/livp/{name}" if record.livp else ""
+            try:
+                row["size"] = record.path.stat().st_size
+            except OSError:
+                row["size"] = 0
+            # 候选给的是 WGS-84，跟同一行的 lat/lon 一样要换算到库基准，
+            # 否则照片坐标和候选坐标会落在两个基准上。
+            row["candidates"] = [
+                _shift_candidate(c.to_dict(), self.coord_system) for c in candidates
+            ]
+            row["candidate"] = row["candidates"][0] if row["candidates"] else None
+            pending_rows.append(row)
+
+        self._rows = rows
+        self._pending = pending_rows
+        self._sources = sources
+        self._located_records = list(located)
+        self._pending_records = [record for record, _ in pending]
+        self._records_by_key = {
+            asset_key(record.path): record
+            for record in list(located) + [record for record, _ in pending]
+        }
+
+    def rows(self, coord_system: str | None = None) -> dict:
+        """返回前端要的照片数据。
+
+        坐标基准不同要重新换算（百度是 BD-09，其余是 WGS-84）。
+        """
+        system = coord_system or self.coord_system
+        with self._lock:
+            if system == self.coord_system:
+                return {"photos": list(self._rows), "pending": list(self._pending)}
+            return {
+                "photos": [_shift_row(row, system, self.coord_system) for row in self._rows],
+                "pending": [_shift_pending(row, system, self.coord_system) for row in self._pending],
+            }
+
+    def source_of(self, name: str) -> Path | None:
+        with self._lock:
+            return self._sources.get(name)
+
+    def position_of(self, name: str) -> tuple[float, float] | None:
+        """某张照片当前的位置（WGS-84）；没有位置时返回 None。
+
+        待确认的照片在记录里的坐标是占位的 (0, 0)，不能当成真的位置，
+        否则「整簇平移」会把它们写到赤道附近去。
+        """
+        with self._lock:
+            record = self._records_by_key.get(name)
+        if record is None or record.source == "none":
+            return None
+        return record.lat, record.lon
+
+    def groups(self, coord_system: str | None = None) -> list[dict]:
+        """按拍摄时间把照片聚成簇，并给出簇级别的位置推断。
+
+        这是「规模化确定位置」的基础：一次出行里的照片本来就成簇，
+        簇内前后夹着的已定位照片可以插值出一个更准的点。
+        """
+        system = coord_system or self.coord_system
+        with self._lock:
+            cached = self._groups_cache.get(system)
+            if cached is not None and cached[0] == self._version:
+                return list(cached[1])
+            version = self._version
+            located = list(self._located_records)
+            pending = list(self._pending_records)
+
+        # 视频不参与照片的定位推断：容器时间与 EXIF 本地时间的时区口径不同，
+        # 混进时间轴会让照片的候选位置算偏
+        located = [record for record in located if record.kind != "video"]
+
+        result = []
+        for group in _server_dep("build_groups")(located, pending):
+            guess = infer(group, located_all=located)
+            item = {
+                "id": group.id,
+                "start": group.start.strftime("%Y-%m-%d %H:%M:%S") if group.start else "",
+                "end": group.end.strftime("%Y-%m-%d %H:%M:%S") if group.end else "",
+                "count": group.count,
+                "pending_count": group.pending_count,
+                "members": [asset_key(photo.path) for photo in group.photos],
+                "located_members": [asset_key(photo.path) for photo in group.located],
+                "pending_members": [asset_key(photo.path) for photo in group.pending],
+                "thumb": self._thumb_url(group.photos[0]) if group.photos else "",
+                # 照片所在文件夹：待确认照片大多没有坐标，文件夹是最可靠的
+                # 「同一地点（相册）」信号，侧栏按它合并分组
+                "folder": self._folder_label(group.photos[0]) if group.photos else "",
+                "guess": None,
+            }
+            if guess is not None:
+                lat, lon = coords.convert(
+                    guess.lat, guess.lon, system, source=coords.WGS84
+                )
+                data = guess.to_dict()
+                data["lat"] = round(lat, 7)
+                data["lon"] = round(lon, 7)
+                item["guess"] = data
+            result.append(item)
+
+        with self._lock:
+            # 推断要好几秒，库没变就直接复用（版本号变了才重算）
+            if version == self._version:
+                self._groups_cache[system] = (version, result)
+        return list(result)
+
+    def _folder_label(self, record: PhotoRecord) -> str:
+        """照片所在文件夹（相对照片根目录），根目录本身返回空串。
+
+        多个照片目录时前缀根目录名，免得两个目录下的同名子文件夹混在一起。
+        """
+        for root in self.roots:
+            try:
+                relative = record.path.parent.relative_to(root)
+            except ValueError:
+                continue
+            text = "" if str(relative) == "." else str(relative)
+            if len(self.roots) == 1:
+                return text
+            label = self._root_labels.get(root, root.name)
+            return f"{label}/{text}" if text else label
+        return record.path.parent.name
+
+    def _thumb_url(self, record: PhotoRecord) -> str:
+        """缩略图在页面上的 URL。"""
+        return self._asset_url(record.thumbnail) if record.thumbnail else ""
+
+    def _asset_url(self, path: Path | None) -> str:
+        """把派生资源路径转成页面里的 URL（/files/...）。"""
+        if not path:
+            return ""
+        try:
+            relative = Path(path).relative_to(self.assets_dir.parent).as_posix()
+        except ValueError:
+            return Path(path).as_posix()
+        _, _, rest = relative.partition("/")
+        return f"{ASSET_PREFIX}/{rest}" if rest else ""
+
+    def record_for(self, key: str) -> PhotoRecord | None:
+        with self._lock:
+            return self._records_by_key.get(key)
+
+    def set_video_thumb(self, key: str, thumb: Path, marker: Path) -> bool:
+        """前端截帧上传后更新内存里的缩略图；不动 version（避免触发分组重算）。"""
+        with self._lock:
+            record = self._records_by_key.get(key)
+            if record is None:
+                return False
+            updated = replace(record, thumbnail=thumb, marker=marker)
+            self._records_by_key[key] = updated
+            self._located_records = [
+                updated if item.path == updated.path else item
+                for item in self._located_records
+            ]
+            for row in self._rows:
+                if row.get("key") == key:
+                    row["thumb"] = self._asset_url(thumb)
+                    row["marker"] = self._asset_url(marker)
+            # 索引缓存里的记录也要同步，否则下次 _rebuild 复用旧 entry，
+            # 缩略图又会从行里消失（文件还在，只是记录不知道）
+            entry = self._entries.get(str(updated.path))
+            if entry is not None:
+                entry["record"] = updated
+            return True
+
+
+def _shift_candidate(candidate: dict, target: str, source: str = coords.WGS84) -> dict:
+    """把一个候选位置的坐标换算到目标基准。"""
+    moved = dict(candidate)
+    lat, lon = coords.convert(candidate["lat"], candidate["lon"], target, source=source)
+    moved["lat"] = round(lat, 7)
+    moved["lon"] = round(lon, 7)
+    return moved
+
+
+def _shift_row(row: dict, system: str, source: str = coords.WGS84) -> dict:
+    """把一行照片的坐标换算到另一个基准。
+
+    行里的坐标已经是库基准（self.coord_system）了，所以要带上 source，
+    否则会把已经偏移过的值当成 WGS-84 再偏一次。
+    """
+    moved = dict(row)
+    lat, lon = coords.convert(row["lat"], row["lon"], system, source=source)
+    moved["lat"] = round(lat, 7)
+    moved["lon"] = round(lon, 7)
+    return moved
+
+
+def _shift_pending(row: dict, system: str, source: str = coords.WGS84) -> dict:
+    """把待确认照片的候选坐标换算到另一个基准。"""
+    moved = dict(row)
+    candidates = []
+    for candidate in row.get("candidates") or []:
+        item = dict(candidate)
+        lat, lon = coords.convert(item["lat"], item["lon"], system, source=source)
+        item["lat"] = round(lat, 7)
+        item["lon"] = round(lon, 7)
+        candidates.append(item)
+    moved["candidates"] = candidates
+    moved["candidate"] = candidates[0] if candidates else None
+    return moved

@@ -1,0 +1,1243 @@
+/* 地理信息文件导入：解析 KML/KMZ/GPX/GeoJSON 并画到地图上。
+   纯逻辑部分不碰 document，方便在 node 里单测。
+
+   导入的文件来自互联网，一律当不可信数据：
+   - 名称/描述是**纯文本**，只能经 `textContent` 渲染；
+     要放进 HTML 必须用 `photo_map.js` 里现成的 `PhotoMap.esc()`。
+   - 颜色必须过正则校验（`validColor`）才准进 style。
+
+   已知限制（最小解析器的有意取舍）：
+   - 裸 `<`（合法 XML 不允许）处理不一致：后面跟空白 → 该段（到下一个 `>` 为止）
+     被当成坏标签跳过；后面跟非空白 → 会造出一个假元素。KML/GPX 里不会出现裸 `<`。 */
+(function (root, factory) {
+  'use strict';
+  var api = factory();
+  if (typeof module === 'object' && module.exports) {
+    module.exports = api;
+  } else {
+    root.PhotoMap = root.PhotoMap || {};
+    root.PhotoMap.Geo = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  /* TODO(Task 5-6): readKmz / createLayer / mount */
+
+  var ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+  /* HTML 那边额外认的实体（比 XML 预定义多一个 nbsp） */
+  var ENTITIES_HTML = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+  /* 去掉命名空间前缀并转小写：gx:Track -> track */
+  function localName(tag) {
+    var s = tag === undefined || tag === null ? '' : String(tag);
+    var i = s.indexOf(':');
+    if (i >= 0) s = s.slice(i + 1);
+    return s.toLowerCase();
+  }
+
+  /* 实体反转义：只认 XML 预定义实体与数字字符引用，未知实体原样保留。
+     extra 是额外要认的实体表（HTML 那边多一个 nbsp）；不传就只有 XML 预定义实体。 */
+  function decodeEntities(text, extra) {
+    var table = extra ? ENTITIES_HTML : ENTITIES;
+    return String(text).replace(
+      /&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g,
+      function (match, body) {
+        if (body.charAt(0) === '#') {
+          var hex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
+          var code = hex ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+          if (isNaN(code) || code < 0 || code > 0x10ffff) return match;
+          return String.fromCodePoint(code);
+        }
+        var key = body.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : match;
+      }
+    );
+  }
+
+  function makeNode(name) {
+    return { name: name, local: localName(name), attrs: {}, children: [], text: '' };
+  }
+
+  /* 找到开始标签的 '>'（跳过引号里的 '>'） */
+  function tagEnd(src, start) {
+    var quote = '';
+    for (var i = start + 1; i < src.length; i++) {
+      var c = src.charAt(i);
+      if (quote) {
+        if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === '>') return i;
+    }
+    return -1;
+  }
+
+  /* 跳过 <!DOCTYPE ...>（含内部子集 [...]） */
+  function skipDecl(src, start) {
+    var depth = 0;
+    for (var i = start + 2; i < src.length; i++) {
+      var c = src.charAt(i);
+      if (c === '[') depth++;
+      else if (c === ']') depth--;
+      else if (c === '>' && depth <= 0) return i + 1;
+    }
+    return src.length;
+  }
+
+  /* 解析标签上的属性：名字保留 ':' 前缀，值反转义 */
+  function parseAttrs(text) {
+    var attrs = {};
+    var i = 0;
+    while (i < text.length) {
+      while (i < text.length && /\s/.test(text.charAt(i))) i++;
+      if (i >= text.length) break;
+      var nameStart = i;
+      while (i < text.length && !/[\s=/]/.test(text.charAt(i))) i++;
+      if (i === nameStart) { i++; continue; }
+      var name = text.slice(nameStart, i);
+      while (i < text.length && /\s/.test(text.charAt(i))) i++;
+      var value = '';
+      if (text.charAt(i) === '=') {
+        i++;
+        while (i < text.length && /\s/.test(text.charAt(i))) i++;
+        var quote = text.charAt(i);
+        if (quote === '"' || quote === "'") {
+          i++;
+          var quotedStart = i;
+          while (i < text.length && text.charAt(i) !== quote) i++;
+          value = text.slice(quotedStart, i);
+          i++;
+        } else {
+          var bareStart = i;
+          while (i < text.length && !/[\s>]/.test(text.charAt(i))) i++;
+          value = text.slice(bareStart, i);
+        }
+      }
+      attrs[name] = decodeEntities(value);
+    }
+    return attrs;
+  }
+
+  /* 最小 XML 解析器：容忍畸形输入，任何情况下都不抛异常。
+     节点结构 { name, local, attrs, children, text }。 */
+  function parseXml(text) {
+    var src = text === undefined || text === null ? '' : String(text);
+    var root = null;
+    var stack = [];
+
+    function current() {
+      return stack.length ? stack[stack.length - 1] : null;
+    }
+
+    /* raw=true 表示 CDATA 片段，实体不解析 */
+    function addText(chunk, raw) {
+      var node = current();
+      if (!node) return;
+      node.text += raw ? chunk : decodeEntities(chunk);
+    }
+
+    /* 结束标签：匹配到栈上的元素就顺带把它上面的未闭合标签一起关掉；
+       找不到匹配就忽略（不抛异常）。 */
+    function closeTag(name) {
+      var want = localName(name);
+      for (var i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].local === want) {
+          stack.length = i;
+          return;
+        }
+      }
+    }
+
+    var i = 0;
+    while (i < src.length) {
+      var lt = src.indexOf('<', i);
+      if (lt < 0) {
+        addText(src.slice(i), false);
+        break;
+      }
+      if (lt > i) addText(src.slice(i, lt), false);
+
+      if (src.slice(lt, lt + 4) === '<!--') {
+        var commentEnd = src.indexOf('-->', lt + 4);
+        if (commentEnd < 0) break;
+        i = commentEnd + 3;
+        continue;
+      }
+      if (src.slice(lt, lt + 9) === '<![CDATA[') {
+        var cdataEnd = src.indexOf(']]>', lt + 9);
+        if (cdataEnd < 0) {
+          addText(src.slice(lt + 9), true);
+          break;
+        }
+        addText(src.slice(lt + 9, cdataEnd), true);
+        i = cdataEnd + 3;
+        continue;
+      }
+      if (src.slice(lt, lt + 2) === '<?') {
+        var piEnd = src.indexOf('?>', lt + 2);
+        if (piEnd < 0) break;
+        i = piEnd + 2;
+        continue;
+      }
+      if (src.slice(lt, lt + 2) === '<!') {
+        i = skipDecl(src, lt);
+        continue;
+      }
+      if (src.slice(lt, lt + 2) === '</') {
+        var closeEnd = src.indexOf('>', lt);
+        if (closeEnd < 0) break;
+        closeTag(src.slice(lt + 2, closeEnd).trim());
+        i = closeEnd + 1;
+        continue;
+      }
+
+      var end = tagEnd(src, lt);
+      if (end < 0) {
+        /* 引号没闭合（文件被截断就是这个形状）：退一步用第一个 '>' 当标签结尾，
+           实在没有就把标签算到文件末尾。别在这里 break —— 那样会把已经解析出来的
+           内容一起丢掉，用户只看到「导入成功但一条要素都没有」。 */
+        end = src.indexOf('>', lt + 1);
+        if (end < 0) end = src.length;
+      }
+      var body = src.slice(lt + 1, end);
+      var selfClosing = /\/\s*$/.test(body);
+      if (selfClosing) body = body.replace(/\/\s*$/, '');
+      var nameMatch = /^([^\s\/]+)/.exec(body);
+      if (!nameMatch) {
+        i = end + 1;
+        continue;
+      }
+      var node = makeNode(nameMatch[1]);
+      node.attrs = parseAttrs(body.slice(nameMatch[1].length));
+      var parent = current();
+      if (parent) {
+        parent.children.push(node);
+      } else if (!root) {
+        root = node;
+      }
+      if (!selfClosing) stack.push(node);
+      i = end + 1;
+    }
+
+    return root || makeNode('');
+  }
+
+  /* 只在后代里找，不含 node 自身。
+     用显式栈迭代遍历（深嵌套的畸形文件不能靠递归，否则爆调用栈），
+     顺序与递归的前序遍历一致：先父后子、同层按文档顺序。 */
+  function findAll(node, name) {
+    var want = localName(name);
+    var out = [];
+    if (!node || !node.children) return out;
+    var stack = [];
+    var i;
+    var kids = node.children;
+    for (i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    while (stack.length) {
+      var cur = stack.pop();
+      if (cur.local === want) out.push(cur);
+      var children = cur.children || [];
+      for (i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    }
+    return out;
+  }
+
+  function findFirst(node, name) {
+    var found = findAll(node, name);
+    return found.length ? found[0] : null;
+  }
+
+  /* 拼接匹配子节点的直接文本 */
+  function childText(node, name) {
+    if (!node || !node.children) return '';
+    var want = localName(name);
+    var out = '';
+    for (var i = 0; i < node.children.length; i++) {
+      if (node.children[i].local === want) out += node.children[i].text;
+    }
+    return out;
+  }
+
+  /* ---------------- 要素与样式 ---------------- */
+
+  /* 默认样式：线 #ff5533 宽 3，面填充 #ff553355（末两位是 alpha） */
+  var DEFAULT_COLOR = '#ff5533';
+  var DEFAULT_FILL_RGB = '#ff5533';
+  var DEFAULT_FILL_ALPHA = '55';
+  var DEFAULT_WIDTH = 3;
+
+  /* GeoJSON properties 的白名单：只有这几个字段会被取用，其余一律忽略 */
+  var NAME_KEYS = ['name', 'title', 'label'];
+  var DESC_KEYS = ['description', 'desc'];
+
+  /* 剥掉 HTML 标签得到纯文本。顺序很要紧，一步都不能换：
+     1. 先反转义实体 —— CDATA 里的实体按 CDATA 语义本就该保持字面量，
+        不先解就永远清不掉 `&lt;script&gt;`；
+     2. 再删标签；
+     3. 最后把残留的 < 也去掉 —— 像 `&lt;img src=x onerror=alert(1)`
+        这种没有闭合 > 的实体编码标签，前两步都清不掉。
+     三步做完，输出里不可能残留 < ：HTML 里只有 < 能开启标记，没有 < 就构不成任何标签，
+     即便将来有人误用 innerHTML 也安全。`>` 单独出现只是普通文本（正文里的「温度 > 30」），
+     留着比删掉好。 */
+  function stripHtml(text) {
+    var s = text === undefined || text === null ? '' : String(text);
+    s = decodeEntities(s, ENTITIES_HTML);
+    s = s.replace(/<[^>]*>/g, '');
+    s = s.replace(/</g, '');
+    return s.trim();
+  }
+
+  /* 颜色必须先过这一关才准进 style */
+  function validColor(value) {
+    var s = value === undefined || value === null ? '' : String(value).trim();
+    return /^#?[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(s);
+  }
+
+  /* CSS 风格的 #rrggbb / #rrggbbaa -> { color: '#rrggbb', alpha: 'aa'|null } */
+  function parseCssColor(value) {
+    if (!validColor(value)) return null;
+    var s = String(value).trim().toLowerCase();
+    if (s.charAt(0) === '#') s = s.slice(1);
+    return { color: '#' + s.slice(0, 6), alpha: s.length === 8 ? s.slice(6, 8) : null };
+  }
+
+  /* KML 的颜色是 aabbggrr -> { color: '#rrggbb', alpha: 'aa' }。
+     6 位按 rrggbb 解释（有些工具这么写），不合法返回 null（调用方退回默认色）。 */
+  function parseKmlColor(value) {
+    var s = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+    var m = /^([0-9a-f]{8})$/.exec(s);
+    if (m) {
+      var v = m[1];
+      return { color: '#' + v.slice(6, 8) + v.slice(4, 6) + v.slice(2, 4), alpha: v.slice(0, 2) };
+    }
+    m = /^([0-9a-f]{6})$/.exec(s);
+    if (m) return { color: '#' + m[1], alpha: 'ff' };
+    return null;
+  }
+
+  /* 第一个直接子节点（按本地名） */
+  function childNode(node, name) {
+    if (!node || !node.children) return null;
+    var want = localName(name);
+    for (var i = 0; i < node.children.length; i++) {
+      if (node.children[i].local === want) return node.children[i];
+    }
+    return null;
+  }
+
+  /* 统一要素结构：coords 一律 [lat, lon]（保持文件自己的基准） */
+  function makeFeature(type, coords, name, desc, style) {
+    return {
+      type: type,
+      coords: coords,
+      name: name || '',
+      desc: desc || '',
+      style: {
+        color: style.color,
+        width: style.width,
+        fill: style.fill
+      },
+      sourceSystem: 'wgs84'
+    };
+  }
+
+  function defaultStyle() {
+    return {
+      color: DEFAULT_COLOR,
+      width: DEFAULT_WIDTH,
+      fill: DEFAULT_FILL_RGB + DEFAULT_FILL_ALPHA
+    };
+  }
+
+  /* ---------------- KML ---------------- */
+
+  /* 文档级的样式表：<Style id="..."> 与 <StyleMap id="...">。
+     真实 KML（Google Earth 导出的）几乎都用 <styleUrl> 引用这里的样式，
+     不接上这条引用的话导入后全是默认色。
+
+     两点讲究：
+     - 字典用 Object.create(null)：普通对象上 id 为 '__proto__' 的 Style 会走
+       Object.prototype 的 setter，样式节点被当成原型，'text'/'children' 这些
+       原型链上的名字会被误命中；
+     - 只收文档级的 Style/StyleMap：Placemark 里内联的 <Style id="..."> 不算，
+       否则 id 撞车时可能顶掉真正的文档级样式。 */
+  function collectStyleTables(root) {
+    var styles = Object.create(null);
+    var maps = Object.create(null);
+    var i;
+    /* 迭代遍历（深嵌套不能递归）。skip 为真表示在 Placemark 或 Pair 子树里，
+       那里的 Style 是就地的、不是可被 styleUrl 引用的文档级样式。 */
+    var stack = [];
+    var kids = root.children || [];
+    for (i = kids.length - 1; i >= 0; i--) stack.push([kids[i], false]);
+    while (stack.length) {
+      var item = stack.pop();
+      var node = item[0];
+      var skip = item[1];
+      var collect = !skip;
+      if (node.local === 'placemark' || node.local === 'pair') skip = true;
+      if (collect && node.local === 'style' && node.attrs.id) styles[node.attrs.id] = node;
+      if (collect && node.local === 'stylemap' && node.attrs.id) maps[node.attrs.id] = node;
+      var children = node.children || [];
+      for (i = children.length - 1; i >= 0; i--) stack.push([children[i], skip]);
+    }
+    return { styles: styles, maps: maps };
+  }
+
+  /* styleUrl 的文本：'#style1' 或 'style1'，去掉前导 # */
+  function styleUrlId(text) {
+    var s = String(text === undefined || text === null ? '' : text).trim();
+    if (s.charAt(0) === '#') s = s.slice(1);
+    return s;
+  }
+
+  /* 按 id 找样式：先找 <Style>，再找 <StyleMap> 里 key=normal 的那一对。
+     StyleMap 的 Pair 里可能内联 <Style>，也可能再用 <styleUrl> 指向别处。
+     depth 有限制，免得 StyleMap 互相引用时绕圈。 */
+  function resolveStyleUrl(text, tables, depth) {
+    var id = styleUrlId(text);
+    if (!id || !tables) return null;
+    /* 只认自有属性：id 是文件里来的，不能碰到原型链上的东西 */
+    if (Object.prototype.hasOwnProperty.call(tables.styles, id)) return tables.styles[id];
+    if (!Object.prototype.hasOwnProperty.call(tables.maps, id)) return null;
+    var map = tables.maps[id];
+    if (!map) return null;
+    var level = depth || 0;
+    if (level > 3) return null;
+    var pairs = findAll(map, 'pair');
+    var fallback = null;
+    for (var i = 0; i < pairs.length; i++) {
+      /* KML 里 key 是子元素 <key>normal</key>，不是属性 */
+      var key = String(childText(pairs[i], 'key')).trim().toLowerCase();
+      var s = childNode(pairs[i], 'style');
+      if (!s) {
+        var pairUrl = childText(pairs[i], 'styleurl');
+        if (pairUrl) s = resolveStyleUrl(pairUrl, tables, level + 1);
+      }
+      if (!s) continue;
+      if (key === 'normal') return s;
+      if (!fallback) fallback = s;
+    }
+    return fallback;
+  }
+
+  /* Placemark 的样式节点：自己的 <Style> → <styleUrl> 指向的 <Style>
+     → <styleUrl> 指向的 <StyleMap> 里 key=normal 的那一对。
+     找不到就返回 null（调用方退回默认样式，不报错）。 */
+  function placemarkStyleNode(pm, tables) {
+    var direct = childNode(pm, 'style');
+    if (direct) return direct;
+    var url = childText(pm, 'styleurl');
+    if (!url) return null;
+    return resolveStyleUrl(url, tables, 0);
+  }
+
+  /* Placemark 的样式：LineStyle / PolyStyle / IconStyle 里的颜色与线宽。
+     颜色是 aabbggrr，转成 #rrggbb；alpha 存在 style.fill 的 alpha 位上。
+     读不到或非法就退回默认样式。 */
+  function kmlStyle(pm, tables) {
+    var st = defaultStyle();
+    var node = placemarkStyleNode(pm, tables);
+    if (!node) return st;
+    var outline = null, outlineAlpha = null;
+    var fill = null, fillAlpha = null;
+
+    var line = findFirst(node, 'linestyle');
+    if (line) {
+      var c = parseKmlColor(childText(line, 'color'));
+      if (c) { outline = c.color; outlineAlpha = c.alpha; }
+      var w = parseFloat(childText(line, 'width'));
+      if (isFinite(w) && w > 0) st.width = w;
+    }
+    var poly = findFirst(node, 'polystyle');
+    if (poly) {
+      var fc = parseKmlColor(childText(poly, 'fillcolor'));
+      if (fc) { fill = fc.color; fillAlpha = fc.alpha; }
+      var oc = parseKmlColor(childText(poly, 'color'));
+      if (oc) { outline = oc.color; if (!fill) outlineAlpha = oc.alpha; }
+    }
+    var icon = findFirst(node, 'iconstyle');
+    if (icon && !outline) {
+      var ic = parseKmlColor(childText(icon, 'color'));
+      if (ic) { outline = ic.color; outlineAlpha = ic.alpha; }
+    }
+
+    if (outline) st.color = outline;
+    st.fill = (fill || DEFAULT_FILL_RGB) + (fillAlpha || outlineAlpha || DEFAULT_FILL_ALPHA);
+    return st;
+  }
+
+  /* KML 的 coordinates：空格分隔，每段 lon,lat[,ele] */
+  function parseKmlCoordinates(text) {
+    var out = [];
+    var parts = String(text === undefined || text === null ? '' : text).split(/\s+/);
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var seg = parts[i].split(',');
+      var lon = parseFloat(seg[0]);
+      var lat = parseFloat(seg[1]);
+      if (isNaN(lon) || isNaN(lat)) continue;
+      out.push([lat, lon]);
+    }
+    return out;
+  }
+
+  /* 单个点：坐标是 "lon,lat"。有些工具写成 "lon lat"，单点时宽容一点，
+     否则这个点会被整条丢掉。 */
+  function parseKmlPoint(text) {
+    var s = String(text === undefined || text === null ? '' : text).trim();
+    if (!s) return null;
+    var coords = parseKmlCoordinates(s);
+    if (coords.length) return coords[0];
+    var parts = s.split(/\s+/);
+    if (parts.length < 2) return null;
+    var lon = parseFloat(parts[0]);
+    var lat = parseFloat(parts[1]);
+    if (isNaN(lon) || isNaN(lat)) return null;
+    return [lat, lon];
+  }
+
+  /* Polygon 只取外环（innerBoundaryIs 暂时忽略），环多于一条时取第一条 */
+  function kmlPolygonRing(polygon) {
+    var outer = childNode(polygon, 'outerboundaryis');
+    if (!outer) return [];
+    var ring = childNode(outer, 'linearring') || findFirst(outer, 'linearring');
+    if (!ring) return [];
+    return parseKmlCoordinates(childText(ring, 'coordinates'));
+  }
+
+  /* gx:Track 的 gx:coord：空格分隔的 lon lat [ele] */
+  function parseTrackCoords(track) {
+    var out = [];
+    var coords = findAll(track, 'coord');
+    for (var i = 0; i < coords.length; i++) {
+      var seg = String(coords[i].text).trim().split(/\s+/);
+      var lon = parseFloat(seg[0]);
+      var lat = parseFloat(seg[1]);
+      if (isNaN(lon) || isNaN(lat)) continue;
+      out.push([lat, lon]);
+    }
+    return out;
+  }
+
+  /* Placemark 里的几何：Point / LineString / Polygon / MultiGeometry / gx:Track */
+  function collectKmlGeometries(node, name, desc, style, out) {
+    var kids = node.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      var coords;
+      if (k.local === 'point') {
+        var p = parseKmlPoint(childText(k, 'coordinates'));
+        if (p) out.push(makeFeature('point', [p], name, desc, style));
+      } else if (k.local === 'linestring') {
+        coords = parseKmlCoordinates(childText(k, 'coordinates'));
+        if (coords.length) out.push(makeFeature('line', coords, name, desc, style));
+      } else if (k.local === 'polygon') {
+        coords = kmlPolygonRing(k);
+        if (coords.length) out.push(makeFeature('polygon', coords, name, desc, style));
+      } else if (k.local === 'multigeometry') {
+        collectKmlGeometries(k, name, desc, style, out);
+      } else if (k.local === 'multitrack') {
+        /* gx:MultiTrack：一堆 gx:Track，递归下去每段一条线 */
+        collectKmlGeometries(k, name, desc, style, out);
+      } else if (k.local === 'track') {
+        coords = parseTrackCoords(k);
+        if (coords.length) out.push(makeFeature('line', coords, name, desc, style));
+      }
+    }
+  }
+
+  function parseKml(text) {
+    var root = parseXml(text);
+    var features = [];
+    /* 先收文档级的样式表，Placemark 的 styleUrl 才找得到 */
+    var tables = collectStyleTables(root);
+    var placemarks = findAll(root, 'placemark');
+    for (var i = 0; i < placemarks.length; i++) {
+      var pm = placemarks[i];
+      var name = stripHtml(childText(pm, 'name'));
+      var desc = stripHtml(childText(pm, 'description'));
+      collectKmlGeometries(pm, name, desc, kmlStyle(pm, tables), features);
+    }
+    return features;
+  }
+
+  /* ---------------- GPX ---------------- */
+
+  /* trkpt / rtept / wpt 的坐标：lat、lon 是属性 */
+  function gpxPoint(node) {
+    var lat = parseFloat(node.attrs.lat);
+    var lon = parseFloat(node.attrs.lon);
+    if (isNaN(lat) || isNaN(lon)) return null;
+    return [lat, lon];
+  }
+
+  function gpxPoints(nodes) {
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var p = gpxPoint(nodes[i]);
+      if (p) out.push(p);
+    }
+    return out;
+  }
+
+  function parseGpx(text) {
+    var root = parseXml(text);
+    var features = [];
+
+    var trks = findAll(root, 'trk');
+    for (var i = 0; i < trks.length; i++) {
+      var trk = trks[i];
+      var name = stripHtml(childText(trk, 'name'));
+      var desc = stripHtml(childText(trk, 'desc'));
+      var segs = findAll(trk, 'trkseg');
+      for (var j = 0; j < segs.length; j++) {
+        var coords = gpxPoints(findAll(segs[j], 'trkpt'));
+        if (coords.length) features.push(makeFeature('line', coords, name, desc, defaultStyle()));
+      }
+    }
+
+    var rtes = findAll(root, 'rte');
+    for (var k = 0; k < rtes.length; k++) {
+      var rte = rtes[k];
+      var rcoords = gpxPoints(findAll(rte, 'rtept'));
+      if (rcoords.length) {
+        features.push(makeFeature('line', rcoords, stripHtml(childText(rte, 'name')),
+          stripHtml(childText(rte, 'desc')), defaultStyle()));
+      }
+    }
+
+    var wpts = findAll(root, 'wpt');
+    for (var w = 0; w < wpts.length; w++) {
+      var wpt = wpts[w];
+      var p = gpxPoint(wpt);
+      if (!p) continue;
+      features.push(makeFeature('point', [p], stripHtml(childText(wpt, 'name')),
+        stripHtml(childText(wpt, 'desc')), defaultStyle()));
+    }
+
+    return features;
+  }
+
+  /* ---------------- GeoJSON ---------------- */
+
+  /* 旧式的 crs 成员：只认 WGS-84，其余（投影坐标）直接拒绝，不做投影换算。
+     判定必须有锚点：子串匹配会把 `urn:...:3857:foo4326` 这种实际是 Web Mercator
+     的文件放行，坐标被当成 WGS-84 解释会偏到几千公里外。 */
+  var WGS84_CRS = [
+    'epsg:4326',
+    'crs84',
+    'urn:ogc:def:crs:ogc:1.3:crs84',
+    'urn:ogc:def:crs:ogc::crs84',
+    'urn:ogc:def:crs:epsg::4326',
+    'http://www.opengis.net/def/crs/epsg/0/4326'
+  ];
+
+  function isWgs84Crs(name) {
+    var s = String(name === undefined || name === null ? '' : name).trim().toLowerCase();
+    if (!s) return false;
+    if (WGS84_CRS.indexOf(s) >= 0) return true;
+    /* URN 形式做结构化解析：最后一段必须正好是 4326，且 epsg 必须作为
+       一个完整的段出现（不是子串）。这样 urn:ogc:def:crs:epsg:6.6:4326
+       这类老写法也认，而 urn:...:3857:foo4326 这种带尾巴的一律不认。 */
+    if (s.indexOf('urn:') !== 0) return false;
+    var parts = s.split(':');
+    if (parts.length < 2) return false;
+    if (parts[parts.length - 1] !== '4326') return false;
+    for (var i = 0; i < parts.length - 1; i++) {
+      if (parts[i] === 'epsg') return true;
+    }
+    return false;
+  }
+
+  function checkGeoJsonCrs(obj) {
+    if (!obj || !obj.crs) return;
+    var name = '';
+    if (obj.crs.properties && obj.crs.properties.name) name = String(obj.crs.properties.name);
+    else if (obj.crs.name) name = String(obj.crs.name);
+    name = name.trim();
+    if (isWgs84Crs(name)) return;
+    throw new Error('不支持的坐标系: ' + (name || '未知') + '（只支持 WGS-84 / EPSG:4326）');
+  }
+
+  /* properties 的白名单字段：取第一个有值的 */
+  function propertyText(props, keys) {
+    if (!props || typeof props !== 'object') return '';
+    for (var i = 0; i < keys.length; i++) {
+      var v = props[keys[i]];
+      if (v === undefined || v === null || typeof v === 'object') continue;
+      var s = stripHtml(String(v));
+      if (s) return s;
+    }
+    return '';
+  }
+
+  function pickColor(props, keys) {
+    for (var i = 0; i < keys.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(props, keys[i])) continue;
+      var c = parseCssColor(props[keys[i]]);
+      if (c) return c;
+    }
+    return null;
+  }
+
+  /* GeoJSON properties 里的样式：颜色要校验，不合法就退回默认 */
+  function geoJsonStyle(props) {
+    var st = defaultStyle();
+    if (!props || typeof props !== 'object') return st;
+    var alpha = null;
+    var c = pickColor(props, ['stroke', 'color', 'marker-color']);
+    if (c) {
+      st.color = c.color;
+      if (c.alpha) alpha = c.alpha;
+    }
+    var f = pickColor(props, ['fill']);
+    if (f) st.fill = f.color + (f.alpha || alpha || DEFAULT_FILL_ALPHA);
+    else if (alpha) st.fill = DEFAULT_FILL_RGB + alpha;
+    var w = Number(props['stroke-width']);
+    if (isFinite(w) && w > 0) st.width = w;
+    return st;
+  }
+
+  /* GeoJSON 坐标是 [lon, lat] -> 输出 [lat, lon] */
+  function geoJsonRing(ring) {
+    var out = [];
+    if (!ring || !ring.length) return out;
+    for (var i = 0; i < ring.length; i++) {
+      var c = ring[i];
+      if (!c || c.length < 2) continue;
+      var lon = Number(c[0]);
+      var lat = Number(c[1]);
+      if (isNaN(lon) || isNaN(lat)) continue;
+      out.push([lat, lon]);
+    }
+    return out;
+  }
+
+  function geoJsonPoint(coords) {
+    if (!coords || coords.length < 2) return null;
+    var lon = Number(coords[0]);
+    var lat = Number(coords[1]);
+    if (isNaN(lon) || isNaN(lat)) return null;
+    return [lat, lon];
+  }
+
+  function collectGeoJsonGeometry(geom, name, desc, style, out) {
+    if (!geom || typeof geom !== 'object') return;
+    var type = String(geom.type || '').toLowerCase();
+    var i, c, ring;
+    if (type === 'point') {
+      c = geoJsonPoint(geom.coordinates);
+      if (c) out.push(makeFeature('point', [c], name, desc, style));
+    } else if (type === 'multipoint') {
+      var pts = geom.coordinates || [];
+      for (i = 0; i < pts.length; i++) {
+        c = geoJsonPoint(pts[i]);
+        if (c) out.push(makeFeature('point', [c], name, desc, style));
+      }
+    } else if (type === 'linestring') {
+      ring = geoJsonRing(geom.coordinates);
+      if (ring.length) out.push(makeFeature('line', ring, name, desc, style));
+    } else if (type === 'multilinestring') {
+      var lines = geom.coordinates || [];
+      for (i = 0; i < lines.length; i++) {
+        ring = geoJsonRing(lines[i]);
+        if (ring.length) out.push(makeFeature('line', ring, name, desc, style));
+      }
+    } else if (type === 'polygon') {
+      /* 只取外环，内环（洞）暂时忽略 */
+      ring = geoJsonRing((geom.coordinates || [])[0]);
+      if (ring.length) out.push(makeFeature('polygon', ring, name, desc, style));
+    } else if (type === 'multipolygon') {
+      var polys = geom.coordinates || [];
+      for (i = 0; i < polys.length; i++) {
+        ring = geoJsonRing((polys[i] || [])[0]);
+        if (ring.length) out.push(makeFeature('polygon', ring, name, desc, style));
+      }
+    } else if (type === 'geometrycollection') {
+      var geoms = geom.geometries || [];
+      for (i = 0; i < geoms.length; i++) {
+        collectGeoJsonGeometry(geoms[i], name, desc, style, out);
+      }
+    }
+  }
+
+  function collectGeoJson(obj, out) {
+    if (!obj || typeof obj !== 'object') return;
+    /* 嵌在里面的 FeatureCollection 也可能自带 crs，一并查 */
+    checkGeoJsonCrs(obj);
+    var type = String(obj.type || '').toLowerCase();
+    var i;
+    if (type === 'featurecollection') {
+      var list = obj.features || [];
+      for (i = 0; i < list.length; i++) collectGeoJson(list[i], out);
+      return;
+    }
+    if (type === 'feature') {
+      var props = obj.properties || {};
+      var name = propertyText(props, NAME_KEYS);
+      var desc = propertyText(props, DESC_KEYS);
+      collectGeoJsonGeometry(obj.geometry, name, desc, geoJsonStyle(props), out);
+      return;
+    }
+    if (type === 'geometrycollection') {
+      var geoms = obj.geometries || [];
+      for (i = 0; i < geoms.length; i++) collectGeoJsonGeometry(geoms[i], '', '', defaultStyle(), out);
+      return;
+    }
+    /* 裸的几何对象 */
+    collectGeoJsonGeometry(obj, '', '', defaultStyle(), out);
+  }
+
+  function parseGeoJson(obj) {
+    if (typeof obj === 'string') {
+      try {
+        obj = JSON.parse(obj);
+      } catch (e) {
+        throw new Error('不是有效的 JSON');
+      }
+    }
+    if (!obj || typeof obj !== 'object') throw new Error('GeoJSON 内容为空');
+    checkGeoJsonCrs(obj);
+    var features = [];
+    collectGeoJson(obj, features);
+    return features;
+  }
+
+  /* ---------------- 分派 ---------------- */
+
+  /* 按小写扩展名分派；.json 也当 geojson */
+  function parse(text, filename) {
+    var name = filename === undefined || filename === null ? '' : String(filename);
+    var lower = name.toLowerCase();
+    var dot = lower.lastIndexOf('.');
+    var ext = dot >= 0 ? lower.slice(dot + 1) : '';
+    if (ext === 'kml') return { features: parseKml(text), format: 'kml' };
+    if (ext === 'gpx') return { features: parseGpx(text), format: 'gpx' };
+    if (ext === 'geojson' || ext === 'json') {
+      return { features: parseGeoJson(text), format: 'geojson' };
+    }
+    throw new Error('不支持的文件类型: ' + name);
+  }
+
+  /* ---------------- KMZ（就是 zip） ----------------
+
+     浏览器没有 zip 库，这里只解析 zip 的结构本身，不整包解压：
+     末尾的 End of Central Directory 记着中央目录在哪、里面有几个条目；
+     每个条目再指回自己的本地头，本地头后面才是数据。
+     只支持 stored（0）与 deflate（8）两种压缩方式 —— 这两种覆盖了绝大多数 KMZ。 */
+
+  var ZIP_EOCD = 0x06054b50;
+  var ZIP_CENTRAL = 0x02014b50;
+  var ZIP_LOCAL = 0x04034b50;
+
+  function u16(bytes, offset) {
+    return bytes[offset] | (bytes[offset + 1] << 8);
+  }
+
+  function u32(bytes, offset) {
+    return (bytes[offset] | (bytes[offset + 1] << 8) |
+            (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+  }
+
+  function decodeUtf8(bytes) {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  /* 末尾的 EOCD 前面可能还有最多 65535 字节的注释，所以要往回扫 */
+  function findEndOfCentralDirectory(bytes) {
+    var limit = Math.max(0, bytes.length - 22 - 65535);
+    for (var i = bytes.length - 22; i >= limit; i--) {
+      if (u32(bytes, i) === ZIP_EOCD) return i;
+    }
+    return -1;
+  }
+
+  async function inflateRaw(bytes) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('当前浏览器不支持 KMZ，请改用 .kml');
+    }
+    var stream = new Blob([bytes]).stream()
+      .pipeThrough(new DecompressionStream('deflate-raw'));
+    var buffer = await new Response(stream).arrayBuffer();
+    return new Uint8Array(buffer);
+  }
+
+  /* 读出 zip 里的全部条目：[{ name, bytes }]，按中央目录的顺序 */
+  async function readZip(buffer) {
+    var bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    var eocd = findEndOfCentralDirectory(bytes);
+    if (eocd < 0) throw new Error('这不是一个有效的 KMZ（zip）文件');
+    var count = u16(bytes, eocd + 10);
+    var pos = u32(bytes, eocd + 16);
+    var entries = [];
+    var i;
+    for (i = 0; i < count; i++) {
+      if (u32(bytes, pos) !== ZIP_CENTRAL) break;
+      var method = u16(bytes, pos + 10);
+      var compSize = u32(bytes, pos + 20);
+      var nameLen = u16(bytes, pos + 28);
+      var extraLen = u16(bytes, pos + 30);
+      var commentLen = u16(bytes, pos + 32);
+      var localOffset = u32(bytes, pos + 42);
+      entries.push({
+        name: decodeUtf8(bytes.subarray(pos + 46, pos + 46 + nameLen)),
+        method: method,
+        compSize: compSize,
+        localOffset: localOffset
+      });
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+    /* 数据在本地头后面。本地头里的文件名/extra 长度可能与中央目录写的不一样，
+       所以要重新读一遍本地头再定位数据起点，不能直接拿中央目录的偏移。 */
+    var out = [];
+    for (i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      if (u32(bytes, entry.localOffset) !== ZIP_LOCAL) {
+        throw new Error('KMZ 里的条目损坏: ' + entry.name);
+      }
+      var start = entry.localOffset + 30 + u16(bytes, entry.localOffset + 26) +
+                  u16(bytes, entry.localOffset + 28);
+      var raw = bytes.subarray(start, start + entry.compSize);
+      if (entry.method === 0) {
+        out.push({ name: entry.name, bytes: raw });
+      } else if (entry.method === 8) {
+        out.push({ name: entry.name, bytes: await inflateRaw(raw) });
+      } else {
+        throw new Error('不支持的压缩方式: ' + entry.method);
+      }
+    }
+    return out;
+  }
+
+  /* KMZ 里取第一个 .kml。KMZ 里的图片用不上（点标记统一自绘），所以只取 kml。 */
+  async function readKmz(buffer) {
+    var entries = await readZip(buffer);
+    for (var i = 0; i < entries.length; i++) {
+      var name = String(entries[i].name).toLowerCase();
+      if (name.length > 4 && name.slice(-4) === '.kml') {
+        return { name: entries[i].name, text: decodeUtf8(entries[i].bytes) };
+      }
+    }
+    throw new Error('KMZ 里没有找到 .kml');
+  }
+
+  /* ---------------- 图层 ----------------
+
+     导入的要素一律先折成 WGS-84 存着（内部只有一种基准），
+     画到地图上的时候再按当前底图基准换算一遍。
+     底图基准变了（Leaflet 换底图）就 redraw 一次。 */
+
+  var GEO_DEFAULT_COLOR = '#ff5533';
+  var GEO_DEFAULT_WIDTH = 3;
+  var GEO_DEFAULT_FILL = '#ff553355';
+
+  function normalizeGeoStyle(style) {
+    var s = style || {};
+    var width = Number(s.width);
+    return {
+      color: s.color || GEO_DEFAULT_COLOR,
+      width: isFinite(width) && width > 0 ? width : GEO_DEFAULT_WIDTH,
+      fill: s.fill || GEO_DEFAULT_FILL
+    };
+  }
+
+  function createLayer(adapter, options) {
+    var opts = options || {};
+    var convert = opts.convert;
+    if (typeof convert !== 'function') {
+      throw new Error('createLayer 需要 convert 函数');
+    }
+    var system = opts.system || 'wgs84';
+    var items = [];
+
+    function mapCoords(coords, target, source) {
+      var out = [];
+      for (var i = 0; i < coords.length; i++) {
+        var p = convert(coords[i][0], coords[i][1], target, source);
+        out.push([p.lat, p.lon]);
+      }
+      return out;
+    }
+
+    function draw(item) {
+      var coords = mapCoords(item.wgsCoords, system);
+      var style = normalizeGeoStyle(item.feature.style);
+      if (item.feature.type === 'point') {
+        item.handle = adapter.createGeoPoint(
+          coords[0][0], coords[0][1], style,
+          function () {
+            if (typeof opts.onSelect === 'function') opts.onSelect(item.feature);
+          }
+        );
+      } else if (item.feature.type === 'polygon') {
+        item.handle = adapter.createGeoArea(coords, style);
+      } else {
+        item.handle = adapter.createGeoLine(coords, style);
+      }
+    }
+
+    var layer = {
+      /* 加要素：features 里每项的 sourceSystem 说明它自己的坐标是什么基准。
+         返回真正加进去的条数（坐标为空或非法的会跳过）。 */
+      addFeatures: function (features) {
+        var added = 0;
+        var list = features || [];
+        for (var i = 0; i < list.length; i++) {
+          var feature = list[i];
+          if (!feature || !feature.coords || !feature.coords.length) continue;
+          var item = {
+            feature: feature,
+            wgsCoords: mapCoords(feature.coords, 'wgs84', feature.sourceSystem || 'wgs84')
+          };
+          draw(item);
+          items.push(item);
+          added++;
+        }
+        return added;
+      },
+      /* 清空：把画出来的都收掉 */
+      clear: function () {
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].handle) adapter.removeGeo(items[i].handle);
+        }
+        items = [];
+      },
+      /* 换底图基准：先收掉旧的，再按新基准重画 */
+      redraw: function (newSystem) {
+        var old = items;
+        items = [];
+        system = newSystem || system;
+        for (var i = 0; i < old.length; i++) {
+          if (old[i].handle) adapter.removeGeo(old[i].handle);
+          draw(old[i]);
+          items.push(old[i]);
+        }
+      },
+      /* 视野移到所有要素的范围 */
+      fit: function () {
+        var box = layer.bounds();
+        if (!box) return;
+        adapter.fitBounds(box.minLat, box.minLon, box.maxLat, box.maxLon);
+      },
+      /* 整层显隐 */
+      setVisible: function (visible) {
+        if (typeof adapter.setGeoVisible === 'function') {
+          adapter.setGeoVisible(visible);
+        }
+      },
+      count: function () {
+        return items.length;
+      },
+      /* 要素范围（WGS-84）：没有要素时返回 null */
+      bounds: function () {
+        if (!items.length) return null;
+        var box = {
+          minLat: Infinity, minLon: Infinity,
+          maxLat: -Infinity, maxLon: -Infinity
+        };
+        for (var i = 0; i < items.length; i++) {
+          var coords = items[i].wgsCoords;
+          for (var j = 0; j < coords.length; j++) {
+            var lat = coords[j][0];
+            var lon = coords[j][1];
+            if (lat < box.minLat) box.minLat = lat;
+            if (lat > box.maxLat) box.maxLat = lat;
+            if (lon < box.minLon) box.minLon = lon;
+            if (lon > box.maxLon) box.maxLon = lon;
+          }
+        }
+        return box;
+      }
+    };
+    return layer;
+  }
+
+  /* ---------------- 导入工具 ----------------
+
+     工具条、文件选择框、源基准下拉、信息条都在这里建，
+     地图模板只要调一次 mount()，四个模板就不用各写一遍跑偏。 */
+
+  function mount(container, adapter, options) {
+    var opts = options || {};
+
+    function report(text) {
+      if (typeof opts.onStatus === 'function') {
+        opts.onStatus(text);
+        return;
+      }
+      /* photo_map.js 的 toast 是全局的；node 里没有 window，就安静地跳过 */
+      var pm = (typeof window !== 'undefined') ? window.PhotoMap : null;
+      if (pm && typeof pm.toast === 'function') pm.toast(text);
+    }
+
+    var layer = createLayer(adapter, {
+      convert: opts.convert,
+      system: opts.system,
+      onSelect: function (feature) { showInfo(feature); }
+    });
+
+    /* 左上角那列工具：容器已经有了就复用，四个引擎的工具都排在同一列里 */
+    var tools = container.querySelector('.pm-map-tools');
+    if (!tools) {
+      tools = document.createElement('div');
+      tools.className = 'pm-map-tools';
+      container.appendChild(tools);
+    }
+
+    function makeButton(text, title, handler) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'pm-tool';
+      button.textContent = text;
+      button.title = title;
+      button.addEventListener('click', handler);
+      tools.appendChild(button);
+      return button;
+    }
+
+    /* 源坐标基准：KML/GPX/GeoJSON 规范上是 WGS-84，
+       但国内不少工具导出的其实是 GCJ-02，所以让用户自己选 */
+    var source = document.createElement('select');
+    source.className = 'pm-geo-source';
+    source.title = '导入文件的源坐标基准';
+    [['wgs84', 'WGS-84'], ['gcj02', 'GCJ-02']].forEach(function (pair) {
+      var option = document.createElement('option');
+      option.value = pair[0];
+      option.textContent = pair[1];
+      source.appendChild(option);
+    });
+    tools.appendChild(source);
+
+    var fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.kml,.kmz,.gpx,.geojson';
+    fileInput.multiple = true;
+    fileInput.hidden = true;
+    fileInput.addEventListener('change', function () {
+      var files = fileInput.files;
+      if (files && files.length) addFiles(files);
+      /* 清空：否则连续选同一个文件不会再触发 change */
+      fileInput.value = '';
+    });
+    container.appendChild(fileInput);
+
+    var fitButton = makeButton('定位', '视野回到导入的内容', function () { layer.fit(); });
+    var clearButton = makeButton('清空', '清掉导入的地理内容', function () {
+      layer.clear();
+      hideInfo();
+      updateButtons();
+    });
+    makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON', function () { fileInput.click(); });
+
+    /* 底部信息条：点开要素时显示名称与描述。
+       内容一律走 textContent —— 导入的文件来自互联网，当不可信数据处理。 */
+    var info = document.createElement('div');
+    info.className = 'pm-geo-info';
+    info.hidden = true;
+    container.appendChild(info);
+
+    function showInfo(feature) {
+      if (!feature) return;
+      info.textContent = '';
+      var title = document.createElement('strong');
+      title.textContent = feature.name || '(未命名)';
+      info.appendChild(title);
+      if (feature.desc) {
+        var desc = document.createElement('div');
+        desc.textContent = feature.desc;
+        info.appendChild(desc);
+      }
+      var close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'pm-geo-info-close';
+      close.textContent = '×';
+      close.title = '关闭';
+      close.addEventListener('click', hideInfo);
+      info.appendChild(close);
+      info.hidden = false;
+      if (typeof opts.onSelect === 'function') opts.onSelect(feature);
+    }
+
+    function hideInfo() {
+      info.hidden = true;
+      info.textContent = '';
+    }
+
+    function updateButtons() {
+      var empty = layer.count() === 0;
+      fitButton.disabled = empty;
+      clearButton.disabled = empty;
+    }
+
+    async function parseFile(file) {
+      var name = file.name || '';
+      var lower = name.toLowerCase();
+      if (lower.slice(-4) === '.kmz') {
+        /* KMZ 是 zip：先解压取出里面的 kml，parse() 只认扩展名，认不出 .kmz */
+        var kmz = await readKmz(await file.arrayBuffer());
+        return parseKml(kmz.text);
+      }
+      return parse(await file.text(), name).features;
+    }
+
+    /* 逐个文件解析：某个文件坏了不影响其它文件 */
+    async function addFiles(files) {
+      var added = 0;
+      var errors = [];
+      for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        try {
+          var features = await parseFile(file);
+          for (var j = 0; j < features.length; j++) {
+            features[j].sourceSystem = source.value;
+          }
+          added += layer.addFeatures(features);
+        } catch (err) {
+          errors.push((file.name || '文件') + '：' +
+                      (err && err.message ? err.message : String(err)));
+        }
+      }
+      updateButtons();
+      var summary = '已导入 ' + added + ' 个要素';
+      if (errors.length) summary += '（' + errors[0] + '）';
+      report(summary);
+      return { added: added, errors: errors };
+    }
+
+    updateButtons();
+
+    return {
+      layer: layer,
+      addFiles: addFiles,
+      clear: function () {
+        layer.clear();
+        hideInfo();
+        updateButtons();
+      },
+      fit: function () { layer.fit(); },
+      setVisible: function (visible) { layer.setVisible(visible); },
+      redraw: function (system) { layer.redraw(system); },
+      count: function () { return layer.count(); }
+    };
+  }
+
+  return {
+    version: 1,
+    localName: localName,
+    parseXml: parseXml,
+    findAll: findAll,
+    findFirst: findFirst,
+    childText: childText,
+    parseKml: parseKml,
+    parseGpx: parseGpx,
+    parseGeoJson: parseGeoJson,
+    parse: parse,
+    readZip: readZip,
+    readKmz: readKmz,
+    createLayer: createLayer,
+    mount: mount
+  };
+});
