@@ -83,6 +83,8 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - 前端四个引擎的 `adapter` 契约要一致；`onZoomChange`/`onMove` 必须返回解绑函数。
 - 页面间消息只认同源；iframe 不向不透明 origin 发敏感消息。
 - 视频转码判断：非 H.264 / 分辨率 >1080p / PCM 音频 → 都走转码。
+- 打包脚本调 PowerShell 要**自己指定 `PSModulePath`**：继承机器环境变量时，
+  5.1 会先找到 PS7 的 `Microsoft.PowerShell.Security` 而加载失败，`Get-Acl` 直接失效。
 
 ## 测试
 

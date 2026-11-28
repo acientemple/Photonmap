@@ -4,6 +4,19 @@ Write-Host "PhotonMap 安装包构建工具" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green
 Write-Host ""
 
+# 让 Get-Acl 能用：Windows PowerShell 5.1 如果先在 PSModulePath 里找到
+# PowerShell 7 的 Microsoft.PowerShell.Security，会因为程序集不兼容而加载失败，
+# Get-Acl 直接变成「找不到命令」。机器上的 PSModulePath 常常把 PS7 的目录
+# 排在前面（装过 PowerShell 7 就有），所以这里强制让 5.1 先找自己那套模块。
+# PowerShell 7 自带兼容模块，不用改。
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $own = @(
+        (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'),
+        (Join-Path ${env:ProgramFiles} 'WindowsPowerShell\Modules')
+    ) -join ';'
+    $env:PSModulePath = $own + ';' + $env:PSModulePath
+}
+
 # 确认目录 ACL 里「允许」的身份只有：当前用户、SYSTEM、管理员、OWNER RIGHTS。
 # 按 SID 判断，不看 icacls 显示的名字——名字在中文系统上是本地化的。
 function Test-PrivateDir($target) {

@@ -130,3 +130,19 @@
 - 密钥走环境变量：`GOOGLE_MAPS_API_KEY`、`BAIDU_MAP_AK`。
 - `--location` / `--locations` 兜底坐标；`locate` 支持 `--apply-candidates/--set/--clear/--embed-sidecars`。
 - 退出码：0 成功、1 没有带 GPS 的照片、2 路径不存在。
+
+## 打包（Windows 安装包）
+
+- 三份 Python 脚本（`create_master_setup.py` / `setup_builder.py` / `setup_launcher.py`）
+  各自独立、代码基本一致：下载 Inno Setup → 校验 SHA-256 → 校验 Authenticode 签名 →
+  收紧 ACL。`packaging/*.ps1` 是同一套逻辑的 PowerShell 版本。
+- **调 PowerShell 必须自己指定 `PSModulePath`**：机器上的环境变量常常把
+  PowerShell 7 的模块目录排在 Windows PowerShell 前面（装过 PS7 就有）。5.1 先在
+  那个目录里找到 `Microsoft.PowerShell.Security`，程序集不兼容加载失败，
+  `Get-Acl` 直接变成「找不到命令」——属主被解析成空串，ACL 检查误报成
+  「目录不可信」，真正的错误还被 stderr 丢掉。三个脚本统一走 `run_powershell()`
+  （5.1 配 WindowsPowerShell 模块目录，再退回 `pwsh`）；`.ps1` 脚本自己改
+  `$env:PSModulePath`。
+- **`Get-Acl` 失败要报错，不能静默当成「不可信」**：属主为空时直接抛异常，
+  否则真正的错误会被一句误导性的结论盖掉。
+

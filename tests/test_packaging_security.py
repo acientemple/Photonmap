@@ -280,3 +280,69 @@ def test_acl_helpers_on_real_paths(tmp_path):
 
     if Path("C:/temp").exists():
         assert module.acl_allows_others_write(Path("C:/temp")) is True
+
+
+@pytest.mark.parametrize("name", PY_SCRIPTS)
+def test_powershell_child_uses_own_module_path(name, monkeypatch):
+    """子进程必须用自己那套 PSModulePath，不能继承机器上的环境变量。
+
+    机器上的 PSModulePath 常常把 PowerShell 7 的模块目录排在前面
+    （装过 PowerShell 7 就有）。Windows PowerShell 5.1 先在那个目录里
+    找到 Microsoft.PowerShell.Security，程序集不兼容加载失败，Get-Acl
+    直接变成「找不到命令」——属主被解析成空串，ACL 检查误报成
+    「目录不可信」，真正的错误还被 stderr 丢掉。
+    """
+    module = _load(name)
+    seen = []
+
+    class Result:
+        stdout = "OWNER|S-1-5-18|"
+        stderr = ""
+        returncode = 0
+
+    def run(cmd, *args, **kwargs):
+        seen.append((cmd, kwargs.get("env")))
+        return Result()
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    module.run_powershell("Get-Acl")
+
+    assert seen, f"{name} 没有调 PowerShell"
+    for cmd, env in seen:
+        assert env is not None, f"{name} 的子进程没带 PSModulePath"
+        assert "PSModulePath" in env, f"{name} 的子进程没带 PSModulePath"
+    # 5.1 的模块目录里不能混进 PowerShell 7 的
+    desktop = module._powershell_module_path("desktop")
+    assert "PowerShell\\7\\Modules" not in desktop, f"{name} 把 PS7 的模块喂给了 5.1"
+    assert "WindowsPowerShell" in desktop, f"{name} 的 5.1 模块目录不对"
+    # PowerShell 7 用自己那套
+    assert "PowerShell\\7\\Modules" in module._powershell_module_path("core")
+
+
+@pytest.mark.parametrize("name", PY_SCRIPTS)
+def test_acl_owner_empty_is_an_error_not_a_verdict(name, monkeypatch):
+    """Get-Acl 没成功时要报错，不能让它变成「目录不可信」。
+
+    空属主一路走到 path_is_trusted() 只会得出「不可信」，把真正的错误
+    （模块加载失败、权限不足）盖掉，排查时只能看到一句误导性的结论。
+    """
+    module = _load(name)
+
+    class Result:
+        stdout = "OWNER||"          # 属主是空串：Get-Acl 实际失败了
+        stderr = "Get-Acl 失败"
+        returncode = 0
+
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: Result())
+    module._ACL_CACHE.clear()
+    with pytest.raises(RuntimeError) as excinfo:
+        module.acl_info(Path("C:/definitely-not-here"))
+    assert "属主" in str(excinfo.value), f"{name} 的报错没点名真正的原因"
+
+
+@pytest.mark.parametrize("name", ["build_installer.ps1", "download_inno_setup.ps1"])
+def test_powershell_scripts_fix_module_path(name):
+    """PS 脚本自己也要修 PSModulePath：Get-Acl 同样会踩模块加载失败的坑。"""
+    text = (PACKAGING / name).read_text(encoding="utf-8")
+    assert "PSModulePath" in text, f"{name} 没修 PSModulePath，Get-Acl 可能加载不到"
+    assert "PSEdition" in text, f"{name} 没区分 PowerShell 版本"

@@ -14,6 +14,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# 让 Get-Acl 能用：Windows PowerShell 5.1 如果先在 PSModulePath 里找到
+# PowerShell 7 的 Microsoft.PowerShell.Security，会因为程序集不兼容而加载失败，
+# Get-Acl 直接变成「找不到命令」。机器上的 PSModulePath 常常把 PS7 的目录
+# 排在前面（装过 PowerShell 7 就有），所以这里强制让 5.1 先找自己那套模块。
+# PowerShell 7 自带兼容模块，不用改。
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $own = @(
+        (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'),
+        (Join-Path ${env:ProgramFiles} 'WindowsPowerShell\Modules')
+    ) -join ';'
+    $env:PSModulePath = $own + ';' + $env:PSModulePath
+}
+
 $downloadUrl = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
 $expectedSha256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
 $signerKeywords = @("Pyrsys", "JR Software")

@@ -67,6 +67,64 @@ ACL_ANCESTOR_RIGHTS = (
 )
 
 
+# PowerShell 的模块目录必须跟 shell 版本对上：Windows PowerShell 5.1 与
+# PowerShell 7 的模块不通用，5.1 如果先在 PSModulePath 里找到 PS7 的
+# Microsoft.PowerShell.Security，会因为程序集不兼容而加载失败，Get-Acl 直接
+# 变成「找不到命令」。而机器上的 PSModulePath 常常把 PS7 的目录排在前面
+# （装过 PowerShell 7 就有），子进程继承它就会踩坑：属主被解析成空串，
+# ACL 检查以「目录不可信」的形式误报，真正的错误还被 stderr 丢掉。
+def _powershell_module_path(edition: str) -> str:
+    """给子进程用的 PSModulePath：只放当前 shell 自己那套模块目录。"""
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    if edition == "desktop":
+        return ";".join([
+            os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0", "Modules"),
+            os.path.join(program_files, "WindowsPowerShell", "Modules"),
+        ])
+    return os.path.join(program_files, "PowerShell", "7", "Modules")
+
+
+# (可执行文件, shell 版本)：先 Windows PowerShell 5.1，再退回 PowerShell 7
+POWERSHELL_VARIANTS = (("powershell", "desktop"), ("pwsh", "core"))
+
+
+class PowerShellUnavailable(RuntimeError):
+    """机器上根本调不动 PowerShell。"""
+
+
+def run_powershell(script: str, timeout: int = 60) -> tuple:
+    """跑一段 PowerShell，返回 (stdout, stderr)。
+
+    每个 shell 都配自己的 PSModulePath（见 _powershell_module_path）。
+    依次试 5.1 和 7，都没有产出才算失败；一个 shell 都没有则抛
+    PowerShellUnavailable。
+    """
+    problems = []
+    for exe, edition in POWERSHELL_VARIANTS:
+        env = dict(os.environ)
+        env["PSModulePath"] = _powershell_module_path(edition)
+        try:
+            result = subprocess.run(
+                [exe, "-NoProfile", "-Command", script],
+                capture_output=True, text=True, timeout=timeout, env=env,
+            )
+        except FileNotFoundError:
+            continue  # 没装这个 shell，试下一个
+        except OSError as exc:
+            problems.append(f"{exe}: {exc}")
+            continue
+        out = (result.stdout or "").strip()
+        err = (result.stderr or "").strip()
+        if out:
+            return out, err
+        detail = err[:200] if err else f"退出码 {result.returncode}"
+        problems.append(f"{exe}: {detail}")
+    if problems:
+        return "", "；".join(problems)
+    raise PowerShellUnavailable("找不到 PowerShell（既没有 powershell 也没有 pwsh）")
+
+
 def current_user_sid() -> str:
     """当前用户的 SID。"""
     out = subprocess.run(
@@ -116,14 +174,16 @@ def acl_info(path) -> tuple:
         "}};"
         "'OWNER|' + $owner + '|' + ($out -join ';')"
     ).format(path=str(path).replace("'", "''"))
-    result = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        capture_output=True, text=True, timeout=60,
-    )
-    text = (result.stdout or "").strip()
+    text, stderr = run_powershell(script)
     if not text.startswith("OWNER|"):
-        raise RuntimeError(f"读不到 {path} 的 ACL：{(result.stderr or '')[:200]}")
+        raise RuntimeError(f"读不到 {path} 的 ACL：{stderr[:200] or text[:200]}")
     _, owner, rest = text.split("|", 2)
+    if not owner:
+        # Get-Acl 没成功：属主会是空串。宁可在这里报错，也不要让它一路走到
+        # 「目录不可信」——那个结论会掩盖真正的错误。
+        raise RuntimeError(
+            f"读不到 {path} 的属主：{stderr[:200] or 'Get-Acl 没有返回属主'}"
+        )
     entries = []
     if rest:
         for item in rest.split(";"):
@@ -244,11 +304,7 @@ def verify_signature(path) -> bool:
         '"$($s.Status)|$($s.SignerCertificate.Subject)"'
     ) % str(path).replace("'", "''")
     try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True, text=True, timeout=60,
-        )
-        out = (result.stdout or "").strip()
+        out, _ = run_powershell(script)
     except Exception as exc:  # 没装 PowerShell 等情况
         log(f"  签名检查跳过：{exc}")
         return True
