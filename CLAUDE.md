@@ -40,6 +40,8 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 # 启动器（双击版）与打包
 .venv/Scripts/python.exe -m photonmap.launcher [照片目录]
 .\build_exe.ps1        # 产出 dist/PhotonMap/（onedir，无控制台、不含 AI 依赖；含 ffmpeg，HEVC 动图要靠它转码）
+#   产物有两个 exe：PhotonMap.exe（图形界面，双击用）
+#                     PhotonMapCli.exe（命令行版，带控制台，跑 scan/export/serve/locate/yike）
 
 # 云相册（一刻相册）：拉相册到本地，顺带体检 EXIF GPS
 .venv/Scripts/python.exe -m photonmap.cli yike --list-albums --cookie-file cookie.txt
@@ -90,6 +92,9 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - 视频转码判断：非 H.264 / 分辨率 >1080p / PCM 音频 → 都走转码。
 - 打包脚本调 PowerShell 要**自己指定 `PSModulePath`**：继承机器环境变量时，
   5.1 会先找到 PS7 的 `Microsoft.PowerShell.Security` 而加载失败，`Get-Acl` 直接失效。
+- 改 PyInstaller spec 时**别把运行时钩子丢了**：`pyi_rth_*` 和入口脚本混在同一个
+  `a.scripts` 里，按名字只挑入口脚本，tkinter 的钩子就没了 → GUI 报
+  "Can't find a usable init.tcl" 直接起不来。
 - 一刻相册接口靠**网页登录态**（Cookie + bdstoken），没有正式开放平台；下载直链要带
   `Referer: https://photo.baidu.com/`，`bdstoken` 能用 Cookie 自动换。
 - 一刻相册链路慢：**必须自己复用 TLS 连接**（urllib 每次新建连接翻 10 页要 73 秒，

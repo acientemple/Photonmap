@@ -244,6 +244,18 @@ GPSInfo）——是被导出或后期处理过的图（PNG 截图、Adobe Photos
 
 ## 打包（Windows 安装包）
 
+- `build_exe.ps1` → `dist\PhotonMap\`（onedir）。产物有**两个 exe**：
+  - `PhotonMap.exe`：图形界面，无控制台，双击用。入口是 `packaging/entry.py`
+    → `photonmap.launcher`。
+  - `PhotonMapCli.exe`：**带控制台的命令行版**，入口是 `packaging/cli_entry.py`
+    → `photonmap.cli`。GUI 的 launcher 只把第一个参数当目录，跑不了子命令，
+    所以 `scan` / `export` / `serve` / `locate` / `yike` 都得走这个。
+  - 两个入口共用一份 PYZ，`photonmap.cli` 和 `photonmap.cloud.yike` 都在包里。
+- **spec 里挑脚本时别把运行时钩子丢了**：PyInstaller 把 `pyi_rth_*`（运行时钩子）
+  和入口脚本混在同一个 `a.scripts` 里（`self.scripts = rhtook_toc + program_toc`）。
+  按名字只挑入口脚本，钩子就没了——最典型的是 `pyi_rth__tkinter`，它负责设
+  `TCL_LIBRARY`，缺了 tkinter 就报「Can't find a usable init.tcl」，GUI 直接起不来。
+  正确做法：`[s for s in a.scripts if str(s[0]).startswith("pyi_rth")] + 入口脚本`。
 - 三份 Python 脚本（`create_master_setup.py` / `setup_builder.py` / `setup_launcher.py`）
   各自独立、代码基本一致：下载 Inno Setup → 校验 SHA-256 → 校验 Authenticode 签名 →
   收紧 ACL。`packaging/*.ps1` 是同一套逻辑的 PowerShell 版本。

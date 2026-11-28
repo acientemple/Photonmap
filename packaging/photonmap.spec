@@ -13,7 +13,10 @@ from PyInstaller.utils.hooks import collect_all
 ROOT = Path(SPECPATH).parent
 
 a = Analysis(
-    [str(ROOT / "packaging" / "entry.py")],
+    [
+        str(ROOT / "packaging" / "entry.py"),
+        str(ROOT / "packaging" / "cli_entry.py"),
+    ],
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "photonmap" / "templates"), "photonmap/templates")],
     hiddenimports=["piexif", "pillow_heif"],
@@ -57,9 +60,26 @@ a.binaries = [
 a.datas = [entry for entry in a.datas if not entry[0].lower().endswith(".md")]
 
 pyz = PYZ(a.pure)
+
+# 两个入口共用一份 PYZ：
+#   PhotonMap.exe     —— 无控制台的图形界面（双击用）
+#   PhotonMapCli.exe  —— 有控制台的命令行（scan / export / serve / locate / yike）
+# GUI 那个的 launcher 只把第一个参数当目录，跑不了子命令；命令行走后者。
+#
+# 注意：运行时钩子（pyi_rth__*，比如 pyi_rth__tkinter 负责设 TCL_LIBRARY）
+# 也混在 a.scripts 里，不能只按脚本名挑——漏掉它们 tkinter 就会报
+# "Can't find a usable init.tcl"。所以每个 exe 都要带上钩子。
+def _runtime_hooks():
+    return [s for s in a.scripts if str(s[0]).startswith("pyi_rth")]
+
+
+def _scripts_for(name):
+    return [s for s in a.scripts if os.path.basename(str(s[1])).lower() == name]
+
+
 exe = EXE(
     pyz,
-    a.scripts,
+    _runtime_hooks() + _scripts_for("entry.py"),
     name="PhotonMap",
     icon=str(ROOT / "packaging" / "app.ico"),
     version=str(ROOT / "packaging" / "version_info.txt"),
@@ -67,8 +87,19 @@ exe = EXE(
     upx=False,
     exclude_binaries=True,
 )
+exe_cli = EXE(
+    pyz,
+    _runtime_hooks() + _scripts_for("cli_entry.py"),
+    name="PhotonMapCli",
+    icon=str(ROOT / "packaging" / "app.ico"),
+    version=str(ROOT / "packaging" / "version_info.txt"),
+    console=True,
+    upx=False,
+    exclude_binaries=True,
+)
 coll = COLLECT(
     exe,
+    exe_cli,
     a.binaries,
     a.datas,
     name="PhotonMap",

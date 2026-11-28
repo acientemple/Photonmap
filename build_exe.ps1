@@ -33,8 +33,13 @@ try {
     $exe = Join-Path $root "dist\PhotonMap\PhotonMap.exe"
     if (-not (Test-Path $exe)) { throw "没有生成 $exe" }
 
+    # 命令行版：同一个包里还有一个带控制台的 PhotonMapCli.exe
+    $cli = Join-Path $root "dist\PhotonMap\PhotonMapCli.exe"
+    if (-not (Test-Path $cli)) { throw "没有生成 $cli" }
+
     $mb = [math]::Round((Get-Item $exe).Length / 1MB, 1)
     Write-Host "已生成：$exe（$mb MB）"
+    Write-Host "已生成：$cli（命令行版，带控制台）"
 }
 finally {
     Pop-Location
