@@ -13,11 +13,13 @@ https://github.com/AlistGo/alist/tree/main/drivers/baidu_photo
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
 import re
 import shutil
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +40,11 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 REFERER = "https://photo.baidu.com/"
+
+# 到百度的链路会偶发 TLS 握手超时（实测过一次 60 秒握手超时），
+# 这种瞬时错误重试几次比直接失败好用。
+NET_RETRY = 3
+NET_BACKOFF = (1.0, 3.0)
 
 # 文件名里不能出现的字符（Windows 尤甚）
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -136,15 +143,136 @@ def _sanitize(name: str) -> str:
     return cleaned[:120] or "unnamed"
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """不跟随 302：要的就是 Location 里的直链。"""
+def _normalize_headers(headers) -> dict:
+    """把 urllib 的头名规范成标准大小写（urllib 会把 User-Agent 写成 User-agent）。"""
+    out = {}
+    for key, value in headers.items():
+        name = "-".join(part.capitalize() for part in key.split("-"))
+        if name in ("Content-Length", "Content-Type"):
+            continue
+        out[name] = value
+    return out
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
-        return None
+
+class _HttpResponse:
+    """http.client 响应的薄包装，对齐 urllib response 的用法。"""
+
+    def __init__(self, raw: http.client.HTTPResponse):
+        self._raw = raw
+        self.headers = raw.headers
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            return self._raw.read()
+        return self._raw.read(size)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self) -> "_HttpResponse":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
 
 
-def _build_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_NoRedirect)
+class _KeepAliveOpener:
+    """按 host 复用 TLS 连接的 opener（标准库 http.client）。
+
+    urllib 每次请求都新建连接，到百度这种慢链路上光 TLS 握手就要好几秒：
+    实测翻 10 页相册列表，urllib 用了 73 秒，复用连接只用了 7.8 秒。
+    拉几万张图时这个差别是决定性的。
+
+    接口跟 urllib 的 OpenerDirector 一样是 ``open(request, timeout=None)``，
+    所以测试里可以照样注入假的 opener。
+    """
+
+    MAX_REDIRECTS = 5
+
+    def __init__(
+        self,
+        timeout: int = 60,
+        follow_redirects: bool = False,
+        conn_factory=None,
+    ):
+        self.timeout = timeout
+        self.follow_redirects = follow_redirects
+        self._conn_factory = conn_factory or http.client.HTTPSConnection
+        self._conns: dict[tuple[str, int], http.client.HTTPSConnection] = {}
+
+    def _drop(self, host: str, port: int) -> None:
+        conn = self._conns.pop((host, port), None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def open(self, request, timeout=None):
+        split = urllib.parse.urlsplit(request.full_url)
+        host = split.hostname or ""
+        port = split.port or 443
+        path = split.path or "/"
+        if split.query:
+            path = f"{path}?{split.query}"
+        headers = _normalize_headers(request.headers)
+        headers["Host"] = split.netloc
+        headers.setdefault("Connection", "keep-alive")
+        headers.setdefault("Accept-Encoding", "identity")
+        method = request.get_method()
+
+        for _ in range(self.MAX_REDIRECTS + 1):
+            key = (host, port)
+            conn = self._conns.get(key)
+            if conn is None:
+                conn = self._conn_factory(
+                    host, port, timeout=timeout or self.timeout
+                )
+                self._conns[key] = conn
+            try:
+                conn.request(method, path, headers=headers, body=request.data)
+                resp = conn.getresponse()
+            except Exception as exc:  # noqa: BLE001
+                # 连接断了之类：丢掉这条连接，交给上层重试
+                self._drop(host, port)
+                raise urllib.error.URLError(f"{host} 连不上：{exc}") from exc
+
+            status = resp.status
+            if status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                resp.read()
+                resp.close()
+                if self.follow_redirects and location:
+                    split = urllib.parse.urlsplit(
+                        urllib.parse.urljoin(request.full_url, location)
+                    )
+                    host = split.hostname or host
+                    port = split.port or 443
+                    path = split.path or "/"
+                    if split.query:
+                        path = f"{path}?{split.query}"
+                    headers["Host"] = split.netloc
+                    continue
+                return _HttpResponse(resp)
+            if status >= 400:
+                resp.read()
+                resp.close()
+                raise urllib.error.HTTPError(
+                    request.full_url, status, "HTTP Error", resp.headers, None
+                )
+            return _HttpResponse(resp)
+
+        raise urllib.error.HTTPError(
+            request.full_url, status, "重定向太多次", resp.headers, None
+        )
+
+    def close(self) -> None:
+        for key in list(self._conns):
+            self._drop(*key)
 
 
 class YikeClient:
@@ -166,10 +294,14 @@ class YikeClient:
         self.cookie = cookie.strip()
         self.bdstoken = bdstoken.strip()
         self.timeout = timeout
-        self._opener = opener or _build_opener()
-        # 下载走另一个 opener：CDN 直链偶尔还会 302 换节点，
-        # 这种跳转要跟过去，不能像接口那样只取 Location。
-        self._download_opener = opener if opener is not None else urllib.request.build_opener()
+        if opener is not None:
+            # 测试注入的假 opener，直接用
+            self._opener = opener
+            self._download_opener = opener
+        else:
+            # 接口不跟随跳转（要的就是 Location 里的直链），下载要跟随
+            self._opener = _KeepAliveOpener(timeout=timeout, follow_redirects=False)
+            self._download_opener = _KeepAliveOpener(timeout=timeout, follow_redirects=True)
 
     # ---------- 底层 ----------
 
@@ -183,6 +315,30 @@ class YikeClient:
             headers["Cookie"] = self.cookie
         return headers
 
+    def _read_all(self, request: urllib.request.Request) -> bytes:
+        """发请求并读出全部内容，网络抖动自动重试。
+
+        只对 URLError（连不上、握手超时、读中断）重试；
+        HTTPError 是真的 HTTP 状态码，直接往上抛。
+        """
+        last: urllib.error.URLError | None = None
+        for attempt in range(1, NET_RETRY + 1):
+            try:
+                with self._opener.open(request, timeout=self.timeout) as response:
+                    return response.read()
+            except urllib.error.HTTPError:
+                raise
+            except urllib.error.URLError as exc:
+                last = exc
+                if attempt >= NET_RETRY:
+                    break
+                delay = NET_BACKOFF[min(attempt - 1, len(NET_BACKOFF) - 1)]
+                log.warning(
+                    "请求失败（%s），%.0f 秒后重试：%s", exc.reason, delay, request.full_url
+                )
+                time.sleep(delay)
+        raise last if last is not None else urllib.error.URLError("请求失败")
+
     def _get_json(self, url: str, params: dict | None = None) -> dict:
         """发一个 GET，返回解析后的 JSON。"""
         if params:
@@ -190,8 +346,7 @@ class YikeClient:
             url = f"{url}?{query}"
         request = urllib.request.Request(url, headers=self._headers())
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                body = response.read().decode("utf-8", "replace")
+            body = self._read_all(request).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 raise YikeAuthError(
@@ -346,18 +501,26 @@ class YikeClient:
         request = urllib.request.Request(url, headers=headers)
         destination.parent.mkdir(parents=True, exist_ok=True)
         temp = destination.with_name(destination.name + ".part")
-        try:
-            with self._download_opener.open(request, timeout=self.timeout) as response:
-                with temp.open("wb") as handle:
-                    shutil.copyfileobj(response, handle)
-            temp.replace(destination)
-        except urllib.error.HTTPError:
-            temp.unlink(missing_ok=True)
-            raise
-        except urllib.error.URLError as exc:
-            temp.unlink(missing_ok=True)
-            raise YikeError(f"下载中断：{exc.reason}") from exc
-        return destination
+        for attempt in range(1, NET_RETRY + 1):
+            try:
+                with self._download_opener.open(request, timeout=self.timeout) as response:
+                    with temp.open("wb") as handle:
+                        shutil.copyfileobj(response, handle)
+                temp.replace(destination)
+                return destination
+            except urllib.error.HTTPError:
+                temp.unlink(missing_ok=True)
+                raise
+            except urllib.error.URLError as exc:
+                temp.unlink(missing_ok=True)
+                if attempt >= NET_RETRY:
+                    raise YikeError(f"下载中断：{exc.reason}") from exc
+                delay = NET_BACKOFF[min(attempt - 1, len(NET_BACKOFF) - 1)]
+                log.warning(
+                    "下载中断（%s），%.0f 秒后重试：%s", exc.reason, delay, url
+                )
+                time.sleep(delay)
+        raise YikeError("下载失败")
 
     def download_to(self, url: str, destination: Path, with_cookie: bool = False) -> Path:
         """下载一个直链到本地文件（先写 .part 再改名）。

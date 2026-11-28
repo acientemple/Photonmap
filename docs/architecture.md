@@ -139,11 +139,19 @@ EXIF GPS。**只读**——不删、不移、不传。
 - 一刻相册没有面向第三方的正式开放平台，用的是它网页版自己的接口，鉴权靠
   **浏览器登录态**（Cookie）。`bdstoken` 可以用 Cookie 去百度网盘自动换。
   接口形态照着 AList 的 `baidu_photo` 驱动写（它也用 Cookie）。
+- **链路很慢，必须自己复用连接**：urllib 每次请求都新建 TLS 连接，到百度光握手
+  就要好几秒。实测翻 10 页相册列表，urllib 用 73 秒，用 `http.client` 复用连接
+  只用 7.8 秒（快 9 倍多）。所以 `_KeepAliveOpener` 按 host 复用 `HTTPSConnection`，
+  接口不跟随跳转（要 Location 里的直链），下载才跟随（CDN 会 302 换节点）。
+- **网络会抖**：偶发 TLS 握手超时（实测 60 秒超时一次）。`_read_all()` /
+  `_download()` 对 `URLError` 重试 3 次（间隔 1 秒、3 秒），HTTP 错误码不重试。
 - 关键接口（都在 `https://photo.baidu.com/youai` 下）：
   - `album/v1/list` → 相册列表（`album_id` / `tid` / `title`）
   - `album/v1/listfile?album_id=` → 相册里的文件（`fsid` / `path` / `size` / `mtime` / `md5`）
   - `file/v2/download?fsid=` → 返回 `dlink`（**相册里的文件也走这个，实测有效**）
   - `album/v1/download?fsid=&album_id=&tid=&uk=` → 302 到 CDN 直链（**实测对 HEAD 回 400，不可靠**）
+- `album/v1/listfile` 的游标是**签名的键值分页令牌**（`{"lov":…,"fov":…,"lfsid":…}` 的
+  base64），不能自己造偏移，伪造会被服务端拒（`errno=2`）。要抽样就得老实翻页。
 - 下载直链要带 `Referer: https://photo.baidu.com/` 和浏览器 UA，否则被拒。
   直链自签（`bkt`/`sign`/`expires`，约 8 小时），**免 Cookie 也能直连 CDN 下原图**。
 - **直链会过期**：拿到 403 不是登录态的问题，是这条链接过期了。`download_file()`
@@ -155,6 +163,31 @@ EXIF GPS。**只读**——不删、不移、不传。
   实测这个字段跟本地 EXIF/文件名时间对得上（84 个样本里 83 个差 <2 分钟）。
 - 体检用 `exif_reader.read_exif`，跟 `scan` / `serve` 是同一套逻辑，所以结论就是
   「photonmap 眼里这些照片有没有位置」。
+
+### 怎么把 Cookie 搞到手
+
+Cookie 里的 `BDUSS` / `STOKEN` 是 **HttpOnly + v20 App-Bound Encryption**（Chromium
+127+ 的 ABE，密钥在 `Local State` 的 `os_crypt.app_bound_encrypted_key`，靠系统提权服务
+校验调用方是不是浏览器本体）。普通进程解不开，`browser_cookie3` 之类也用不了。
+
+能用的办法：
+
+1. **手动复制（最省事）**：浏览器登录 photo.baidu.com → F12 → Network → 刷新 →
+   点任意请求 → Request Headers → 复制整串 Cookie → 存成文件，
+   `--cookie-file` 指过去（别写命令行，会进历史）。
+2. **用调试端口让浏览器自己解密**：Edge/Chrome **136+ 在默认 profile 下会忽略
+   `--remote-debugging-port`**，但**显式传 `--user-data-dir=<真实路径>` 就能开**：
+
+   ```
+   msedge.exe --remote-debugging-port=9222 --user-data-dir="C:\Users\<你>\AppData\Local\Microsoft\Edge\User Data"
+   ```
+
+   然后用 CDP 的 `Storage.getCookies` 拿明文。注意：**不要用 profile 副本或目录联接**——
+   ABE 的解密跟路径绑定，换了路径 Chromium 会把解不开的 cookie 直接删掉（用户的登录态
+   就这么没了）。同理，别用 `--user-data-dir` 指向副本。
+
+3. Cookie 只在 `photo.baidu.com` / `.baidu.com` / `.photo.baidu.com` 域下才有意义，
+   拼 Cookie 头时按域过滤并按名字去重（同名会有好几个，取更具体的那个域）。
 
 ### 实测：EXIF GPS 保留率
 

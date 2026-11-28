@@ -217,6 +217,62 @@ def test_download_to_writes_file(tmp_path):
     assert not target.with_name("b.jpg.part").exists()
 
 
+# ---------- 网络抖动重试 ----------
+
+def test_get_json_retries_on_network_error(monkeypatch):
+    """实测遇到过 TLS 握手超时；这种瞬时错误要重试而不是直接失败。"""
+    monkeypatch.setattr(yike, "NET_BACKOFF", (0,))
+    calls = {"n": 0}
+
+    def flaky(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.URLError("handshake timed out")
+        return json_response({"errno": 0, "has_more": 0, "cursor": "", "list": []})
+
+    client, _ = make_client({"/album/v1/list": flaky})
+
+    client.list_albums()
+
+    assert calls["n"] == 2
+
+
+def test_get_json_gives_up_after_retries(monkeypatch):
+    """一直连不上：重试到头就报错，不能无限重试。"""
+    monkeypatch.setattr(yike, "NET_BACKOFF", (0,))
+    calls = {"n": 0}
+
+    def always(request):
+        calls["n"] += 1
+        raise urllib.error.URLError("handshake timed out")
+
+    client, _ = make_client({"/album/v1/list": always})
+
+    with pytest.raises(yike.YikeError):
+        client.list_albums()
+
+    assert calls["n"] == yike.NET_RETRY
+
+
+def test_download_retries_on_network_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(yike, "NET_BACKOFF", (0,))
+    calls = {"n": 0}
+
+    def flaky(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.URLError("read timed out")
+        return FakeResponse(b"ok")
+
+    client, _ = make_client({"https://cdn.example/": flaky})
+    target = tmp_path / "a.jpg"
+
+    client.download_to("https://cdn.example/a.jpg", target)
+
+    assert calls["n"] == 2
+    assert target.read_bytes() == b"ok"
+
+
 # ---------- 同步 ----------
 
 def _album_files_route(items):
