@@ -126,10 +126,121 @@
 
 ## CLI
 
-- 子命令：`scan` / `export` / `serve` / `locate`。
+- 子命令：`scan` / `export` / `serve` / `locate` / `yike`。
 - 密钥走环境变量：`GOOGLE_MAPS_API_KEY`、`BAIDU_MAP_AK`。
 - `--location` / `--locations` 兜底坐标；`locate` 支持 `--apply-candidates/--set/--clear/--embed-sidecars`。
 - 退出码：0 成功、1 没有带 GPS 的照片、2 路径不存在。
+
+## 云相册（一刻相册）
+
+`photonmap/cloud/yike.py`：把百度一刻相册里的原图拉到本地目录，拉完顺手体检
+EXIF GPS。**只读**——不删、不移、不传。
+
+- 一刻相册没有面向第三方的正式开放平台，用的是它网页版自己的接口，鉴权靠
+  **浏览器登录态**（Cookie）。`bdstoken` 可以用 Cookie 去百度网盘自动换。
+  接口形态照着 AList 的 `baidu_photo` 驱动写（它也用 Cookie）。
+- **链路很慢，必须自己复用连接**：urllib 每次请求都新建 TLS 连接，到百度光握手
+  就要好几秒。实测翻 10 页相册列表，urllib 用 73 秒，用 `http.client` 复用连接
+  只用 7.8 秒（快 9 倍多）。所以 `_KeepAliveOpener` 按 host 复用 `HTTPSConnection`，
+  接口不跟随跳转（要 Location 里的直链），下载才跟随（CDN 会 302 换节点）。
+- **网络会抖**：偶发 TLS 握手超时（实测 60 秒超时一次）。`_read_all()` /
+  `_download()` 对 `URLError` 重试 3 次（间隔 1 秒、3 秒），HTTP 错误码不重试。
+- 关键接口（都在 `https://photo.baidu.com/youai` 下）：
+  - `album/v1/list` → 相册列表（`album_id` / `tid` / `title`）
+  - `album/v1/listfile?album_id=` → 相册里的文件（`fsid` / `path` / `size` / `mtime` / `md5`）
+  - `file/v2/download?fsid=` → 返回 `dlink`（**相册里的文件也走这个，实测有效**）
+  - `album/v1/download?fsid=&album_id=&tid=&uk=` → 302 到 CDN 直链（**实测对 HEAD 回 400，不可靠**）
+- `album/v1/listfile` 的游标是**签名的键值分页令牌**（`{"lov":…,"fov":…,"lfsid":…}` 的
+  base64），不能自己造偏移，伪造会被服务端拒（`errno=2`）。要抽样就得老实翻页。
+- 下载直链要带 `Referer: https://photo.baidu.com/` 和浏览器 UA，否则被拒。
+  直链自签（`bkt`/`sign`/`expires`，约 8 小时），**免 Cookie 也能直连 CDN 下原图**。
+- **直链会过期**：拿到 403 不是登录态的问题，是这条链接过期了。`download_file()`
+  的做法是「重新取一次直链再下」，而不是换个请求头重试（`YikeDownloadError` 和
+  `YikeAuthError` 分开就是为了这个区分）。
+- **CDN 中途断流会静默下出半个文件**：`shutil.copyfileobj` 读到 EOF 就结束，不报错，
+  文件却缺一截（实测 5.1MB 的文件只下了 3.6MB，EXIF 还在、GPS 判定没错，所以很难发现）。
+  现在 `_download()` 会拿云端给的 `size` 对一下，**对不上就删掉重试**，不完整的文件
+  绝不落地。
+- 一刻相册没有多级目录（相册就是一级目录），`path` 里那一层是云端自己的结构。
+- 断点续跑靠 `.photonmap-yike.json` 清单：记 `fsid → (size, mtime)`，云端没变就跳过。
+- **PNG / WebP 在传输中会丢掉创建时间**，云端的 `shoot_time` 字段能补上（清单里存了）。
+  实测这个字段跟本地 EXIF/文件名时间对得上（84 个样本里 83 个差 <2 分钟）。
+- 体检用 `exif_reader.read_exif`，跟 `scan` / `serve` 是同一套逻辑，所以结论就是
+  「photonmap 眼里这些照片有没有位置」。
+
+### 怎么把 Cookie 搞到手
+
+Cookie 里的 `BDUSS` / `STOKEN` 是 **HttpOnly + v20 App-Bound Encryption**（Chromium
+127+ 的 ABE，密钥在 `Local State` 的 `os_crypt.app_bound_encrypted_key`，靠系统提权服务
+校验调用方是不是浏览器本体）。普通进程解不开，`browser_cookie3` 之类也用不了。
+
+能用的办法：
+
+1. **手动复制（最省事）**：浏览器登录 photo.baidu.com → F12 → Network → 刷新 →
+   点任意请求 → Request Headers → 复制整串 Cookie → 存成文件，
+   `--cookie-file` 指过去（别写命令行，会进历史）。
+2. **用调试端口让浏览器自己解密**：Edge/Chrome **136+ 在默认 profile 下会忽略
+   `--remote-debugging-port`**，但**显式传 `--user-data-dir=<真实路径>` 就能开**：
+
+   ```
+   msedge.exe --remote-debugging-port=9222 --user-data-dir="C:\Users\<你>\AppData\Local\Microsoft\Edge\User Data"
+   ```
+
+   然后用 CDP 的 `Storage.getCookies` 拿明文。注意：**不要用 profile 副本或目录联接**——
+   ABE 的解密跟路径绑定，换了路径 Chromium 会把解不开的 cookie 直接删掉（用户的登录态
+   就这么没了）。同理，别用 `--user-data-dir` 指向副本。
+
+3. Cookie 只在 `photo.baidu.com` / `.baidu.com` / `.photo.baidu.com` 域下才有意义，
+   拼 Cookie 头时按域过滤并按名字去重（同名会有好几个，取更具体的那个域）。
+
+### 实测：EXIF GPS 保留率
+
+真实相册抽 93 个文件下载后体检（80 张普通照片 + 10 个 livp + 3 个 mov）：
+
+| 格式 | 样本 | 带 GPS | 保留率 |
+|---|---|---|---|
+| `.jpg` | 69 | 62 | 89.9% |
+| `.jpeg` | 4 | 1 | 25.0% |
+| `.png` | 6 | 0 | 0% |
+| `.heic` | 1 | 1 | 100% |
+| `.livp` | 10 | 10 | 100% |
+| `.mov` | 3 | 2 | 66.7% |
+| 普通照片合计 | 80 | 64 | **80.0%** |
+| 总计 | 93 | 76 | **81.7%** |
+
+按命名形态细分更能说明问题：
+
+| 命名形态 | 样本 | 带 GPS | 保留率 |
+|---|---|---|---|
+| 相机原图 `IMG<时间戳>.jpg` | 56 | 54 | **96.4%** |
+| 导出命名 `2019-04-17 142040.jpg` | 13 | 8 | 61.5% |
+| 毫秒时间戳 `1553046668619.jpeg` | 4 | 1 | 25.0% |
+| 导出命名 `2021-02-26 205929.png` | 6 | 0 | **0%** |
+
+**没有 GPS 的那些文件，EXIF 里本来就是空的**（Model/Software 都是 None，也没有
+GPSInfo）——是被导出或后期处理过的图（PNG 截图、Adobe Photos 处理过的 JPEG），
+不是云端把位置剥掉了。所以后面要给它们补位置，只能靠 `locate` 人工补录或用
+云端的「地点相册」，改读取逻辑没用。
+
+结论：**「云相册原图直接当本地照片目录用」这条路是通的**——相机原图 96% 保留位置，
+拿到手就能喂给 `scan` / `serve` / `export`。
+
+### 实测：纯 Python 路径（带真实 Cookie）
+
+整条链路都用项目自己的 `photonmap.cloud.yike` 走了一遍，没有浏览器帮忙：
+
+- `list_albums` / `list_album_files` / `file/v2/download` → 真实接口正常返回。
+- `photonmap.cli yike --album 网盘导入 -o <目录> --limit 30` → **30/30 下载成功，
+  0 失败，164.1 MB**，CLI 自带的体检输出「21 个带 GPS（70.0%）」（这批是 livp/mov
+  为主，格式构成不同）。
+- 分层抽样 70 个文件（jpg 30 / jpeg 12 / png 12 / heic 8 / livp 8）→ **70/70 下载
+  成功，0 失败**，按格式：heic 100%、livp 100%、jpeg 25%、png 0%、jpg 26.7%
+  （这批 jpg 全是导出命名的，没有相机原图，所以比全相册数字低）。
+- **md5 逐字节校验**：CLI 那 30 个 + 分层样本那 70 个，共 100 个文件，本地 md5 与
+  云端 `listfile` 给的 md5 **全部一致** → Python 路径下到的就是原图本身，
+  上面那张保留率表对 Python 路径同样成立。
+- 和最早那批（浏览器取 dlink）下载的文件逐个对比：同名文件的 GPS 判定与坐标
+  **完全一致**。
 
 ## 打包（Windows 安装包）
 
