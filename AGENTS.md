@@ -1,0 +1,83 @@
+# AGENTS.md
+
+PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON、Leaflet / Google / 百度 HTML），
+也能起本地服务实时显示照片目录、人工补录定位。纯 Python，无数据库。
+
+## Setup commands
+
+- Install deps: `.venv/Scripts/python.exe -m pip install -e ".[dev]"`（Linux/macOS 用 `.venv/bin/python`）
+- 可选依赖：`".[ai]"`（AI 猜地名）、`".[video]"`（自带 ffmpeg）、`".[build]"`（PyInstaller 打包）
+- Start dev: `.venv/Scripts/python.exe -m photonmap.cli serve <照片目录> --port 8765`
+- CLI: `... -m photonmap.cli {scan,export,locate,serve}`；GUI 启动器 `... -m photonmap.launcher`
+- Build: `.\build_exe.ps1` → `dist/PhotonMap/`（onedir，含 ffmpeg）
+- Test: `.venv/Scripts/python.exe -m pytest -q`
+- JS 测试: `node --test tests/js/geo_import.test.mjs`
+- **没有 lint / format 配置，也没有 CI** —— 不要臆造 `ruff` / `black` 命令。
+
+## Project layout
+
+- `photonmap/` — 核心包（scanner / exif_reader / coords / locate / live / server）
+- `photonmap/exporters/` — KML、GeoJSON、Leaflet/Google/百度/高德 HTML 导出器
+- `photonmap/templates/` — 前端页面与 `photo_map.js`（与 Python 无关的静态资源）
+- `tests/` — pytest；`tests/js/` 另跑 node --test
+- `packaging/` — PyInstaller spec、Inno Setup 安装包脚本（`create_master_setup.py` 管安装包私有目录的 ACL）
+- `docs/architecture.md` — 架构与踩坑记录（比本文件详细，按需读对应章节）
+- `build_exe.ps1` — Windows 打包脚本；`tools/` — 手册图片压缩等辅助脚本
+
+## 关键约束（改代码前先看）
+
+- **坐标一律 WGS-84**：`PhotoRecord.lat/lon` 永远存 WGS-84，GCJ-02 / BD-09 只在展示时转换（`coords.py`）。
+  新增导出器不要在读取阶段做偏移，也不要把偏移结果写回记录。
+- **写文件要扛住 OneDrive / 百度云锁定**：用 `fsutil.replace_with_retry()`；派生资源原子写（`.part` → 改名），
+  `asset_key()` 用路径哈希而不是序号。
+- **改 EXIF 按文件内容判断格式**：iPhone 的 `.heic` 其实是 MPO。
+- **前端四个引擎的 `adapter` 契约要一致**（清单见 `photonmap/templates/CLAUDE.md`）；
+  `onZoomChange` / `onMove` 必须返回解绑函数，否则每次重建视图都会多挂一组监听。
+- **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一常量，
+  加新前端资源只改这一处，否则 serve 模式会 404。
+- **ffmpeg 不可用时整体降级**：不抽帧、不转码，照片功能不受影响。查找顺序是 imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg。
+- **无 GPS 的照片进「待确认」；无 GPS 的视频直接跳过。**
+- **改了 `templates/` 或任何源码后，要让用户用新 exe 必须重跑 `.\build_exe.ps1`**，
+  否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
+
+## Code style
+
+- Python 3.10+，标准库优先；新增依赖前先看 `pyproject.toml`
+- 中文注释与文档字符串（与仓库现状一致），4 空格缩进
+- 没有 formatter/linter 配置，保持周边代码风格；不要顺手重排无关代码
+- 前端：`geo_import.js` 是 UMD 形态，用 `Object.assign` 合并进 `PhotoMap`（不能整体覆盖），
+  加载时顶层不碰 `document`，不引用 `PhotoMap.coord`
+- 前端文本一律走 `textContent` / `PhotoMap.esc()`，不要拼 HTML 字符串
+
+## Testing instructions
+
+- Unit tests: `.venv/Scripts/python.exe -m pytest -q`（pytest）
+- 定向跑：改 `coords.py` → `-k "coords"`；改导出器/前端 → `-k "baidu or html"`
+- JS tests: `node --test tests/js/geo_import.test.mjs`
+- 新行为都要加测试，放在 `tests/`；测试里写 `from conftest import write_gps_photo`
+  （`tests/` 不是包，相对导入会失败）
+- 写 DMS 时秒要 `round()` 取整写成有理数对，否则 1e-5 误差会让断言失败
+- 全部测试通过再开 PR（没有 CI，靠本地跑）
+
+## PR & commit conventions
+
+- 从 `main` 切分支，不要直接推 `main`
+- Commit message: conventional commits（`feat:` / `fix:` / `docs:` / `refactor:`），描述用中文，
+  例如 `fix(livp): 按视频轨探测编码，别把音轨当视频`
+- 改动 `templates/` 或打包流程时，在 PR 里说明是否需要重跑 `.\build_exe.ps1`
+
+## Security
+
+- 地图 key 走环境变量（`GOOGLE_MAPS_API_KEY` / `AMAP_API_KEY` / `AMAP_JS_KEY` / `AMAP_JS_CODE`），
+  不要写进代码或提交；日志里密钥已脱敏，别削弱 `_redact_secrets`
+- `serve` 默认只监听 `127.0.0.1`；`--host 0.0.0.0` 会暴露到局域网并打印告警
+- 已有的防护不要削弱：跨站请求一律拒、`Host` 只认本机地址 / IP 字面量（防 DNS rebinding）、
+  定位写操作走一次性 token
+- `.gitignore` 已排除 `.claude/`、`.remember/`、`.superpowers/`、`.playwright-mcp/`、
+  本地照片目录（`iphone-photo/`、`out_photos/`）、`build/`、`dist/`、`.venv/`
+- 用户照片是隐私数据：不要外传、不要写进测试夹具；仓库暂未附带开源许可证，分发前先联系作者
+
+## More context
+
+`CLAUDE.md`、`photonmap/exporters/CLAUDE.md`、`photonmap/templates/CLAUDE.md` 与 `docs/architecture.md`
+记着更细的约定与踩坑，动手前按需读对应章节。本文件要跟着命令与约定一起更新。
