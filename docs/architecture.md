@@ -27,6 +27,7 @@
 | `geocode.py` | 地址搜索，数据源跟随引擎，坐标折回 WGS-84 |
 | `ai.py` | 可选：AI 识别地名（只出地名，不出坐标） |
 | `launcher.py` | tkinter 启动器（exe 入口） |
+| `folder_picker.py` | 自绘的文件夹选择窗口（列盘符、记上次位置）；系统 `askdirectory` 不列盘符 |
 | `cli.py` | 命令行子命令（`scan`/`export`/`serve`/`locate`/`yike`/`interactive`） |
 | `interactive.py` | 交互式菜单（双击 CLI exe 的入口）：只收集参数，干活还是 `cli.py` 的子命令 |
 | `cloud/yike.py` | 一刻相册只读客户端：列相册、拉原图到本地、EXIF GPS 体检 |
@@ -105,6 +106,24 @@
 - 安全：目录穿越防护、Host/Origin/Sec-Fetch-Site 校验、POST 只收 JSON、安全响应头、iframe 不向不透明 origin 发消息、`/api/bye` 带 session。
 - 响应 gzip（≥1KB 文本）；`request_queue_size=128`；分组结果按版本缓存；`/api/photos?system=` 按引擎换基准。
 - 定位接口的 `write_exif` 可由请求覆盖（页面开关）。
+
+### 选文件夹（两处，别混）
+
+项目里有**两个**「选文件夹」的入口，之前的毛病出在两个身上：
+
+1. **网页端设置面板 → 添加文件夹**（`templates/shell.html` 的 `#browse`）
+   走 `POST /api/browse`，返回 `{path, parent, dirs}`。这里有个关键约定：
+   - `parent` 为 `null` → 已经在最上层（磁盘列表），没有上一级；
+   - `parent` 为 `""` → **上一层是磁盘列表**（盘符根 `C:\` 就是这种情况）。
+
+   以前盘符根返回的是 `None`，前端 `up.disabled = !data.parent` 把「↑」禁用了，
+   用户卡在 `C:\` 上再也回不到磁盘列表那一层，**D 盘根本不出现**（反馈：只能选 C 盘）。
+   现在前端多了一排盘符按钮（C:、D: …）、路径框可粘贴直接回车跳转。
+2. **启动器的选择框**（`photonmap/folder_picker.py`）
+   自绘的 tkinter 窗口：左边列盘符、右边列子目录、底下能粘路径。
+   不用系统自带的 `filedialog.askdirectory()`——它左侧只有「快速访问」，**不列盘符**，
+   想选 D 盘得先点开「此电脑」，用户找不到就以为只能选 C 盘。
+   位置记在 `%LOCALAPPDATA%\photonmap\last-dir.txt`，下次打开停在上次那儿。
 
 ## 坐标系
 

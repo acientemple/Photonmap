@@ -24,6 +24,7 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - `photonmap/templates/` — 前端页面与 `photo_map.js`（与 Python 无关的静态资源）
 - `photonmap/cloud/` — 网络相册接入（`yike.py`：一刻相册只读客户端）
 - `photonmap/interactive.py` — 交互式菜单（双击 CLI exe 的入口）；只收集参数，干活还是 `cli.py` 的子命令
+- `photonmap/folder_picker.py` — 自绘的文件夹选择窗口（列盘符）；系统 `askdirectory` 左侧不列盘符
 - `tests/` — pytest；`tests/js/` 另跑 node --test
 - `packaging/` — PyInstaller spec、Inno Setup 安装包脚本（`create_master_setup.py` 管安装包私有目录的 ACL）
 - `docs/architecture.md` — 架构与踩坑记录（比本文件详细，按需读对应章节）
@@ -46,6 +47,9 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
 - **双击启动的进程拿不到 `setx` 写的用户级环境变量**（继承的是资源管理器的环境块），
   Cookie 这类配置要兜一份默认路径，别只认环境变量。
+- **选文件夹要能选任意盘符**：系统 `askdirectory` 左侧不列盘符；网页端 `/api/browse`
+  在盘符根（`C:\`）时 `parent` 要给 `""`（上一层是磁盘列表），给 `None` 会让「↑」
+  被禁用、用户永远看不到 D 盘。细节见 `docs/architecture.md`。
 
 ## Code style
 

@@ -165,3 +165,67 @@ def test_browse_caps_listing(photo_dir, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_browse_parent_of_plain_dir(photo_dir, tmp_path):
+    """普通目录的 parent 就是上一级，不受影响。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "session": server.session, "path": str(photo_dir),
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert data["parent"] == str(photo_dir.parent)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="盘符根目录是 Windows 特有的")
+def test_browse_drive_root_can_go_back_to_drive_list(photo_dir, tmp_path):
+    """盘符根（C:\\）的 parent 要指向「磁盘列表」，不能是 None。
+
+    以前这里给 None，前端把「↑」按钮就禁用了 —— 用户卡在 C 盘根上，
+    永远回不到磁盘列表那一层，D 盘根本不出现（反馈：只能选 C 盘）。
+    """
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "session": server.session, "path": "C:\\",
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert data["parent"] == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="磁盘列表是 Windows 特有的")
+def test_browse_drive_list_includes_other_drives(photo_dir, tmp_path):
+    """磁盘列表那层要把 D 盘也列出来（用户要的就是能选 D 盘）。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "session": server.session, "path": "",
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert data["parent"] is None  # 磁盘列表就是最上层
+        names = [item["name"] for item in data["dirs"]]
+        assert "C:" in names
+        if Path("D:/").is_dir():
+            assert "D:" in names
+    finally:
+        server.shutdown()
+        server.server_close()

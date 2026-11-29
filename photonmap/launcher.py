@@ -240,14 +240,14 @@ def _boot(
 
 
 def _ask_directory() -> str:
-    """弹文件夹选择框；取消返回空串。"""
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    try:
-        return filedialog.askdirectory(title="选择照片目录", parent=root)
-    finally:
-        root.destroy()
+    """弹文件夹选择框；取消返回空串。
+
+    用自绘的选择器（photonmap.folder_picker）：系统自带的 askdirectory 左侧
+    只有「快速访问」，不列盘符，用户反馈「只能选 C 盘」。
+    """
+    from .folder_picker import pick_directory
+
+    return pick_directory(title="选择照片目录")
 
 
 def _error_box(message: str) -> None:

@@ -82,6 +82,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `geocode.py` | 地址搜索（源跟随引擎） |
 | `ai.py` | 可选 AI 地名识别 |
 | `launcher.py` | tkinter 启动器 |
+| `folder_picker.py` | 自绘的文件夹选择窗口：左侧列盘符（C:/D:…）、右侧列子目录、底下粘路径 |
 | `tiles.py` | 默认底图（ArcGIS 卫星/街道，免密钥 WGS-84；不用 OSM 官方瓦片会被 403） |
 | `cloud/yike.py` | 一刻相册（百度网盘云相册）只读客户端：列相册、拉原图到本地、EXIF GPS 体检 |
 | `interactive.py` | 交互式菜单（双击 PhotonMapCli.exe 的入口）：只收集参数，活的还是交给 `cli.py` 的子命令 |
@@ -107,6 +108,10 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   （`~/.photonmap/yike-cookie.txt`），别只认环境变量。
 - 命令行程序**双击必然「一闪而过」**：没有子命令时 argparse 报错退出，进程一结束
   控制台窗口就被系统收掉。要双击可用，得自己进交互菜单并等用户看完输出。
+- **选文件夹别用系统的 `askdirectory`**：它左侧只有「快速访问」，不列盘符，
+  用户找不到 D 盘就以为只能选 C 盘。同理，网页端 `/api/browse` 在盘符根（`C:\`）
+  时 `parent` 要给 `""`（上一层是磁盘列表），给 `None` 会让「↑」被禁用、
+  永远回不到磁盘列表那一层。
 - 一刻相册链路慢：**必须自己复用 TLS 连接**（urllib 每次新建连接翻 10 页要 73 秒，
   复用连接只要 7.8 秒），且**网络会偶发握手超时**，要自己重试。
 - 一刻相册取直链走 `file/v2/download`（相册文件也有效），**别用 `album/v1/download`**

@@ -117,6 +117,14 @@
   .browse-bar input { flex: 1; min-width: 0; padding: 5px 8px; font-size: 12px;
                       font-family: inherit; background: #1d242b; color: #e8eaed;
                       border: 1px solid #2f3740; border-radius: 4px; }
+  /* 盘符快捷行：D 盘之类一眼就能看到、一点就到，不用一路「↑」回磁盘列表 */
+  .browse-drives { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
+                   border-bottom: 1px solid #262b31; }
+  .browse-drives:empty { display: none; }
+  .browse-drives button { padding: 3px 10px; font-size: 12px; font-family: inherit;
+                          background: #1d242b; color: #e8eaed; border: 1px solid #2f3740;
+                          border-radius: 4px; cursor: pointer; }
+  .browse-drives button.active { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
   #browse-list { flex: 1; overflow: auto; padding: 6px 8px; min-height: 200px; }
   .browse-item { padding: 6px 8px; font-size: 12px; color: #e8eaed; cursor: pointer;
                  border-radius: 4px; overflow: hidden; text-overflow: ellipsis;
@@ -373,8 +381,10 @@
     <div class="head">选择文件夹</div>
     <div class="browse-bar">
       <button type="button" id="browse-up" title="上一级">↑</button>
-      <input id="browse-path" readonly />
+      <input id="browse-path" placeholder="可粘贴完整路径后回车，例如 D:\Photos" />
+      <button type="button" id="browse-go">转到</button>
     </div>
+    <div class="browse-drives" id="browse-drives"></div>
     <div id="browse-list"></div>
     <div class="foot">
       <button type="button" id="browse-cancel">取消</button>
@@ -1609,10 +1619,16 @@ async function browseTo(path) {
     return;
   }
   browseCurrent = data.path || '';
-  document.getElementById('browse-path').value = browseCurrent || '（选择磁盘）';
+  document.getElementById('browse-path').value = browseCurrent;
+  document.getElementById('browse-path').placeholder = '可粘贴完整路径后回车，例如 D:\\Photos';
   const up = document.getElementById('browse-up');
-  up.disabled = !data.parent;
-  up.dataset.parent = data.parent || '';
+  /* parent 为 null 表示已经在最上层（磁盘列表），再往上没有意义；
+     parent 为空串表示「上一层是磁盘列表」——盘符根目录（C:\）就是这样。
+     以前把空串当成 falsy 禁用了「↑」，用户卡在 C 盘根上，磁盘列表再也回不去，
+     D 盘根本不出现（反馈：只能选 C 盘）。 */
+  up.disabled = data.parent === null || data.parent === undefined;
+  up.dataset.parent = up.disabled ? '' : data.parent;
+  renderBrowseDrives();
   const list = document.getElementById('browse-list');
   list.innerHTML = '';
   const dirs = data.dirs || [];
@@ -1630,13 +1646,68 @@ async function browseTo(path) {
   });
 }
 
+/* 盘符快捷行：把本机在的盘（D 盘之类）直接列出来，一点就到。
+   磁盘列表那一层（path 为空）返回的就是盘符，缓存下来免得每次都问服务端。 */
+let BROWSE_DRIVES = [];
+
+function renderBrowseDrives() {
+  const host = document.getElementById('browse-drives');
+  if (!host) return;
+  host.innerHTML = '';
+  const current = (browseCurrent || '').replace(/[\\/]+$/, '').toLowerCase();
+  BROWSE_DRIVES.forEach(function (drive) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = drive.name;
+    button.title = drive.path;
+    const path = (drive.path || '').replace(/[\\/]+$/, '').toLowerCase();
+    if (path && path === current) button.classList.add('active');
+    button.addEventListener('click', function () { browseTo(drive.path); });
+    host.appendChild(button);
+  });
+}
+
+async function loadBrowseDrives() {
+  if (BROWSE_DRIVES.length) {
+    renderBrowseDrives();
+    return;
+  }
+  try {
+    const res = await fetch('/api/browse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '', session: SESSION })
+    });
+    const data = await res.json();
+    if (data.ok) BROWSE_DRIVES = data.dirs || [];
+  } catch (err) {
+    /* 拉不到盘符也还能用路径输入框，不影响主流程 */
+  }
+  renderBrowseDrives();
+}
+
 document.getElementById('folder-add').addEventListener('click', function () {
   document.getElementById('browse').hidden = false;
+  loadBrowseDrives();
   browseTo(FOLDER_ROOTS[FOLDER_ROOTS.length - 1] || '');
 });
 
 document.getElementById('browse-up').addEventListener('click', function () {
-  if (this.dataset.parent) browseTo(this.dataset.parent);
+  if (this.disabled) return;
+  browseTo(this.dataset.parent || '');
+});
+
+/* 路径可以直接粘：Ctrl+V 之后回车就跳过去 */
+document.getElementById('browse-go').addEventListener('click', function () {
+  const raw = document.getElementById('browse-path').value.trim();
+  if (raw) browseTo(raw);
+});
+
+document.getElementById('browse-path').addEventListener('keydown', function (event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  const raw = this.value.trim();
+  if (raw) browseTo(raw);
 });
 
 document.getElementById('browse-cancel').addEventListener('click', function () {

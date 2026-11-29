@@ -1251,7 +1251,16 @@ class LiveHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             return {"ok": False, "error": f"无法读取：{exc}"}
         dirs.sort(key=lambda item: item["name"].lower())
-        parent = str(target.parent) if target.parent != target else None
+        if target.parent != target:
+            parent: str | None = str(target.parent)
+        elif os.name == "nt":
+            # 盘符根（C:\）的上一层是「磁盘列表」，**不是**「没有上一层」。
+            # 以前这里给 None，前端就把「↑」禁用了，用户卡在 C 盘根上，
+            # 永远回不到磁盘列表那层 —— 于是 D 盘根本不出现（反馈：只能选 C 盘）。
+            parent = ""
+        else:
+            # POSIX 的 / 上一层给 home（空路径在非 Windows 上就是 home）
+            parent = str(Path.home())
         return {"ok": True, "path": str(target), "parent": parent, "dirs": dirs}
 
     def _handle_browse(self) -> None:
