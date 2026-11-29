@@ -27,6 +27,9 @@
 | `geocode.py` | 地址搜索，数据源跟随引擎，坐标折回 WGS-84 |
 | `ai.py` | 可选：AI 识别地名（只出地名，不出坐标） |
 | `launcher.py` | tkinter 启动器（exe 入口） |
+| `cli.py` | 命令行子命令（`scan`/`export`/`serve`/`locate`/`yike`/`interactive`） |
+| `interactive.py` | 交互式菜单（双击 CLI exe 的入口）：只收集参数，干活还是 `cli.py` 的子命令 |
+| `cloud/yike.py` | 一刻相册只读客户端：列相册、拉原图到本地、EXIF GPS 体检 |
 | `exporters/` | KML / GeoJSON / Leaflet / Google / 百度导出（见该目录 CLAUDE.md） |
 | `templates/` | 壳页面 + 三套地图模板 + 共享前端 JS/CSS（见该目录 CLAUDE.md） |
 
@@ -126,10 +129,36 @@
 
 ## CLI
 
-- 子命令：`scan` / `export` / `serve` / `locate` / `yike`。
+- 子命令：`scan` / `export` / `serve` / `locate` / `yike` / `interactive`。
 - 密钥走环境变量：`GOOGLE_MAPS_API_KEY`、`BAIDU_MAP_AK`。
 - `--location` / `--locations` 兜底坐标；`locate` 支持 `--apply-candidates/--set/--clear/--embed-sidecars`。
 - 退出码：0 成功、1 没有带 GPS 的照片、2 路径不存在。
+
+### 交互式菜单（`photonmap/interactive.py`）
+
+`PhotonMapCli.exe` 是**带控制台的命令行程序**：不给子命令时 argparse 直接报错退出
+（退出码 2），进程一结束控制台窗口就被系统收掉——双击就是「一闪而过」，
+用户什么都来不及看。
+
+所以打包入口 `packaging/cli_entry.py` 检测到「没给任何参数」就转交互式菜单：
+
+```
+PhotonMapCli.exe            → 菜单（跑完停一下等用户看完输出）
+PhotonMapCli.exe interactive → 同一个菜单，但**不停**（给脚本用）
+```
+
+菜单的分工很明确：**只收集参数，真正干活的还是 `cli.py` 的各子命令**——
+菜单把用户的选择拼成 argv 交给 `cli.main()`，所以命令行和界面的行为完全一致，
+不会出现「界面能做、命令行不能做」。
+
+- 一刻相册那一项会把 Cookie 落到临时文件再交给 `--cookie-file`，
+  **明文 Cookie 不进 argv**（命令行里的明文会被任务管理器、`wmic process` 看见）。
+- Cookie 的查找顺序：`YIKE_COOKIE_FILE` 环境变量 → `~/.photonmap/yike-cookie.txt`
+  → `YIKE_COOKIE` 环境变量 → 问用户要文件路径。
+  **默认路径这条不能省**：双击启动的进程继承的是「资源管理器」的环境块，
+  而 `setx` 写的用户级变量在已经开着的资源管理器里不生效，双击时根本读不到
+  `YIKE_COOKIE_FILE`。
+- 拉完会问「要现在打开地图看看吗」，是的话直接起同目录下的 `PhotonMap.exe`。
 
 ## 云相册（一刻相册）
 
@@ -250,6 +279,8 @@ GPSInfo）——是被导出或后期处理过的图（PNG 截图、Adobe Photos
   - `PhotonMapCli.exe`：**带控制台的命令行版**，入口是 `packaging/cli_entry.py`
     → `photonmap.cli`。GUI 的 launcher 只把第一个参数当目录，跑不了子命令，
     所以 `scan` / `export` / `serve` / `locate` / `yike` 都得走这个。
+    **双击（无参数）走交互式菜单**（见上面「交互式菜单」一节），跑完停一下
+    等用户看完输出再收窗口。
   - 两个入口共用一份 PYZ，`photonmap.cli` 和 `photonmap.cloud.yike` 都在包里。
 - **spec 里挑脚本时别把运行时钩子丢了**：PyInstaller 把 `pyi_rth_*`（运行时钩子）
   和入口脚本混在同一个 `a.scripts` 里（`self.scripts = rhtook_toc + program_toc`）。

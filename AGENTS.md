@@ -8,7 +8,9 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - Install deps: `.venv/Scripts/python.exe -m pip install -e ".[dev]"`（Linux/macOS 用 `.venv/bin/python`）
 - 可选依赖：`".[ai]"`（AI 猜地名）、`".[video]"`（自带 ffmpeg）、`".[build]"`（PyInstaller 打包）
 - Start dev: `.venv/Scripts/python.exe -m photonmap.cli serve <照片目录> --port 8765`
-- CLI: `... -m photonmap.cli {scan,export,locate,serve,yike}`；GUI 启动器 `... -m photonmap.launcher`
+- CLI: `... -m photonmap.cli {scan,export,locate,serve,yike,interactive}`；GUI 启动器 `... -m photonmap.launcher`
+- 交互式菜单：`... -m photonmap.cli interactive`（等价于**双击** `dist/PhotonMap/PhotonMapCli.exe`；
+  命令行程序没有子命令时会直接退出，双击就是「一闪而过」，所以打包入口检测到无参数就转菜单）
 - 云相册（一刻相册）：`... -m photonmap.cli yike --list-albums --cookie-file cookie.txt`
 - Build: `.\build_exe.ps1` → `dist/PhotonMap/`（onedir，含 ffmpeg）
 - Test: `.venv/Scripts/python.exe -m pytest -q`
@@ -21,6 +23,7 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - `photonmap/exporters/` — KML、GeoJSON、Leaflet/Google/百度/高德 HTML 导出器
 - `photonmap/templates/` — 前端页面与 `photo_map.js`（与 Python 无关的静态资源）
 - `photonmap/cloud/` — 网络相册接入（`yike.py`：一刻相册只读客户端）
+- `photonmap/interactive.py` — 交互式菜单（双击 CLI exe 的入口）；只收集参数，干活还是 `cli.py` 的子命令
 - `tests/` — pytest；`tests/js/` 另跑 node --test
 - `packaging/` — PyInstaller spec、Inno Setup 安装包脚本（`create_master_setup.py` 管安装包私有目录的 ACL）
 - `docs/architecture.md` — 架构与踩坑记录（比本文件详细，按需读对应章节）
@@ -41,6 +44,8 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **无 GPS 的照片进「待确认」；无 GPS 的视频直接跳过。**
 - **改了 `templates/` 或任何源码后，要让用户用新 exe 必须重跑 `.\build_exe.ps1`**，
   否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
+- **双击启动的进程拿不到 `setx` 写的用户级环境变量**（继承的是资源管理器的环境块），
+  Cookie 这类配置要兜一份默认路径，别只认环境变量。
 
 ## Code style
 

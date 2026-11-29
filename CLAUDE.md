@@ -42,10 +42,14 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 .\build_exe.ps1        # 产出 dist/PhotonMap/（onedir，无控制台、不含 AI 依赖；含 ffmpeg，HEVC 动图要靠它转码）
 #   产物有两个 exe：PhotonMap.exe（图形界面，双击用）
 #                     PhotonMapCli.exe（命令行版，带控制台，跑 scan/export/serve/locate/yike）
+#   PhotonMapCli.exe **双击（不带参数）** → 交互式菜单，不会「一闪而过」
 
 # 云相册（一刻相册）：拉相册到本地，顺带体检 EXIF GPS
 .venv/Scripts/python.exe -m photonmap.cli yike --list-albums --cookie-file cookie.txt
 .venv/Scripts/python.exe -m photonmap.cli yike --album <相册id或标题> -o out --limit 20 --cookie-file cookie.txt
+
+# 交互式菜单（等价于双击 PhotonMapCli.exe）
+.venv/Scripts/python.exe -m photonmap.cli interactive
 ```
 
 **没有 lint / format 配置，也没有 CI。不要臆造 `ruff` / `black` 命令。**
@@ -80,6 +84,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `launcher.py` | tkinter 启动器 |
 | `tiles.py` | 默认底图（ArcGIS 卫星/街道，免密钥 WGS-84；不用 OSM 官方瓦片会被 403） |
 | `cloud/yike.py` | 一刻相册（百度网盘云相册）只读客户端：列相册、拉原图到本地、EXIF GPS 体检 |
+| `interactive.py` | 交互式菜单（双击 PhotonMapCli.exe 的入口）：只收集参数，活的还是交给 `cli.py` 的子命令 |
 | `exporters/` / `templates/` | 见各自的 CLAUDE.md |
 
 ## 最常踩的坑（完整列表在 docs/architecture.md）
@@ -97,6 +102,11 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   "Can't find a usable init.tcl" 直接起不来。
 - 一刻相册接口靠**网页登录态**（Cookie + bdstoken），没有正式开放平台；下载直链要带
   `Referer: https://photo.baidu.com/`，`bdstoken` 能用 Cookie 自动换。
+- **双击启动的进程拿不到 `setx` 写的用户级环境变量**：它继承的是「资源管理器」的
+  环境块，而资源管理器在 `setx` 之前就启动了。Cookie 之类要兜一份默认路径
+  （`~/.photonmap/yike-cookie.txt`），别只认环境变量。
+- 命令行程序**双击必然「一闪而过」**：没有子命令时 argparse 报错退出，进程一结束
+  控制台窗口就被系统收掉。要双击可用，得自己进交互菜单并等用户看完输出。
 - 一刻相册链路慢：**必须自己复用 TLS 连接**（urllib 每次新建连接翻 10 页要 73 秒，
   复用连接只要 7.8 秒），且**网络会偶发握手超时**，要自己重试。
 - 一刻相册取直链走 `file/v2/download`（相册文件也有效），**别用 `album/v1/download`**

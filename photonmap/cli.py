@@ -548,6 +548,13 @@ def cmd_yike(args) -> int:
     return 0
 
 
+def _cmd_interactive(args) -> int:
+    """交互式菜单。延迟导入，免得和 interactive 模块绕成循环。"""
+    from .interactive import run_interactive
+
+    return run_interactive()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photonmap",
@@ -556,6 +563,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"photonmap {__version__}")
     parser.add_argument("-v", "--verbose", action="store_true", help="输出调试日志")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_interactive = sub.add_parser(
+        "interactive", help="交互式菜单（双击 PhotonMapCli.exe 时默认进入）"
+    )
+    p_interactive.set_defaults(func=_cmd_interactive)
 
     p_scan = sub.add_parser("scan", help="扫描目录，列出带 GPS 的照片及其坐标")
     p_scan.add_argument("source", help="照片目录")
