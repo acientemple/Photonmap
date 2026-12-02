@@ -254,7 +254,12 @@ const adapter = {
    这里只把适配器和当前坐标基准交给它。 */
 const geo = PhotoMap.Geo.mount(document.getElementById('map'), adapter, {
   convert: PhotoMap.coord.convert,
-  system: currentSystem
+  system: currentSystem,
+  live: LIVE,
+  /* serve 模式 PHOTOS 会被整体替换，导出时现取，不能用挂载时的引用 */
+  getPhotos: function () { return PHOTOS; },
+  /* 导入的地点列表交给壳页面显示在左侧栏 */
+  onPlaces: function (places) { postToParent({ type: 'photonmap:places', places: places }); }
 });
 
 let currentCluster = null;

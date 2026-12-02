@@ -44,6 +44,37 @@ def test_amap_key_is_used_first_when_configured(monkeypatch):
     assert order == ["amap", "baidu", "nominatim", "photon"]
 
 
+def test_place_label_prefers_district_then_city():
+    assert geocode._place_label({"city": "杭州市", "city_district": "西湖区"}, "") == "西湖区"
+    assert geocode._place_label({"city": "杭州市"}, "") == "杭州市"
+    assert geocode._place_label({}, "西湖区, 杭州市, 浙江省") == "西湖区"
+    assert geocode._place_label(None, "") == ""
+
+
+def test_reverse_returns_short_label(monkeypatch):
+    geocoder = geocode.Geocoder()
+    monkeypatch.setattr(geocoder, "_reverse_nominatim", lambda lat, lon: {
+        "label": "西湖区", "detail": "西湖区, 杭州市", "source": "nominatim"
+    })
+    result = geocoder.reverse(30.25, 120.13, engine="leaflet")
+    assert result["label"] == "西湖区"
+    assert result["source"] == "nominatim"
+
+
+def test_reverse_falls_back_to_photon(monkeypatch):
+    geocoder = geocode.Geocoder()
+    monkeypatch.setattr(geocoder, "_reverse_nominatim", lambda lat, lon: None)
+    monkeypatch.setattr(geocoder, "_reverse_photon", lambda lat, lon: {
+        "label": "西湖", "detail": "杭州市", "source": "photon"
+    })
+    assert geocoder.reverse(30.25, 120.13)["source"] == "photon"
+
+
+def test_reverse_invalid_coords():
+    assert geocode.Geocoder().reverse(999, 0) is None
+    assert geocode.Geocoder().reverse("x", 0) is None
+
+
 def test_cache_is_per_engine(monkeypatch):
     geocoder = geocode.Geocoder()
     hits = []

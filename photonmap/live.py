@@ -483,6 +483,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._send_json(self._folders_payload())
             elif path == "/api/geocode":
                 self._send_json(self._geocode_payload(parsed))
+            elif path == "/api/geocode/reverse":
+                self._send_json(self._geocode_reverse_payload(parsed))
             elif path == "/api/groups":
                 self._send_json(self._groups_payload(parsed))
             elif path == "/api/trash":
@@ -575,6 +577,23 @@ class LiveHandler(BaseHTTPRequestHandler):
             "results": results,
             "source": results[0]["source"] if results else "",
         }
+
+    def _geocode_reverse_payload(self, parsed) -> dict:
+        """坐标 → 地名，用于给导出的视野文件命名。坐标一律 WGS-84。"""
+        query = parse_qs(parsed.query)
+        try:
+            lat = float(query.get("lat", [""])[0])
+            lon = float(query.get("lon", [""])[0])
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "坐标无效"}
+        engine = query.get("engine", [""])[0].strip().lower()
+        if engine not in ENGINES:
+            engine = None
+        result = self.server.geocoder.reverse(lat, lon, engine=engine)
+        if result is None:
+            return {"ok": False, "label": "", "error": "反查不到地名"}
+        return {"ok": True, "label": result["label"], "detail": result.get("detail", ""),
+                "source": result.get("source", "")}
 
     def _groups_payload(self, parsed) -> dict:
         """时间簇列表；推断出的坐标按请求的基准返回。"""

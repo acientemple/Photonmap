@@ -1055,6 +1055,254 @@
     return layer;
   }
 
+  /* ---------------- 视野导出 ----------------
+
+     把当前地图视野里的照片/视频导成 KML / GeoJSON。纯文本生成，不打包缩略图
+     和媒体（用户选的是「仅点位元数据」）；坐标一律 WGS-84，与文档里其它
+     导出器一致。纯函数不碰 document，node 里可以直接单测。 */
+
+  function xmlEscape(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  }
+
+  /* 优先取 WGS-84 字段，缺了再退回行里的当前基准（只用于 wgs84 引擎） */
+  function wgsPair(row) {
+    var lat = Number(row.wgs_lat);
+    var lon = Number(row.wgs_lon);
+    if (!isFinite(lat) || !isFinite(lon)) {
+      lat = Number(row.lat);
+      lon = Number(row.lon);
+    }
+    return { lat: lat, lon: lon };
+  }
+
+  function round6(value) {
+    return Math.round(value * 1000000) / 1000000;
+  }
+
+  /* 从适配器的容器像素角点取视野范围；返回的基准与 rows 里的 lat/lon 一致
+     （Leaflet 系是 WGS-84，高德 GCJ-02，百度 BD-09），所以筛选不用换算。 */
+  function viewportBounds(adapter) {
+    var el = adapter && adapter.container;
+    if (!el || typeof adapter.fromPixel !== 'function') return null;
+    var width = el.clientWidth || (el.getBoundingClientRect && el.getBoundingClientRect().width);
+    var height = el.clientHeight || (el.getBoundingClientRect && el.getBoundingClientRect().height);
+    if (!width || !height) return null;
+    var a = adapter.fromPixel(0, 0);
+    var b = adapter.fromPixel(width, height);
+    if (!a || !b || !isFinite(a.lat) || !isFinite(a.lon) ||
+        !isFinite(b.lat) || !isFinite(b.lon)) return null;
+    return {
+      minLat: Math.min(a.lat, b.lat),
+      maxLat: Math.max(a.lat, b.lat),
+      minLon: Math.min(a.lon, b.lon),
+      maxLon: Math.max(a.lon, b.lon)
+    };
+  }
+
+  /* 待确认的照片不导出：它们在地图上是候选位置的「?」标记，
+     写进地理文件会被当成真实坐标用。只筛已定位的 rows。 */
+  function selectInViewport(rows, bounds) {
+    if (!bounds || !Array.isArray(rows)) return [];
+    return rows.filter(function (row) {
+      if (!row || !isFinite(Number(row.lat)) || !isFinite(Number(row.lon))) return false;
+      var lat = Number(row.lat);
+      var lon = Number(row.lon);
+      if (lat < bounds.minLat || lat > bounds.maxLat) return false;
+      /* 视野跨 180° 经线时 minLon > maxLon，要按两段区间判断 */
+      var lonOk = bounds.minLon <= bounds.maxLon
+        ? (lon >= bounds.minLon && lon <= bounds.maxLon)
+        : (lon >= bounds.minLon || lon <= bounds.maxLon);
+      return lonOk;
+    });
+  }
+
+  function kindLabel(row) {
+    if (row.kind === 'video') return '视频';
+    return row.livp ? 'Live Photo' : '照片';
+  }
+
+  /* 视野元数据：写进导出文件，导入后据此在侧栏显示地点并恢复缩放。
+     KML 放 <ExtendedData><Data name="photonmap">，GeoJSON 放顶层 photonmap 成员。 */
+  function viewData(view) {
+    var v = view || {};
+    return {
+      place: String(v.place || ''),
+      lat: Number(v.lat),
+      lon: Number(v.lon),
+      zoom: Number(v.zoom),
+      system: String(v.system || 'wgs84')
+    };
+  }
+
+  /* 把地名变成可作文件名的短串；非法字符去掉，限长，空了用兜底名 */
+  function safeFileName(place, extension) {
+    var base = String(place || '').trim()
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '')
+      .replace(/\s+/g, ' ')
+      .slice(0, 60)
+      .replace(/[. ]+$/, '');
+    return (base || 'photos-viewport') + (extension || '');
+  }
+
+  function buildViewportKml(rows, options) {
+    var opts = options || {};
+    var groups = {};
+    rows.forEach(function (row) {
+      var key = row.taken_at ? String(row.taken_at).slice(0, 10) : '未知日期';
+      (groups[key] = groups[key] || []).push(row);
+    });
+    var lines = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<kml xmlns="http://www.opengis.net/kml/2.2">',
+      '  <Document>',
+      '    <name>' + xmlEscape(opts.name || 'PhotonMap 当前视野') + '</name>'
+    ];
+    if (opts.view) {
+      lines.push(
+        '    <ExtendedData>',
+        '      <Data name="photonmap">',
+        '        <value>' + xmlEscape(JSON.stringify(viewData(opts.view))) + '</value>',
+        '      </Data>',
+        '    </ExtendedData>'
+      );
+    }
+    Object.keys(groups).sort().forEach(function (key) {
+      lines.push('    <Folder>', '      <name>' + xmlEscape(key) + '</name>');
+      groups[key].forEach(function (row) {
+        var pair = wgsPair(row);
+        if (!isFinite(pair.lat) || !isFinite(pair.lon)) return;
+        var desc = [];
+        if (row.taken_at) desc.push('拍摄时间：' + row.taken_at);
+        desc.push('类型：' + kindLabel(row));
+        if (isFinite(Number(row.altitude))) desc.push('海拔：' + row.altitude + ' m');
+        desc.push('坐标：' + pair.lat.toFixed(6) + ', ' + pair.lon.toFixed(6) + ' (WGS-84)');
+        lines.push(
+          '      <Placemark>',
+          '        <name>' + xmlEscape(row.title || row.name || '') + '</name>',
+          '        <description>' + xmlEscape(desc.join('\n')) + '</description>',
+          '        <Point><coordinates>' + pair.lon.toFixed(6) + ',' +
+            pair.lat.toFixed(6) + ',0</coordinates></Point>',
+          '      </Placemark>'
+        );
+      });
+      lines.push('    </Folder>');
+    });
+    lines.push('  </Document>', '</kml>', '');
+    return lines.join('\n');
+  }
+
+  function buildViewportGeoJson(rows, options) {
+    var opts = options || {};
+    var features = [];
+    rows.forEach(function (row) {
+      var pair = wgsPair(row);
+      if (!isFinite(pair.lat) || !isFinite(pair.lon)) return;
+      features.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [round6(pair.lon), round6(pair.lat)] },
+        properties: {
+          name: row.name || '',
+          title: row.title || '',
+          taken_at: row.taken_at || '',
+          kind: row.kind === 'video' ? 'video' : 'photo',
+          livp: !!row.livp,
+          altitude: isFinite(Number(row.altitude)) ? Number(row.altitude) : null,
+          /* 与 exporters/geojson.py 一致：wgs84 是 [lon, lat] */
+          wgs84: [round6(pair.lon), round6(pair.lat)]
+        }
+      });
+    });
+    var doc = {
+      type: 'FeatureCollection',
+      name: opts.name || 'PhotonMap 当前视野',
+      features: features
+    };
+    if (opts.view) doc.photonmap = viewData(opts.view);
+    return JSON.stringify(doc, null, 2);
+  }
+
+  /* 读取导出文件里的视野元数据。KML 走 ExtendedData，GeoJSON 走顶层 photonmap。 */
+  function readViewMeta(text, filename) {
+    try {
+      var name = String(filename || '').toLowerCase();
+      if (name.slice(-4) === '.kml' || name.slice(-4) === '.kmz') {
+        var root = parseXml(String(text));
+        var datas = findAll(root, 'data');
+        for (var i = 0; i < datas.length; i++) {
+          if (datas[i].attrs && datas[i].attrs.name === 'photonmap') {
+            var value = childText(datas[i], 'value');
+            var obj = JSON.parse(value);
+            return normalizeViewMeta(obj);
+          }
+        }
+        return null;
+      }
+      if (name.slice(-8) === '.geojson' || name.slice(-5) === '.json') {
+        var doc = JSON.parse(String(text));
+        return doc && doc.photonmap ? normalizeViewMeta(doc.photonmap) : null;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function normalizeViewMeta(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    var lat = Number(obj.lat);
+    var lon = Number(obj.lon);
+    var zoom = Number(obj.zoom);
+    if (!isFinite(lat) || !isFinite(lon)) return null;
+    return {
+      place: String(obj.place || ''),
+      lat: lat,
+      lon: lon,
+      zoom: isFinite(zoom) ? zoom : null,
+      system: String(obj.system || 'wgs84')
+    };
+  }
+
+  /* 当前基准映射到反查接口偏好的引擎：百度系 BD-09、高德系 GCJ-02、其余走 OSM */
+  function systemEngine(system) {
+    if (system === 'bd09') return 'baidu';
+    if (system === 'gcj02') return 'amap';
+    return 'leaflet';
+  }
+
+  /* 反查地名：只取短标签，失败一律当空串，不阻断导出 */
+  function reversePlace(lat, lon, engine, fetcher) {
+    var doFetch = fetcher || (typeof fetch === 'function' ? fetch : null);
+    if (!doFetch) return Promise.resolve('');
+    var url = '/api/geocode/reverse?lat=' + encodeURIComponent(lat) +
+      '&lon=' + encodeURIComponent(lon) + '&engine=' + encodeURIComponent(engine || 'leaflet');
+    return Promise.resolve(doFetch(url, { cache: 'no-store' }))
+      .then(function (res) { return res && res.ok ? res.json() : null; })
+      .then(function (data) { return data && data.ok ? (data.label || '') : ''; })
+      .catch(function () { return ''; });
+  }
+
+  function containerSize(adapter) {
+    var el = adapter && adapter.container;
+    if (!el) return null;
+    var width = el.clientWidth || (el.getBoundingClientRect && el.getBoundingClientRect().width);
+    var height = el.clientHeight || (el.getBoundingClientRect && el.getBoundingClientRect().height);
+    return width && height ? { width: width, height: height } : null;
+  }
+
+  function downloadText(text, filename, mime) {
+    var blob = new Blob([text], { type: mime });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    /* 立刻 revoke 会让部分浏览器来不及开始下载 */
+    setTimeout(function () { URL.revokeObjectURL(url); }, 3000);
+  }
+
   /* ---------------- 导入工具 ----------------
 
      工具条、文件选择框、源基准下拉、信息条都在这里建，
@@ -1118,11 +1366,25 @@
     fileInput.hidden = true;
     fileInput.addEventListener('change', function () {
       var files = fileInput.files;
-      if (files && files.length) addFiles(files);
+      if (files && files.length) addFiles(files, null);
       /* 清空：否则连续选同一个文件不会再触发 change */
       fileInput.value = '';
     });
     container.appendChild(fileInput);
+
+    /* 文件夹导入：webkitRelativePath 的第一段就是用户选中的文件夹名，
+       侧栏据此分组显示「文件夹 → 各文件」。 */
+    var folderInput = document.createElement('input');
+    folderInput.type = 'file';
+    folderInput.multiple = true;
+    folderInput.hidden = true;
+    if ('webkitdirectory' in folderInput) folderInput.setAttribute('webkitdirectory', '');
+    folderInput.addEventListener('change', function () {
+      var files = folderInput.files;
+      if (files && files.length) addFiles(files, true);
+      folderInput.value = '';
+    });
+    container.appendChild(folderInput);
 
     var fitButton = makeButton('定位', '视野回到导入的内容', function () { layer.fit(); });
     var clearButton = makeButton('清空', '清掉导入的地理内容', function () {
@@ -1131,6 +1393,72 @@
       updateButtons();
     });
     makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON', function () { fileInput.click(); });
+    var folderButton = makeButton('文件夹', '整个文件夹导入（KML / KMZ / GPX / GeoJSON）', function () {
+      if ('webkitdirectory' in folderInput) folderInput.click();
+      else report('当前浏览器不支持文件夹导入，请用「导入」多选文件');
+    });
+
+    /* 导出当前视野：getPhotos 由模板注入（serve 模式 PHOTOS 会被整体替换，
+       必须在点击时现取，不能挂载时缓存数组）。只在 serve 模式显示按钮。 */
+    if (opts.live && typeof opts.getPhotos === 'function') {
+      var exportFormat = document.createElement('select');
+      exportFormat.className = 'pm-export-format';
+      exportFormat.title = '导出文件的格式';
+      [['kml', 'KML'], ['geojson', 'GeoJSON']].forEach(function (pair) {
+        var option = document.createElement('option');
+        option.value = pair[0];
+        option.textContent = pair[1];
+        exportFormat.appendChild(option);
+      });
+      tools.appendChild(exportFormat);
+
+      makeButton('导出', '导出当前视野内的照片与视频（按地点命名，含视角，WGS-84）', function () {
+        var bounds = viewportBounds(adapter);
+        var size = containerSize(adapter);
+        if (!bounds || !size) { report('取不到当前视野范围，导出取消'); return; }
+        var rows = selectInViewport(opts.getPhotos(), bounds);
+        if (!rows.length) { report('当前视野内没有已定位的照片或视频'); return; }
+
+        /* 视野中心折回 WGS-84：文件名与导入后的跳转都用它 */
+        var center = adapter.fromPixel(size.width / 2, size.height / 2);
+        var wgs = center ? opts.convert(center.lat, center.lon, 'wgs84', opts.system) : null;
+        var zoom = typeof adapter.getZoom === 'function' ? adapter.getZoom() : null;
+        var system = opts.system || 'wgs84';
+
+        function emit(place) {
+          var view = {
+            place: place || '',
+            lat: wgs ? wgs.lat : (bounds.minLat + bounds.maxLat) / 2,
+            lon: wgs ? wgs.lon : (bounds.minLon + bounds.maxLon) / 2,
+            zoom: zoom,
+            system: 'wgs84'   /* 文件里存的视角坐标固定 WGS-84 */
+          };
+          var name = place || 'photos-viewport';
+          var isGeoJson = exportFormat.value === 'geojson';
+          if (isGeoJson) {
+            downloadText(
+              buildViewportGeoJson(rows, { name: name, view: view }),
+              safeFileName(name, '.geojson'),
+              'application/geo+json;charset=utf-8'
+            );
+          } else {
+            downloadText(
+              buildViewportKml(rows, { name: name, view: view }),
+              safeFileName(name, '.kml'),
+              'application/vnd.google-earth.kml+xml;charset=utf-8'
+            );
+          }
+          report('已导出 ' + rows.length + ' 个点到 ' + (isGeoJson ? 'GeoJSON' : 'KML') +
+            (place ? '（' + place + '）' : ''));
+        }
+
+        if (opts.live && wgs) {
+          reversePlace(wgs.lat, wgs.lon, systemEngine(system), opts.fetch).then(emit);
+        } else {
+          emit('');
+        }
+      });
+    }
 
     /* 底部信息条：点开要素时显示名称与描述。
        内容一律走 textContent —— 导入的文件来自互联网，当不可信数据处理。 */
@@ -1178,33 +1506,80 @@
       if (lower.slice(-4) === '.kmz') {
         /* KMZ 是 zip：先解压取出里面的 kml，parse() 只认扩展名，认不出 .kmz */
         var kmz = await readKmz(await file.arrayBuffer());
-        return parseKml(kmz.text);
+        return { features: parseKml(kmz.text), meta: readViewMeta(kmz.text, 'doc.kml') };
       }
-      return parse(await file.text(), name).features;
+      var text = await file.text();
+      var parsed = parse(text, name);
+      return { features: parsed.features, meta: readViewMeta(text, name) };
+    }
+
+    /* 侧栏地点条目：从文件的视角元数据来，没有元数据的用要素范围兜底 */
+    var places = [];
+
+    function folderOf(file, asFolder) {
+      if (!asFolder) return '';
+      var relative = file.webkitRelativePath || '';
+      var parts = relative.split('/');
+      return parts.length > 1 ? parts[0] : '';
+    }
+
+    function emitPlaces() {
+      if (typeof opts.onPlaces === 'function') {
+        opts.onPlaces(places.slice());
+      }
+    }
+
+    function addPlace(meta, file, folder) {
+      var fileName = file.name || '文件';
+      var zoom = meta && isFinite(meta.zoom) ? meta.zoom : null;
+      places.push({
+        place: (meta && meta.place) || fileName,
+        file: fileName,
+        folder: folder || '',
+        lat: meta ? meta.lat : null,
+        lon: meta ? meta.lon : null,
+        zoom: zoom,
+        system: (meta && meta.system) || 'wgs84'
+      });
     }
 
     /* 逐个文件解析：某个文件坏了不影响其它文件 */
-    async function addFiles(files) {
+    async function addFiles(files, asFolder) {
       var added = 0;
       var errors = [];
       for (var i = 0; i < files.length; i++) {
         var file = files[i];
         try {
-          var features = await parseFile(file);
+          var parsed = await parseFile(file);
+          var features = parsed.features;
           for (var j = 0; j < features.length; j++) {
             features[j].sourceSystem = source.value;
           }
-          added += layer.addFeatures(features);
+          var count = layer.addFeatures(features);
+          added += count;
+          /* 没带视角元数据的外来文件：用要素中心，缩放交给地图自己定 */
+          var meta = parsed.meta;
+          if (!meta && count) {
+            var box = layer.bounds();
+            if (box) {
+              meta = {
+                place: '', lat: (box.minLat + box.maxLat) / 2,
+                lon: (box.minLon + box.maxLon) / 2, zoom: null, system: 'wgs84'
+              };
+            }
+          }
+          addPlace(meta, file, folderOf(file, asFolder));
         } catch (err) {
           errors.push((file.name || '文件') + '：' +
                       (err && err.message ? err.message : String(err)));
         }
       }
       updateButtons();
+      emitPlaces();
       var summary = '已导入 ' + added + ' 个要素';
       if (errors.length) summary += '（' + errors[0] + '）';
       report(summary);
-      return { added: added, errors: errors };
+      return { added: added, errors: errors, places: places.slice() };
     }
 
     updateButtons();
@@ -1212,9 +1587,12 @@
     return {
       layer: layer,
       addFiles: addFiles,
+      places: function () { return places.slice(); },
       clear: function () {
         layer.clear();
+        places = [];
         hideInfo();
+        emitPlaces();
         updateButtons();
       },
       fit: function () { layer.fit(); },
@@ -1238,6 +1616,14 @@
     readZip: readZip,
     readKmz: readKmz,
     createLayer: createLayer,
-    mount: mount
+    mount: mount,
+    viewportBounds: viewportBounds,
+    selectInViewport: selectInViewport,
+    buildViewportKml: buildViewportKml,
+    buildViewportGeoJson: buildViewportGeoJson,
+    readViewMeta: readViewMeta,
+    safeFileName: safeFileName,
+    systemEngine: systemEngine,
+    reversePlace: reversePlace
   };
 });

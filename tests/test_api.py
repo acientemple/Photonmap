@@ -125,6 +125,30 @@ def test_geocode_endpoint_passes_selected_engine(photo_dir, tmp_path):
         server.server_close()
 
 
+def test_geocode_reverse_endpoint_returns_label(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    calls = []
+
+    def fake_reverse(lat, lon, engine=None):
+        calls.append((lat, lon, engine))
+        return {"label": "西湖区", "detail": "杭州市西湖区", "source": "nominatim"}
+
+    server.geocoder.reverse = fake_reverse
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        url = base + "/api/geocode/reverse?lat=30.25&lon=120.13&engine=amap"
+        with urllib.request.urlopen(url) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert data["label"] == "西湖区"
+        assert calls == [(30.25, 120.13, "amap")]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_watcher_pauses_when_scan_is_slower_than_interval():
     """大目录一次扫描比轮询间隔还久：扫完要歇一下，不能不间断扫盘。"""
     from photonmap.server import Watcher

@@ -29,8 +29,11 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 PHOTON_URL = "https://photon.komoot.io/api/"
+PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse/"
 AMAP_URL = "https://restapi.amap.com/v3/geocode/geo"
+AMAP_REVERSE_URL = "https://restapi.amap.com/v3/geocode/regeo"
 # 百度网页版搜索：免密钥，国内 POI 覆盖好；返回 BD-09 墨卡托坐标
 BAIDU_SEARCH_URL = "https://map.baidu.com/"
 
@@ -83,6 +86,25 @@ def baidu_mc_to_wgs84(x: float, y: float) -> tuple[float, float]:
     return coords.convert(lat, lng, coords.WGS84, source=coords.BD09)
 
 
+def _place_label(address: dict, detail: str) -> str:
+    """从地址组件里挑一个短地名当文件名：优先区县，其次城市/乡镇。
+
+    Nominatim / Photon 返回的字段层级不完全一致，这里按「够短又能认地方」
+    的顺序取第一个；都没有时用 display_name 的第一段。
+    """
+    if not isinstance(address, dict):
+        return ""
+    for key in ("city_district", "district", "suburb", "town", "city", "county",
+                "village", "state", "country"):
+        value = address.get(key)
+        if value and isinstance(value, str) and value.strip():
+            return value.strip()
+    if detail:
+        first = str(detail).split(",")[0].strip()
+        return first
+    return ""
+
+
 class Geocoder:
     """地名 → WGS-84 坐标。线程安全。"""
 
@@ -123,6 +145,119 @@ class Geocoder:
                 self._cache_put(cache_key, results)
                 return results
         return []
+
+    def reverse(self, lat: float, lon: float, engine: str | None = None) -> dict | None:
+        """坐标 → 地名。返回 ``{label, detail, source}``，全失败返回 None。
+
+        用于给导出的视野文件起一个能看懂的名字。坐标一律按 WGS-84 传入。
+        地名取尽量短的一级（区/县/市），detail 留完整地址备用。
+        """
+        try:
+            lat, lon = float(lat), float(lon)
+        except (TypeError, ValueError):
+            return None
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return None
+
+        engine = (engine or "").strip().lower() or None
+        # 坐标保留 3 位（约百米）做缓存键：同一处的反复导出不必重复请求
+        cache_key = ("reverse", engine, self.amap_key is not None, round(lat, 3), round(lon, 3))
+        hit = self._cache_get(cache_key)
+        if hit is not None:
+            return hit[0] if hit else None
+
+        for name, fetch in self._reverse_sources(engine):
+            try:
+                result = fetch(lat, lon)
+            except Exception as exc:  # 网络问题、返回格式不对……都当这一源失败
+                log.info("反向地理编码源 %s 失败: %s", name, exc)
+                continue
+            if result:
+                self._cache_put(cache_key, [result])
+                return result
+        return None
+
+    def _reverse_sources(self, engine: str | None) -> list[tuple[str, object]]:
+        """反查的数据源顺序：有 key 先用国内源，其余用 OSM。"""
+        osm = [("nominatim", self._reverse_nominatim), ("photon", self._reverse_photon)]
+        if engine in ("amap", "amap-js"):
+            chain = [("amap", self._reverse_amap)] if self.amap_key else []
+            return chain + osm
+        if engine == "baidu":
+            return [("baidu", self._reverse_baidu)] + osm
+        chain = [("amap", self._reverse_amap)] if self.amap_key else []
+        return chain + osm
+
+    def _reverse_nominatim(self, lat: float, lon: float) -> dict | None:
+        self._throttle("nominatim")
+        params = urllib.parse.urlencode({
+            "format": "jsonv2", "lat": lat, "lon": lon,
+            "zoom": 12, "addressdetails": 1, "accept-language": "zh-CN",
+        })
+        payload = self._get_json(f"{NOMINATIM_REVERSE_URL}?{params}")
+        if not isinstance(payload, dict) or payload.get("error"):
+            return None
+        address = payload.get("address") or {}
+        detail = payload.get("display_name") or ""
+        label = _place_label(address, detail)
+        if not label:
+            return None
+        return {"label": label, "detail": detail, "source": "nominatim"}
+
+    def _reverse_photon(self, lat: float, lon: float) -> dict | None:
+        self._throttle("photon")
+        params = urllib.parse.urlencode({"lat": lat, "lon": lon, "lang": "zh", "limit": 1})
+        payload = self._get_json(f"{PHOTON_REVERSE_URL}?{params}")
+        features = (payload.get("features") or []) if isinstance(payload, dict) else []
+        if not features:
+            return None
+        props = features[0].get("properties") or {}
+        label = _place_label(props, "")
+        if not label:
+            return None
+        detail = ", ".join(str(v) for v in (
+            props.get("street"), props.get("district"), props.get("city"), props.get("country")
+        ) if v)
+        return {"label": label, "detail": detail, "source": "photon"}
+
+    def _reverse_amap(self, lat: float, lon: float) -> dict | None:
+        self._throttle("amap")
+        # 高德要 GCJ-02：从 WGS-84 转过去
+        g = coords.convert(lat, lon, coords.GCJ02)
+        params = urllib.parse.urlencode({
+            "key": self.amap_key, "location": f"{g[1]},{g[0]}",
+            "output": "json", "extensions": "base",
+        })
+        payload = self._get_json(f"{AMAP_REVERSE_URL}?{params}")
+        if str(payload.get("status")) != "1":
+            return None
+        component = (payload.get("regeocode") or {}).get("addressComponent") or {}
+        parts = [v for v in (component.get("city"), component.get("district"),
+                             component.get("township")) if v]
+        if not parts:
+            return None
+        label = "".join(parts[:2]) if len(parts) > 1 else parts[0]
+        detail = (payload.get("regeocode") or {}).get("formatted_address") or ""
+        return {"label": label, "detail": detail, "source": "amap"}
+
+    def _reverse_baidu(self, lat: float, lon: float) -> dict | None:
+        """百度网页版反查，免密钥。返回 BD-09 附近信息，这里只取地址文字。"""
+        self._throttle("baidu")
+        wgs = coords.convert(lat, lon, coords.BD09)
+        params = urllib.parse.urlencode({
+            "qt": "s", "wd": f"{wgs[1]},{wgs[0]}", "ie": "utf-8",
+        })
+        payload = self._get_json(
+            f"{BAIDU_SEARCH_URL}?{params}",
+            referer="https://map.baidu.com/", user_agent=BROWSER_UA,
+        )
+        content = payload.get("content") or []
+        if not content:
+            return None
+        name = content[0].get("name")
+        if not name:
+            return None
+        return {"label": name, "detail": content[0].get("addr") or "", "source": "baidu"}
 
     def _sources(self, engine: str | None) -> list[tuple[str, object]]:
         """按选中的地图引擎给出一串数据源，前面的优先。"""

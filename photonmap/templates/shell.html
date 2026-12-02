@@ -85,6 +85,15 @@
   .geo-hit .hint { font-size: 11px; color: #9aa0a6; margin-top: 2px;
                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+  /* 导入地理文件后的地点列表：文件夹 → 文件 → 地点名 */
+  #places-list { padding: 0 12px 10px; }
+  .place-folder { font-size: 12px; color: #9aa0a6; padding: 6px 4px 3px; }
+  .place-file { font-size: 11px; color: #7a828c; padding: 3px 4px 1px 10px;
+                overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .place-hit { padding: 4px 8px 4px 18px; border-radius: 4px; cursor: pointer; font-size: 12px;
+               color: #e8eaed; }
+  .place-hit:hover { background: #1a2028; }
+
   /* 设置里的文件夹管理 */
   #folder-list .folder-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; }
   #folder-list .folder-row .path { flex: none; max-width: 55%; font-size: 12px; color: #e8eaed;
@@ -319,6 +328,8 @@
     <button type="button" id="geo-search-go">搜索</button>
   </div>
   <div id="geo-results"></div>
+  <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span></div>
+  <div id="places-list"></div>
   <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前 -->
   <div id="settings" hidden>
     <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span>
@@ -681,6 +692,51 @@ function gotoPoint(lat, lon, zoom) {
   frame.contentWindow.postMessage(
     { type: 'photonmap:goto', lat: lat, lon: lon, zoom: zoom || 16 }, '*'
   );
+}
+
+/* 导入地理文件后的地点列表：文件夹 → 文件 → 地点名。
+   文字一律 textContent，文件来自本地磁盘，当不可信数据处理。 */
+const placesHead = document.getElementById('places-head');
+const placesCount = document.getElementById('places-count');
+const placesList = document.getElementById('places-list');
+
+function renderPlaces(places) {
+  placesList.textContent = '';
+  const list = Array.isArray(places) ? places.filter(function (p) {
+    return p && isFinite(Number(p.lat)) && isFinite(Number(p.lon));
+  }) : [];
+  placesHead.hidden = !list.length;
+  placesCount.textContent = String(list.length);
+  if (!list.length) return;
+
+  let lastFolder = null;
+  let lastFile = null;
+  list.forEach(function (place) {
+    if (place.folder && place.folder !== lastFolder) {
+      const head = document.createElement('div');
+      head.className = 'place-folder';
+      head.textContent = place.folder;
+      placesList.appendChild(head);
+      lastFolder = place.folder;
+      lastFile = null;
+    }
+    if (place.file && place.file !== lastFile) {
+      const file = document.createElement('div');
+      file.className = 'place-file';
+      file.textContent = place.file;
+      placesList.appendChild(file);
+      lastFile = place.file;
+    }
+    const row = document.createElement('div');
+    row.className = 'place-hit';
+    row.textContent = place.place || place.file || '(未命名)';
+    row.title = '跳到 ' + (place.place || place.file || '') + '（缩放 ' +
+                (place.zoom ? place.zoom : '默认') + '）';
+    row.addEventListener('click', function () {
+      gotoPoint(Number(place.lat), Number(place.lon), place.zoom);
+    });
+    placesList.appendChild(row);
+  });
 }
 
 /* 主地图上把单张照片拖到新位置后点「保存」：
@@ -2310,6 +2366,11 @@ window.addEventListener('message', function (event) {
   /* 右键地图空白 / 胶卷「+ 添加照片」 */
   if (data.type === 'photonmap:add-photos') {
     openImport(data);
+  }
+  /* 地图 iframe 导入地理文件后回报的地点列表 */
+  if (data.type === 'photonmap:places') {
+    renderPlaces(data.places);
+    return;
   }
 });
 

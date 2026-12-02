@@ -753,6 +753,12 @@ function fakeDom() {
     if (this.tagName === 'select' && this.children.length === 1) this.value = child.value;
     return child;
   };
+  El.prototype.remove = function () {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const i = parent.children.indexOf(this);
+    if (i >= 0) parent.children.splice(i, 1);
+  };
   El.prototype.addEventListener = function (type, fn) {
     (this.listeners[type] = this.listeners[type] || []).push(fn);
   };
@@ -854,5 +860,276 @@ test('mount: 源基准下拉默认 WGS-84', () => {
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;
+  }
+});
+
+/* ---------------- 视野导出 ---------------- */
+
+test('视野导出: viewportBounds 由容器角点取范围', () => {
+  const bounds = Geo.viewportBounds({
+    container: { clientWidth: 800, clientHeight: 600 },
+    fromPixel: (x, y) => ({ lat: 30 - y / 100, lon: 120 + x / 100 })
+  });
+  assert.deepEqual(bounds, { minLat: 24, maxLat: 30, minLon: 120, maxLon: 128 });
+  assert.equal(Geo.viewportBounds({ container: null }), null);
+  assert.equal(Geo.viewportBounds({ container: { clientWidth: 0, clientHeight: 0 } }), null);
+});
+
+test('视野导出: 只留在范围内的已定位照片与视频', () => {
+  const bounds = { minLat: 30, maxLat: 31, minLon: 120, maxLon: 121 };
+  const rows = [
+    { name: 'in.jpg', lat: 30.5, lon: 120.5 },
+    { name: 'video.mov', lat: 30.6, lon: 120.6, kind: 'video' },
+    { name: 'edge.jpg', lat: 30, lon: 121 },
+    { name: 'south.jpg', lat: 29.9, lon: 120.5 },
+    { name: 'east.jpg', lat: 30.5, lon: 121.1 },
+    { name: 'bad.jpg', lat: null, lon: 120.5 }
+  ];
+  assert.deepEqual(
+    Geo.selectInViewport(rows, bounds).map((r) => r.name),
+    ['in.jpg', 'video.mov', 'edge.jpg']
+  );
+  assert.deepEqual(Geo.selectInViewport(rows, null), []);
+});
+
+test('视野导出: 视野跨 180 度经线时按两段区间判断', () => {
+  const bounds = { minLat: 0, maxLat: 1, minLon: 179, maxLon: -179 };
+  const rows = [
+    { name: 'west.jpg', lat: 0.5, lon: 179.5 },
+    { name: 'east.jpg', lat: 0.5, lon: -179.5 },
+    { name: 'out.jpg', lat: 0.5, lon: 0 }
+  ];
+  assert.deepEqual(Geo.selectInViewport(rows, bounds).map((r) => r.name), ['west.jpg', 'east.jpg']);
+});
+
+test('视野导出: KML 按日期分组、含视频类型、写 WGS-84 坐标并转义', () => {
+  const rows = [
+    {
+      name: 'IMG_1.JPG', title: 'A & B <家>', taken_at: '2026-10-01 10:00:00',
+      lat: 30.1234567, lon: 120.1234567, wgs_lat: 30.1, wgs_lon: 120.1, altitude: 12.5
+    },
+    {
+      name: 'VID_2.MOV', title: '视频', taken_at: '2026-10-02 11:00:00',
+      lat: 30.2, lon: 120.2, wgs_lat: 30.2, wgs_lon: 120.2, kind: 'video'
+    }
+  ];
+  const kml = Geo.buildViewportKml(rows);
+  assert.ok(kml.includes('<kml xmlns="http://www.opengis.net/kml/2.2">'));
+  assert.ok(kml.includes('<name>2026-10-01</name>'));
+  assert.ok(kml.includes('<name>2026-10-02</name>'));
+  assert.ok(kml.includes('A &amp; B &lt;家&gt;'));
+  assert.ok(kml.includes('<coordinates>120.100000,30.100000,0</coordinates>'));
+  assert.ok(kml.includes('类型：视频'));
+  assert.ok(kml.includes('海拔：12.5 m'));
+  /* 没有缩略图和媒体路径：用户选的是「仅点位元数据」 */
+  assert.ok(!kml.includes('<img'));
+  assert.ok(!kml.includes('file://'));
+});
+
+test('视野导出: KML 缺 WGS 字段时退回当前基准坐标', () => {
+  const kml = Geo.buildViewportKml([{ name: 'x.jpg', lat: 31.2, lon: 121.3 }]);
+  assert.ok(kml.includes('<coordinates>121.300000,31.200000,0</coordinates>'));
+});
+
+test('视野导出: GeoJSON 结构、类型标记与 WGS-84 顺序', () => {
+  const rows = [
+    { name: 'a.jpg', title: '照片', taken_at: '2026-10-01 10:00:00', lat: 30.1, lon: 120.1, wgs_lat: 30.1, wgs_lon: 120.1 },
+    { name: 'b.mov', title: '视频', lat: 30.2, lon: 120.2, wgs_lat: 30.2, wgs_lon: 120.2, kind: 'video' }
+  ];
+  const doc = JSON.parse(Geo.buildViewportGeoJson(rows));
+  assert.equal(doc.type, 'FeatureCollection');
+  assert.equal(doc.features.length, 2);
+  assert.deepEqual(doc.features[0].geometry.coordinates, [120.1, 30.1]);
+  assert.deepEqual(doc.features[0].properties.wgs84, [120.1, 30.1]);
+  assert.equal(doc.features[0].properties.kind, 'photo');
+  assert.equal(doc.features[1].properties.kind, 'video');
+  assert.ok(!('thumb' in doc.features[0].properties));
+  assert.ok(!('full' in doc.features[0].properties));
+});
+
+test('视野导出: 文件名按地点命名并清理非法字符', () => {
+  assert.equal(Geo.safeFileName('杭州市西湖区', '.kml'), '杭州市西湖区.kml');
+  assert.equal(Geo.safeFileName('a/b:c*d', '.geojson'), 'abcd.geojson');
+  assert.equal(Geo.safeFileName('   ', '.kml'), 'photos-viewport.kml');
+});
+
+test('视野导出: 视角元数据写进 KML 并能读回', () => {
+  const view = { place: '西湖区', lat: 30.25, lon: 120.13, zoom: 15, system: 'wgs84' };
+  const kml = Geo.buildViewportKml(
+    [{ name: 'a.jpg', lat: 30.25, lon: 120.13, wgs_lat: 30.25, wgs_lon: 120.13 }],
+    { name: '西湖区', view }
+  );
+  assert.ok(kml.includes('<Data name="photonmap">'));
+  const meta = Geo.readViewMeta(kml, '西湖区.kml');
+  assert.equal(meta.place, '西湖区');
+  assert.equal(meta.zoom, 15);
+  assert.equal(meta.lat, 30.25);
+  assert.equal(meta.lon, 120.13);
+});
+
+test('视野导出: 视角元数据写进 GeoJSON 并能读回', () => {
+  const view = { place: '三亚', lat: 18.25, lon: 109.5, zoom: 14, system: 'wgs84' };
+  const text = Geo.buildViewportGeoJson([], { name: '三亚', view });
+  const meta = Geo.readViewMeta(text, '三亚.geojson');
+  assert.equal(meta.place, '三亚');
+  assert.equal(meta.zoom, 14);
+  assert.equal(Geo.readViewMeta('{"type":"FeatureCollection"}', 'x.geojson'), null);
+});
+
+test('视野导出: 反查地名走后端并在失败时返回空串', async () => {
+  const seen = [];
+  const fakeFetch = async (url) => {
+    seen.push(url);
+    return { ok: true, json: async () => ({ ok: true, label: '西湖区' }) };
+  };
+  assert.equal(await Geo.reversePlace(30.25, 120.13, 'amap', fakeFetch), '西湖区');
+  assert.ok(seen[0].includes('/api/geocode/reverse?lat=30.25'));
+  assert.ok(seen[0].includes('engine=amap'));
+  assert.equal(await Geo.reversePlace(0, 0, 'leaflet', async () => ({ ok: false })), '');
+});
+
+test('视野导出: 导出按钮按地名命名并写入视角', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  const blobs = [];
+  globalThis.document = {
+    createElement: (tag) => new El(tag),
+    body: { appendChild() {}, removeChild() {} }
+  };
+  const savedBlob = globalThis.Blob;
+  const savedURL = globalThis.URL;
+  globalThis.Blob = function (parts) { blobs.push(parts.join('')); };
+  globalThis.URL = { createObjectURL: () => 'blob:x', revokeObjectURL() {} };
+  try {
+    const bounds = { minLat: 30, maxLat: 31, minLon: 120, maxLon: 121 };
+    const adapter = Object.assign(fakeAdapter(), {
+      container: { clientWidth: 100, clientHeight: 100 },
+      fromPixel: (x, y) => ({ lat: 31 - y / 100, lon: 120 + x / 100 }),
+      getZoom: () => 14
+    });
+    const container = new El('div');
+    const messages = [];
+    const names = [];
+    Geo.mount(container, adapter, {
+      convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84', live: true,
+      getPhotos: () => [{ name: 'a.jpg', lat: 30.5, lon: 120.5, wgs_lat: 30.5, wgs_lon: 120.5 }],
+      fetch: async () => ({ ok: true, json: async () => ({ ok: true, label: '杭州市/西湖区' }) }),
+      onStatus: (text) => messages.push(text),
+      download: null
+    });
+    /* 拦截 createElement('a') 的 download 属性：桩里没有真实下载 */
+    const button = container.querySelector('.pm-map-tools').children
+      .find((c) => c.textContent === '导出');
+    button.click();
+    /* 等反查的 Promise 结算 */
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(blobs.length, 1);
+    assert.ok(blobs[0].includes('<Data name="photonmap">'));
+    assert.ok(blobs[0].includes('西湖区'));
+    assert.ok(messages.some((m) => m.includes('西湖区')));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    globalThis.Blob = savedBlob;
+    globalThis.URL = savedURL;
+  }
+});
+
+test('视野导出: 导入文件回报地点列表（含文件夹分组）', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const view = { place: '西湖', lat: 30.25, lon: 120.13, zoom: 15, system: 'wgs84' };
+    const text = Geo.buildViewportGeoJson(
+      [{ name: 'a.jpg', lat: 30.25, lon: 120.13, wgs_lat: 30.25, wgs_lon: 120.13 }],
+      { view }
+    );
+    const placesSeen = [];
+    const geo = Geo.mount(new El('div'), fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84',
+      onPlaces: (places) => placesSeen.push(places)
+    });
+    const file = {
+      name: '西湖.geojson',
+      webkitRelativePath: '旅行/西湖.geojson',
+      text: async () => text
+    };
+    const result = await geo.addFiles([file], true);
+    assert.equal(result.added, 1);
+    assert.equal(placesSeen.length, 1);
+    assert.equal(placesSeen[0][0].place, '西湖');
+    assert.equal(placesSeen[0][0].folder, '旅行');
+    assert.equal(placesSeen[0][0].file, '西湖.geojson');
+    assert.equal(placesSeen[0][0].zoom, 15);
+    geo.clear();
+    assert.equal(placesSeen[placesSeen.length - 1].length, 0);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 只有 serve 模式显示导出按钮，点击可生成文件', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  const blobs = [];
+  globalThis.document = {
+    createElement: (tag) => new El(tag),
+    body: { appendChild() {}, removeChild() {} }
+  };
+  const savedBlob = globalThis.Blob;
+  const savedURL = globalThis.URL;
+  globalThis.Blob = function (parts) { blobs.push(parts.join('')); };
+  globalThis.URL = { createObjectURL: () => 'blob:x', revokeObjectURL() {} };
+  try {
+    const photos = [{ name: 'a.jpg', lat: 30.5, lon: 120.5, wgs_lat: 30.5, wgs_lon: 120.5 }];
+    const bounds = { minLat: 30, maxLat: 31, minLon: 120, maxLon: 121 };
+    const adapter = Object.assign(fakeAdapter(), {
+      container: { clientWidth: 100, clientHeight: 100 },
+      fromPixel: (x, y) => ({
+        lat: bounds.maxLat - (y / 100) * (bounds.maxLat - bounds.minLat),
+        lon: bounds.minLon + (x / 100) * (bounds.maxLon - bounds.minLon)
+      })
+    });
+    /* 静态导出不该出现导出入口 */
+    const staticContainer = new El('div');
+    Geo.mount(staticContainer, adapter, {
+      convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84', live: false,
+      getPhotos: () => photos
+    });
+    const staticLabels = staticContainer.querySelector('.pm-map-tools').children
+      .map((c) => c.textContent);
+    assert.ok(!staticLabels.includes('导出'));
+
+    const container = new El('div');
+    const messages = [];
+    const geo = Geo.mount(container, adapter, {
+      convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84', live: true,
+      getPhotos: () => photos,
+      fetch: async () => ({ ok: false }),   /* 反查失败也要能导出 */
+      onStatus: (text) => messages.push(text)
+    });
+    const tools = container.querySelector('.pm-map-tools');
+    const exportButton = tools.children.find((c) => c.textContent === '导出');
+    assert.ok(exportButton);
+    exportButton.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(blobs.length, 1);
+    assert.ok(blobs[0].includes('<Placemark>'));
+    assert.ok(messages.some((m) => m.includes('KML')));
+
+    /* 切到 GeoJSON 再导一次 */
+    const format = tools.children.find((c) => c.className === 'pm-export-format');
+    format.value = 'geojson';
+    exportButton.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(JSON.parse(blobs[1]).features.length, 1);
+    assert.ok(messages.some((m) => m.includes('GeoJSON')));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    globalThis.Blob = savedBlob;
+    globalThis.URL = savedURL;
   }
 });

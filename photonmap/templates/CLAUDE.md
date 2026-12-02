@@ -45,5 +45,20 @@
 - **颜色必须经既有校验**才准进 style；KML 的 `aabbggrr` 转 `#rrggbb`；`styleUrl` 引用文档级 `<Style>` / `<StyleMap>`。
 - **源坐标基准默认 WGS-84**：国内不少工具导出的 KML/GPX 其实是 GCJ-02，工具条上的下拉可以让用户选。
 - **导入的要素不参与照片聚类**，单独一层（Leaflet 的图层控件里有一项「地理文件」）。
-- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、导入/定位/清空）都排在这一列里，按钮本身不绝对定位。
+- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、导入/定位/清空、导出）都排在这一列里，按钮本身不绝对定位。
+- **视野导出**（serve 模式，`geo_import.js`）：工具列「导出」按钮把当前视野内已定位的照片/视频写成 KML / GeoJSON 下载，仅坐标与元数据（不含缩略图/媒体）。
+  - 只在 `opts.live` 且模板传入 `getPhotos` 时才显示；四个模板都在 `Geo.mount` 里传 `live: LIVE` 和 `getPhotos: function () { return PHOTOS; }`。
+  - **必须用 getter 现取 PHOTOS**：serve 轮询/切底图会整体替换 `PHOTOS`，挂载时缓存引用会导出旧数据。
+  - 视野范围由 `adapter.fromPixel(0,0)` 与 `fromPixel(w,h)` 取角点，与 rows 里的 `lat/lon` 同基准（Leaflet 系 WGS-84、高德 GCJ-02、百度 BD-09），筛选不换算；写入文件时取 `wgs_lat/wgs_lon` 折回 WGS-84。
+  - 待确认照片不导出（坐标是候选值）；跨 180° 经线的视野按两段区间判断。
+  - **按地点命名**：导出时取视野中心（折回 WGS-84）调 `/api/geocode/reverse` 反查地名做文件名，失败退回 `photos-viewport`；`safeFileName()` 去掉 Windows 非法字符。反查走 `opts.fetch`，node 测试可注入桩。
+  - **视角元数据**：KML 写到 `<ExtendedData><Data name="photonmap">`，GeoJSON 写到顶层 `photonmap`，含 place / lat / lon / zoom / system（视角坐标固定 WGS-84）；`readViewMeta()` 读回。
+  - 纯函数 `viewportBounds` / `selectInViewport` / `buildViewportKml` / `buildViewportGeoJson` / `readViewMeta` / `safeFileName` / `reversePlace` 挂在 `PhotoMap.Geo` 上，node 侧可直接单测。
+
+## 导入地理文件与地点侧栏
+
+- 导入支持单文件多选与**整文件夹**（`webkitdirectory`，`webkitRelativePath` 第一段是文件夹名）；工具列按钮「导入」「文件夹」。
+- `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
+- 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在左栏 `#places-list` 按「文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
+- 点地点名 → `gotoPoint(lat, lon, zoom)` → `photonmap:goto` 给 iframe → 地图 `setView` 到该点并恢复导出时的缩放；无 zoom 时用默认 16。
 - **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一个常量，加新前端资源时只改这一处。
