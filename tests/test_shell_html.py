@@ -41,3 +41,20 @@ def test_shell_html_keeps_folder_collapse_and_delete():
     assert "place-caret" in html, "文件夹缺少收起/展开的按钮"
     assert "remove-folder" in html, "文件夹缺少删除入口"
     assert "group.display" in html, "目录树没有照显示路径还原层级"
+
+
+def test_shell_html_shows_file_name_not_embedded_place_name():
+    """地点行显示的必须是文件名，不是文件内部记的旧地名。
+
+    导出时写进 KML 的地名（崇头镇）常与用户后来改的文件名（云和梯田）不一致，
+    显示时要跟着文件名走，旧地名只留作悬停提示。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    # 地点行的显示名赋值：必须以 place.name 开头
+    assigns = re.findall(r"label\.textContent = ([^;]+);", html)
+    assert assigns, "没找到地点行的显示名赋值"
+    assert any(text.strip().startswith("place.name") for text in assigns), \
+        "地点行没有优先显示文件名，实际是：" + repr(assigns)
+    assert not any(text.strip().startswith("place.place") for text in assigns), \
+        "地点行仍在用文件内部记的旧地名当显示名"
+    assert "原记录地名" in html, "旧地名没有降级为悬停提示"

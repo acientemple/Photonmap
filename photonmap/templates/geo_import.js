@@ -1540,11 +1540,24 @@
       }
     }
 
+    /* 给人看的名字：导入时的文件名（去扩展名）。
+       文件内部记的地名（导出时写的旧名）只当线索，不当显示名 ——
+       用户改了文件名，就该按新名字显示。 */
+    function displayLabel(name) {
+      var text = String(name || '').replace(/\\/g, '/');
+      var base = text.split('/').pop() || '';
+      var dot = base.lastIndexOf('.');
+      return dot > 0 ? base.slice(0, dot) : base;
+    }
+
     function addPlace(meta, file, folder, rel) {
       var fileName = file.name || '文件';
       var zoom = meta && isFinite(meta.zoom) ? meta.zoom : null;
       places.push({
         place: (meta && meta.place) || fileName,
+        /* 显示名：文件名的主名部分（云和梯田.kml → 云和梯田）。
+           文件内部记的地名（place）可能是导出时的旧名，不跟着改。 */
+        name: displayLabel(fileName),
         file: fileName,
         folder: folder || '',
         /* 完整相对路径：侧栏据此还原文件夹层级（导入文件夹时是「旅行/2024/西湖.kml」） */

@@ -928,8 +928,13 @@ function renderFileRow(group, container, depth) {
     hit.className = 'place-hit';
     hit.style.paddingLeft = (depth * 12 + 20) + 'px';
     const label = document.createElement('span');
-    label.textContent = place.place || group.file || '(未命名)';
-    label.title = '跳到此处（缩放 ' + (place.zoom ? place.zoom : '默认') + '）';
+    /* 显示的是文件名（云和梯田.kml → 云和梯田），不是文件内部记的旧地名。
+       那个地名是导出时写进去的，用户改了文件名就跟着显示新的。 */
+    label.textContent = place.name || place.place || group.file || '(未命名)';
+    /* 旧地名留作线索：文件内部记录的地名与显示名不一致时才提一句 */
+    const origin = place.place && place.place !== label.textContent ? place.place : '';
+    label.title = (origin ? '原记录地名：' + origin + '　' : '') +
+                  '跳到此处（缩放 ' + (place.zoom ? place.zoom : '默认') + '）';
     label.addEventListener('click', function () {
       gotoPoint(Number(place.lat), Number(place.lon), place.zoom);
     });

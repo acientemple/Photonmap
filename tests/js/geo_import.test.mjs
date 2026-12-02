@@ -1304,3 +1304,61 @@ test('loadEntries: 地点带显示路径，侧栏目录树照它还原层级', a
     else globalThis.document = savedDocument;
   }
 });
+
+test('地点的显示名取文件名，不取文件内部记的旧地名', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    /* 文件叫「云和梯田.kml」，内部 ExtendedData 记的地名是导出时的旧名「崇头镇」 */
+    const kml = '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>' +
+      '<name>崇头镇</name>' +
+      '<ExtendedData><Data name="photonmap"><value>' +
+      JSON.stringify({ place: '崇头镇', lat: 28.05, lon: 119.46, zoom: 13, system: 'wgs84' }) +
+      '</value></Data></ExtendedData>' +
+      '<Placemark><name>一张照片</name><Point><coordinates>119.46,28.05,0</coordinates></Point></Placemark>' +
+      '</Document></kml>';
+    const geo = Geo.mount(new El('div'), fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84'
+    });
+    await geo.addFiles([fakeFile('云和梯田.kml', kml)]);
+    const place = geo.places()[0];
+    /* 显示名是文件名的主名部分 */
+    assert.equal(place.name, '云和梯田');
+    /* 文件内部记的旧地名仍留着，只是不再当显示名 */
+    assert.equal(place.place, '崇头镇');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('loadEntries: 显示名取文件名的最后一段，不受 rel 里目录名影响', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const text = JSON.stringify({
+      type: 'FeatureCollection',
+      photonmap: { place: '崇头镇', lat: 28.05, lon: 119.46, zoom: 13, system: 'wgs84' },
+      features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [119.46, 28.05] },
+                   properties: { name: '一张照片' } }]
+    });
+    const geo = Geo.mount(new El('div'), fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      fetch: async () => ({ ok: true, text: async () => text })
+    });
+    await geo.loadEntries([
+      { path: 'C://work//geofiles//旅行//云和梯田.geojson', rel: '旅行/云和梯田.geojson',
+        folder: '旅行', source: 'import', display: '旅行/云和梯田.geojson' }
+    ]);
+    const place = geo.places()[0];
+    assert.equal(place.name, '云和梯田');
+    assert.equal(place.place, '崇头镇');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
