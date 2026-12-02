@@ -646,6 +646,17 @@ class LiveHandler(BaseHTTPRequestHandler):
                 return
             self._send_json({"ok": registry.remove(path), "entries": registry.list()})
             return
+        if action == "remove-folder":
+            # 删整个文件夹：按侧栏目录树里的显示路径匹配，导入副本连副本
+            # 一起删，磁盘上的原文件一概不动
+            folder = payload.get("folder")
+            if not isinstance(folder, str):
+                self.send_error(400, "Bad Request")
+                return
+            removed = registry.remove_folder(folder)
+            self._send_json({"ok": True, "removed": removed,
+                             "entries": registry.list()})
+            return
         if action == "move":
             path = payload.get("path")
             folder = payload.get("folder")

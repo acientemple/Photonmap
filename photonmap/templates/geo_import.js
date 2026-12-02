@@ -1549,6 +1549,8 @@
         folder: folder || '',
         /* 完整相对路径：侧栏据此还原文件夹层级（导入文件夹时是「旅行/2024/西湖.kml」） */
         rel: rel || file.rel || '',
+        /* 侧栏目录树里实际显示的路径：分组在最外层，导入时的层级与文件名原样保留 */
+        display: (file && file.display) || rel || file.rel || '',
         path: file.path || '',
         /* import = 服务端存的副本；disk = 用户磁盘上的原文件。
            移除时的提示不一样，所以要带上。 */
@@ -1687,7 +1689,8 @@
               };
             }
           }
-          addPlace(meta, { name: item.name, path: entry.path, source: entry.source || '' },
+          addPlace(meta, { name: item.name, path: entry.path,
+                           source: entry.source || '', display: entry.display || '' },
                    entry.folder || '', entry.rel || '');
         } catch (err) {
           errors.push(nameOf(entry) + '：' +

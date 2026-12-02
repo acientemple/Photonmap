@@ -95,7 +95,17 @@
                              border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
   #geo-import-head button:hover { background: #262e37; }
   #places-list { padding: 0 12px 10px; }
-  .place-folder { font-size: 12px; color: #9aa0a6; padding: 6px 4px 3px; }
+  .place-folder-row { display: flex; align-items: center; gap: 4px; padding: 6px 4px 3px; }
+  .place-caret { flex: none; width: 18px; padding: 0; font-size: 9px; line-height: 1.6;
+                 font-family: inherit; color: #9aa0a6; background: transparent;
+                 border: 1px solid transparent; border-radius: 3px; cursor: pointer; }
+  .place-caret:hover { color: #e8eaed; background: #262e37; }
+  .place-folder { flex: 1; min-width: 0; font-size: 12px; color: #9aa0a6;
+                  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .place-folder-body { display: block; }
+  .place-folder-body[hidden] { display: none; }
+  .place-folder-act { color: #f0a0a0; border-color: #7a3b3b; }
+  .place-folder-act:hover { color: #ffd7d7; background: #2a1e1e; }
   .place-file-row { display: flex; align-items: center; gap: 4px; padding-right: 4px; }
   .place-file { font-size: 11px; color: #7a828c; padding: 3px 4px 1px 10px;
                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -772,6 +782,8 @@ function groupPlaces(list) {
       group = {
         file: relName || place.file || '未命名',
         rel: String(place.rel || ''),
+        /* 目录树用的显示路径：分组在最外层，导入时的层级与文件名原样保留 */
+        display: String(place.display || place.rel || ''),
         path: place.path || '',
         folder: place.folder || '',
         source: place.source || '',
@@ -784,19 +796,115 @@ function groupPlaces(list) {
   return Array.from(byFile.values());
 }
 
+/* 收起状态记在本地：目录树每次重绘（地图回报地点、增删文件），
+   用户手动收起的文件夹不该每次又弹开。 */
+const COLLAPSE_KEY = 'photonmap:collapsed-folders';
+let COLLAPSED_FOLDERS = loadCollapsedFolders();
+
+function loadCollapsedFolders() {
+  try {
+    const raw = localStorage.getItem(COLLAPSE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function isCollapsed(path) {
+  return COLLAPSED_FOLDERS.indexOf(path) >= 0;
+}
+
+function setCollapsed(path, collapsed) {
+  const index = COLLAPSED_FOLDERS.indexOf(path);
+  if (collapsed && index < 0) COLLAPSED_FOLDERS.push(path);
+  if (!collapsed && index >= 0) COLLAPSED_FOLDERS.splice(index, 1);
+  try {
+    localStorage.setItem(COLLAPSE_KEY, JSON.stringify(COLLAPSED_FOLDERS));
+  } catch (err) {
+    /* 隐私模式下写不了，忽略即可：收起状态只是便利功能 */
+  }
+}
+
+/* 目录树里的文件夹节点：可以收起/展开，也可以整个删掉 */
 function renderFolderNode(node, container, depth) {
   Array.from(node.dirs.keys()).forEach(function (key) {
     const dir = node.dirs.get(key);
-    const head = document.createElement('div');
-    head.className = 'place-folder';
-    head.style.paddingLeft = (depth * 12 + 4) + 'px';
-    head.textContent = dir.name;
-    container.appendChild(head);
-    renderFolderNode(dir, container, depth + 1);
+    const body = document.createElement('div');
+    body.className = 'place-folder-body';
+    body.hidden = isCollapsed(dir.path);
+    renderFolderNode(dir, body, depth + 1);
+    container.appendChild(renderFolderRow(dir, depth, body));
+    container.appendChild(body);
   });
   node.files.forEach(function (group) {
     renderFileRow(group, container, depth + 1);
   });
+}
+
+function renderFolderRow(dir, depth, body) {
+  const row = document.createElement('div');
+  row.className = 'place-folder-row';
+  row.style.paddingLeft = (depth * 12 + 4) + 'px';
+
+  const caret = document.createElement('button');
+  caret.type = 'button';
+  caret.className = 'place-caret';
+  caret.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    body.hidden = !body.hidden;
+    setCollapsed(dir.path, body.hidden);
+    paintCaret();
+  });
+  function paintCaret() {
+    const collapsed = body.hidden;
+    caret.textContent = collapsed ? '▶' : '▼';
+    caret.title = collapsed ? '展开' : '收起';
+    caret.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+  paintCaret();
+  row.appendChild(caret);
+
+  const name = document.createElement('span');
+  name.className = 'place-folder';
+  name.textContent = dir.name;
+  name.title = dir.path;
+  row.appendChild(name);
+
+  row.appendChild(renderRemoveFolderButton(dir));
+  return row;
+}
+
+/* 删整个文件夹：导入副本连副本一起删，磁盘上的原文件一概不动 */
+function renderRemoveFolderButton(dir) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'place-act place-folder-act';
+  button.textContent = '删除';
+  button.title = '删除这个文件夹及其中的文件';
+  button.addEventListener('click', async function (ev) {
+    ev.stopPropagation();
+    const total = countFiles(dir);
+    const tip = '删除文件夹「' + dir.name + '」'
+      + (total ? '及其中的 ' + total + ' 个文件' : '')
+      + '？\n导入的副本会被删掉，磁盘上的原文件不受影响。';
+    if (!confirm(tip)) return;
+    try {
+      await geoAction('remove-folder', { folder: dir.path });
+    } catch (err) {
+      alert('删除失败：' + err.message);
+    }
+  });
+  return button;
+}
+
+/* 文件夹里一共几个文件（含子目录），确认框里要说清楚 */
+function countFiles(node) {
+  let total = node.files.length;
+  node.dirs.forEach(function (dir) {
+    total += countFiles(dir);
+  });
+  return total;
 }
 
 /* 文件行：文件名 + 归类下拉 + 移除按钮；下面缩进列出该文件的地点 */
@@ -908,17 +1016,21 @@ function renderPlaces(places) {
   if (!list.length) return;
 
   /* 有目录结构的按「文件夹 → 子文件夹 → 文件 → 地点」展开；
-     平铺导入的（多选文件）直接列文件，不加文件夹层级。 */
-  const root = { dirs: new Map(), files: [] };
+     平铺导入的（多选文件）直接列文件，不加文件夹层级。
+     树的层级按显示路径来：分组在最外层，导入时的目录名与文件名原样保留。 */
+  const root = { name: '', path: '', dirs: new Map(), files: [] };
   const loose = [];
   groupPlaces(list).forEach(function (group) {
-    const segments = group.rel.split('/').filter(Boolean);
+    const segments = String(group.display || '').split('/').filter(Boolean);
     if (segments.length > 1) {
       let node = root;
       for (let i = 0; i < segments.length - 1; i++) {
         const segment = segments[i];
         if (!node.dirs.has(segment)) {
-          node.dirs.set(segment, { name: segment, dirs: new Map(), files: [] });
+          const childPath = node.path ? node.path + '/' + segment : segment;
+          node.dirs.set(segment, {
+            name: segment, path: childPath, dirs: new Map(), files: []
+          });
         }
         node = node.dirs.get(segment);
       }

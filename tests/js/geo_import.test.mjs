@@ -1273,3 +1273,34 @@ test('loadEntries: 地点带相对路径，侧栏据此还原文件夹层级', a
     else globalThis.document = savedDocument;
   }
 });
+
+test('loadEntries: 地点带显示路径，侧栏目录树照它还原层级', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const text = JSON.stringify({
+      type: 'FeatureCollection',
+      photonmap: { place: '西湖区', lat: 30.25, lon: 120.13, zoom: 15, system: 'wgs84' },
+      features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [120.13, 30.25] },
+                   properties: { name: '西湖' } }]
+    });
+    const container = new El('div');
+    const geo = Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      fetch: async () => ({ ok: true, text: async () => text })
+    });
+    await geo.loadEntries([
+      { path: 'C://work//geofiles//旅行//2024//西湖.geojson', rel: '旅行/2024/西湖.geojson',
+        folder: '归档', source: 'import', display: '归档/旅行/2024/西湖.geojson' }
+    ]);
+    const place = geo.places()[0];
+    /* rel 记的是导入时的样子，display 是侧栏实际显示的路径 */
+    assert.equal(place.rel, '旅行/2024/西湖.geojson');
+    assert.equal(place.display, '归档/旅行/2024/西湖.geojson');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});

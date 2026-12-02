@@ -43,6 +43,9 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   加新前端资源只改这一处，否则 serve 模式会 404。
 - **ffmpeg 不可用时整体降级**：不抽帧、不转码，照片功能不受影响。查找顺序是 imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg。
 - **无 GPS 的照片进「待确认」；无 GPS 的视频直接跳过。**
+- **导入的地理文件不能改名**：副本按导入时的目录层级与文件名落盘（`geofiles/<文件夹>/<原文件名>`），
+  `rel` 导入后不再改写；归类（`move`）只动 `folder` 这个分组标签，侧栏显示路径由
+  `display_path(rel, folder)` 算出。删条目或删文件夹都只删副本，磁盘原文件一概不动。
 - **改了 `templates/` 或任何源码后，要让用户用新 exe 必须重跑 `.\build_exe.ps1`**，
   否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
 - **双击启动的进程拿不到 `setx` 写的用户级环境变量**（继承的是资源管理器的环境块），

@@ -192,6 +192,43 @@ def test_geofiles_api_add_move_remove_and_content(photo_dir, tmp_path):
         server.server_close()
 
 
+def test_geofiles_api_remove_folder_deletes_copies_only(photo_dir, tmp_path):
+    """删整个文件夹：导入副本连副本一起删，磁盘上的原文件一概不动。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    origin = tmp_path / "西湖.geojson"
+    origin.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    payload = base64.b64encode(origin.read_bytes()).decode("ascii")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/geofiles/upload", {
+            "session": server.session,
+            "files": [{
+                "name": "西湖.geojson",
+                "rel": "旅行/西湖.geojson",
+                "folder": "旅行",
+                "data": payload,
+            }],
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        copy_path = data["entries"][0]["path"]
+        assert Path(copy_path).exists()
+
+        with _post_json(base, "/api/geofiles", {
+            "action": "remove-folder", "folder": "旅行", "session": server.session,
+        }) as res:
+            removed = json.loads(res.read().decode("utf-8"))
+        assert removed["ok"] is True
+        assert removed["removed"] == 1
+        assert removed["entries"] == []
+        assert not Path(copy_path).exists()
+        assert origin.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_geofiles_content_rejects_unregistered_path(photo_dir, tmp_path):
     server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
     other = tmp_path / "secret.geojson"
@@ -500,6 +537,13 @@ def test_geofiles_upload_stores_copy_and_keeps_relative_path(photo_dir, tmp_path
         assert entry["folder"] == "旅行"
         assert entry["source"] == "import"
         assert Path(entry["path"]).exists()
+        # 副本保留导入时的目录层级与文件名，不换哈希名
+        copy = Path(entry["path"])
+        assert copy.name == "西湖.geojson"
+        assert copy.parent.name == "2024"
+        assert copy.parent.parent.name == "旅行"
+        # 侧栏显示路径：分组与顶层目录名相同就不重复一遍
+        assert entry["display"] == "旅行/2024/西湖.geojson"
 
         with urllib.request.urlopen(
             base + "/api/geofiles/content?path=" + urllib.parse.quote(entry["path"])

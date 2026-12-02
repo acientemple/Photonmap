@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from photonmap.geofiles import GeoFileRegistry
+from photonmap.geofiles import GeoFileRegistry, display_path, safe_rel
 
 
 def _geo(tmp_path, name="a.geojson"):
@@ -41,8 +41,10 @@ def test_move_changes_folder_only(tmp_path):
     assert registry.move(str(path), "乙") is True
     entry = registry.list()[0]
     assert entry["folder"] == "乙"
-    # 归类同时改相对路径的顶层段，侧栏的目录树才和归类对得上
-    assert entry["rel"] == "乙/a.geojson"
+    # 归类只动分组标签：rel 记的是导入时的样子，不跟着改
+    assert entry["rel"] == "a.geojson"
+    # 侧栏显示路径：分组在外层，原始目录名与文件名原样保留
+    assert entry["display"] == "乙/a.geojson"
     assert path.read_text(encoding="utf-8").startswith("{")
 
 
@@ -66,7 +68,10 @@ def test_add_folder_recurses_and_keeps_relative_path(tmp_path):
     registry = GeoFileRegistry(tmp_path / "work")
     assert registry.add([str(folder)]) == 2
     rels = sorted(item["rel"] for item in registry.list())
-    assert rels == ["2024/b.kml", "a.geojson"]
+    # 顶层目录名留在 rel 里，侧栏才看得到最外层的文件夹
+    assert rels == ["trip/2024/b.kml", "trip/a.geojson"]
+    # 分组与顶层目录名相同，不重复一遍
+    assert sorted(item["display"] for item in registry.list()) == rels
 
 
 def test_rejects_non_geo_and_relative_paths(tmp_path, monkeypatch):
@@ -148,19 +153,121 @@ def test_store_rejects_unsupported_suffix(tmp_path):
     assert registry.list() == []
 
 
-def test_same_content_shares_one_copy(tmp_path):
+def test_same_content_keeps_two_separate_entries(tmp_path):
+    """同一份内容出现在两个路径下也是两条：合并会让其中一个名字消失。"""
     registry = GeoFileRegistry(tmp_path / "work")
     a = registry.store("甲/a.kml", b"<kml/>", "甲")
     b = registry.store("乙/b.kml", b"<kml/>", "乙")
-    assert a == b
-    assert len(list((tmp_path / "work" / "geofiles").iterdir())) == 1
+    assert a != b
+    assert Path(a).name == "a.kml"
+    assert Path(b).name == "b.kml"
+    assert len(registry.list()) == 2
+    copies = tmp_path / "work" / "geofiles"
+    assert sorted(p.name for p in copies.rglob("*.kml")) == ["a.kml", "b.kml"]
 
 
-def test_move_of_imported_copy_rewrites_relative_path(tmp_path):
+def test_store_same_rel_refreshes_the_same_entry(tmp_path):
+    """同一个相对路径再导入一次是刷新：不新增条目，副本原地覆盖。"""
+    registry = GeoFileRegistry(tmp_path / "work")
+    first = registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    second = registry.store("旅行/西湖.kml", b"<kml><new/></kml>", "旅行")
+    assert first == second
+    assert len(registry.list()) == 1
+    assert Path(second).read_bytes() == b"<kml><new/></kml>"
+
+
+def test_store_copy_keeps_original_name_and_folder(tmp_path):
+    """副本落盘就照导入时的目录层级和文件名，不换哈希名。"""
+    registry = GeoFileRegistry(tmp_path / "work")
+    key = registry.store("成长之旅/2024/景宁.kml", b"<kml/>", "成长之旅")
+    copy = Path(key)
+    assert copy.name == "景宁.kml"
+    assert copy.parent.name == "2024"
+    assert copy.parent.parent.name == "成长之旅"
+    assert copy.read_bytes() == b"<kml/>"
+
+
+def test_store_replaces_legacy_hash_copy(tmp_path):
+    """早期按内容哈希命名的副本：同 rel 再导入后条目接管新副本，旧文件清掉。"""
+    work = tmp_path / "work"
+    copies = work / "geofiles"
+    copies.mkdir(parents=True)
+    legacy = copies / "c4a5d4b7f4a2a5bc.kml"
+    legacy.write_bytes(b"<kml/>")
+    config = work / "geofiles.json"
+    config.write_text(json.dumps({"entries": [{
+        "path": str(legacy), "folder": "旅行", "rel": "旅行/西湖.kml", "source": "import",
+    }]}), encoding="utf-8")
+
+    registry = GeoFileRegistry(work)
+    key = registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    entries = registry.list()
+    assert len(entries) == 1
+    assert entries[0]["path"] == key
+    assert Path(key).name == "西湖.kml"
+    assert not legacy.exists()
+
+
+def test_move_of_imported_copy_keeps_relative_path(tmp_path):
+    """归类只改分组标签：文件名和导入时的层级一个字都不动。"""
     registry = GeoFileRegistry(tmp_path / "work")
     key = registry.store("旅行/2024/西湖.kml", b"<kml/>", "旅行")
     assert registry.move(key, "归档") is True
     entry = registry.list()[0]
     assert entry["folder"] == "归档"
-    assert entry["rel"] == "归档/2024/西湖.kml"
+    assert entry["rel"] == "旅行/2024/西湖.kml"
+    # 分组换人了，原始目录名还留在里面
+    assert entry["display"] == "归档/旅行/2024/西湖.kml"
     assert Path(key).exists()
+
+
+def test_display_path_keeps_original_names():
+    assert display_path("旅行/2024/西湖.kml", "旅行") == "旅行/2024/西湖.kml"
+    assert display_path("旅行/2024/西湖.kml", "归档") == "归档/旅行/2024/西湖.kml"
+    assert display_path("西湖.kml", "") == "西湖.kml"
+    assert display_path("西湖.kml", "归档") == "归档/西湖.kml"
+    assert display_path("", "归档") == "归档"
+
+
+def test_safe_rel_keeps_names_and_blocks_traversal():
+    assert safe_rel("旅行/2024/西湖.kml") == "旅行/2024/西湖.kml"
+    assert safe_rel("../逃逸.kml") == "逃逸.kml"
+    assert safe_rel("a/../../b.kml") == "a/b.kml"
+    assert safe_rel("CON.kml") == "_CON.kml"
+    assert safe_rel("bad:name.kml") == "bad_name.kml"
+
+
+def test_remove_folder_deletes_entries_and_copies_only(tmp_path):
+    """删文件夹：导入副本连副本一起删，磁盘上的原文件一概不动。"""
+    origin = _geo(tmp_path, "西湖.geojson")
+    registry = GeoFileRegistry(tmp_path / "work")
+    key = registry.store("旅行/2024/西湖.geojson", origin.read_bytes(), "旅行")
+    registry.add([str(origin)], "旅行")
+    assert registry.remove_folder("旅行") == 2
+    assert registry.list() == []
+    assert not Path(key).exists()
+    assert origin.exists()
+
+
+def test_remove_folder_only_touches_that_folder(tmp_path):
+    registry = GeoFileRegistry(tmp_path / "work")
+    a = registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    b = registry.store("旅行/2024/西湖.kml", b"<kml/>", "旅行")
+    c = registry.store("旅行家/西湖.kml", b"<kml/>", "旅行家")
+    assert registry.remove_folder("旅行") == 2
+    remaining = registry.list()
+    assert len(remaining) == 1
+    assert remaining[0]["path"] == c
+    assert Path(c).exists()
+    assert not Path(a).exists()
+    assert not Path(b).exists()
+
+
+def test_remove_folder_nested_path(tmp_path):
+    registry = GeoFileRegistry(tmp_path / "work")
+    a = registry.store("旅行/2024/上/西湖.kml", b"<kml/>", "旅行")
+    b = registry.store("旅行/2024/下/西湖.kml", b"<kml/>", "旅行")
+    assert registry.remove_folder("旅行/2024/上") == 1
+    assert [item["rel"] for item in registry.list()] == ["旅行/2024/下/西湖.kml"]
+    assert Path(b).exists()
+    assert not Path(a).exists()
