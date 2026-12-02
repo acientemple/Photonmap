@@ -73,8 +73,9 @@
 - **设置面板里的「照片文件夹」本身是可折叠的**（`<details id="folder-block">`）：平时用不着切文件夹，收起来设置面板短一大截；展开状态存 localStorage。
 - **侧栏宽度的约束**：`SIDE_MIN = 120`、`SIDE_MAX = 窗口宽 - 32`（给地图留一条），宽度存 localStorage（`photonmap.sideWidth`）。
 - **拖动分隔条必须让 iframe 停掉指针事件**（`body.side-dragging #mapframe { pointer-events: none }`）：指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断 —— 这是以前「左右移动不灵活」的真正原因。事件用 Pointer Events，不用 mouse 事件。
-- **吸边有两套入口**：侧栏头部的「靠边」按钮（`#side-dock`）单击收起；收起后左沿留把手（`#side-restore`），单击拉回、拖动直接定宽度。分隔条单击是吸边，双击回到默认宽度 —— 单双击在 pointerup 里判定（`tapCounter`），不听 click：拖完浏览器还会补一个 click，拿它当单击会莫名其妙地吸边。
-- **已定位照片按文件夹分组，默认收起**：展开状态存 localStorage（`photonmap:open-photo-folders`），重画后仍保持；而且**收起时不建里面的照片节点**（`fillItems()` 懒建）—— 几千张照片全建出来，侧栏又长又卡。
+- **吸边有两套入口**：侧栏头部右上角的「⇤」按钮（`#side-dock`，只留箭头不写「靠边」二字，完整说明放在 title 里）单击收起；收起后左沿留把手（`#side-restore`），单击拉回、拖动直接定宽度。分隔条单击是吸边，双击回到默认宽度 —— 单双击在 pointerup 里判定（`tapCounter`），不听 click：拖完浏览器还会补一个 click，拿它当单击会莫名其妙地吸边。
+- **已定位照片的层级是两层**：所有文件夹收进一个一级折叠块（`details.photo-groups`，标题「文件夹（N 个）」），默认收起；展开一级块才列出各个文件夹（`details.photo-folder`），再点某个才看到照片。实测有两三百个文件夹，全平铺在侧栏里根本没法看。
+  两层的展开状态都存 localStorage（`photonmap:open-photo-groups` 与 `photonmap:open-photo-folders`），重画后仍保持；而且**两层都是懒建**（`fillGroups()` / `fillItems()`）—— 一级块收起时连文件夹节点都不建，几千张照片更不会一次全建出来。
 - 浏览器**不提供文件的绝对路径**（`file.path` 已被移除），所以导入的内容必须送到服务端落成副本才谈得上持久化与删除；这也是导入内容以前「刷新即失、删不掉」的根因。
 - `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / rel / display / path / source / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
 - 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在**设置面板末尾**的 `#places-list` 按「文件夹 → 子文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
