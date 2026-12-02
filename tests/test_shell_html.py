@@ -162,6 +162,39 @@ def test_sidebar_has_a_prominent_dock_button():
     assert "sideDock.addEventListener('click'" in html, "靠边按钮没绑事件"
 
 
+def test_dock_button_shows_only_the_arrow():
+    """靠边按钮只留一个箭头，文字说明放到 title 里。
+
+    头部宽度就那么点，「靠边 ⇤」四个字挤在标题旁边很难看；
+    但箭头单独一个符号又太短认不出来，所以完整说明留在悬停提示里。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    start = html.index('<button type="button" id="side-dock"')
+    end = html.index("</button>", start)
+    button = html[start:end]
+    assert "靠边 ⇤" not in button, "靠边按钮上的文字还没去掉"
+    assert "⇤" in button, "靠边按钮要保留箭头"
+    assert "title=" in button, "去掉文字后要有 title 说明这个箭头是干什么的"
+
+
+def test_photo_folders_are_nested_under_one_top_level_group():
+    """所有照片文件夹要收进一个一级折叠块，不能平铺在侧栏里。
+
+    实测有两三百个文件夹，全平铺出来侧栏根本没法看：
+    先点开一级块才列出各个文件夹，再点某个才看到照片。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    assert "photo-groups" in html, "缺少收拢照片文件夹的一级折叠块"
+    assert "fillGroups" in html, "一级折叠块没有懒建文件夹节点的逻辑"
+    assert "if (groupBox.open) fillGroups();" in html, \
+        "一级折叠块展开时没有建出文件夹列表"
+    # 一级块的展开状态也要记住：列表每轮轮询都重画
+    assert "photonmap:open-photo-groups" in html, \
+        "一级折叠块的展开状态没有存进 localStorage"
+    assert "groupBox.open = loadGroupsOpen()" in html, \
+        "一级折叠块没有按记住的状态展开"
+
+
 def test_sidebar_drag_uses_pointer_events_and_frees_the_iframe():
     """拖动时必须让 iframe 停掉指针事件。
 
