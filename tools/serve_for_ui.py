@@ -44,6 +44,23 @@ def make_photos(root: Path) -> None:
             }
             img.save(d / f"p{i}.jpg", exif=piexif.dump(exif))
 
+    # 再造几十个文件夹：真实数据里文件夹有两三百个，
+    # 侧栏能不能扛住这种量级，光看两个文件夹是看不出来的。
+    for n in range(40):
+        d = root / f"合集{n:02d}" / f"子目录{n % 5}"
+        d.mkdir(parents=True, exist_ok=True)
+        for i in range(2):
+            img = Image.new("RGB", (320, 240), (60 + n, 120, 90))
+            exif = {
+                "GPS": {
+                    piexif.GPSIFD.GPSLatitudeRef: "N",
+                    piexif.GPSIFD.GPSLatitude: ((30, 1), (15, 1), (0, 1)),
+                    piexif.GPSIFD.GPSLongitudeRef: "E",
+                    piexif.GPSIFD.GPSLongitude: ((120, 1), (10, 1), (0, 1)),
+                },
+            }
+            img.save(d / f"p{i}.jpg", exif=piexif.dump(exif))
+
 
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="photonmap_ui_"))
