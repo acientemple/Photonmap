@@ -8,10 +8,10 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .fsutil import discard, replace_with_retry
-from .imaging import open_image
+from .imaging import open_image, open_oriented, orient
 from .models import PhotoRecord
 
 log = logging.getLogger(__name__)
@@ -46,11 +46,18 @@ def make_thumbnail(
     size: int = DEFAULT_SIZE,
     quality: int = DEFAULT_QUALITY,
 ) -> Path | None:
-    """生成单张缩略图，失败返回 None。"""
+    """生成单张缩略图，失败返回 None。
+
+    顺序是有讲究的：先 draft 让解码器按小图出（4000×3000 的原图只解码
+    1/8 分辨率），再转方向，最后才缩放。原来的写法是先 convert 再缩放，
+    convert 会把整张原图读进内存，draft 就再也用不上了。
+    """
     try:
-        with open_image(source) as img:
-            img = img.convert("RGB") if img.mode not in ("RGB", "L") else img
+        with open_oriented(source, max_size=size) as img:
             img.thumbnail((size, size), Image.LANCZOS)
+            # 先缩后转：缩小之后再转色彩模式，转换要处理的像素少得多
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
             _save_atomic(img, destination, quality=quality, optimize=True)
         return destination
     except Exception as exc:
@@ -92,10 +99,13 @@ def make_square_thumbnail(
     size: int = MARKER_SIZE,
     quality: int = 82,
 ) -> Path | None:
-    """裁成正方形的小图，用作地图上的照片标记。"""
+    """裁成正方形的小图，用作地图上的照片标记。
+
+    方形图是从中心裁出来的，所以不能在缩略图之后再裁（那时候像素已经不够了）：
+    先 draft 出足够大的图，裁完正方形再缩到目标尺寸。
+    """
     try:
-        with open_image(source) as img:
-            img = ImageOps.exif_transpose(img)
+        with open_oriented(source, max_size=size, square=True) as img:
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             width, height = img.size
@@ -149,7 +159,8 @@ def prepare_full_image(source: Path, destination: Path, quality: int = 90) -> Pa
                     discard(temp)
         else:
             with open_image(source) as img:
-                img = ImageOps.exif_transpose(img)
+                # 原地转方向，省掉 exif_transpose 默认那份全尺寸副本
+                img = orient(img)
                 if img.mode != "RGB":
                     img = img.convert("RGB")
                 _save_atomic(img, destination, quality=quality, optimize=True)

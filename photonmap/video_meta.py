@@ -12,6 +12,8 @@ from __future__ import annotations
 import io
 import re
 import struct
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -290,24 +292,29 @@ def _video_info(path: Path):
             for typ, start, end in _iter_boxes(fp, 0, size):
                 if typ != b"moov":
                     continue
-                first = None
-                known = None
-                for t2, s2, e2 in _iter_boxes(fp, start, end):
-                    if t2 != b"trak":
-                        continue
-                    handler, info = _trak_info(fp, s2, e2)
-                    if not info:
-                        continue
-                    if handler == _VIDEO_HANDLER:
-                        return info
-                    if first is None:
-                        first = info
-                    if known is None and info[0] in _KNOWN_VIDEO_CODECS:
-                        known = info
-                return known or first
+                return _pick_video_track(fp, start, end)
     except (OSError, struct.error, ValueError):
         return None
     return None
+
+
+def _pick_video_track(fp, start: int, end: int):
+    """在 moov 里挑出视频轨那条的 (编码, 宽, 高)。"""
+    first = None
+    known = None
+    for t2, s2, e2 in _iter_boxes(fp, start, end):
+        if t2 != b"trak":
+            continue
+        handler, info = _trak_info(fp, s2, e2)
+        if not info:
+            continue
+        if handler == _VIDEO_HANDLER:
+            return info
+        if first is None:
+            first = info
+        if known is None and info[0] in _KNOWN_VIDEO_CODECS:
+            known = info
+    return known or first
 
 
 def video_codec(path: Path) -> str | None:
@@ -357,3 +364,78 @@ def has_pcm_audio(path: Path) -> bool:
     except (OSError, struct.error, ValueError):
         return False
     return False
+
+
+@dataclass(frozen=True)
+class VideoInfo:
+    """视频的基本信息：视频轨的编码与宽高，外加音频轨是不是未压缩 PCM。"""
+
+    codec: str | None = None
+    width: int = 0
+    height: int = 0
+    pcm_audio: bool = False
+
+    @property
+    def dimensions(self) -> tuple[int, int] | None:
+        if not self.width or not self.height:
+            return None
+        return self.width, self.height
+
+
+# 视频探测结果缓存：同一个文件重复问（播放、缩略图、转码判断）没必要反复开文件。
+# key 是路径，值是 ((修改时间, 文件大小), 结果)；文件被改写后时间变了，缓存自然失效。
+_VIDEO_CACHE: "OrderedDict[str, tuple[tuple[int, int], VideoInfo]]" = OrderedDict()
+_VIDEO_CACHE_MAX = 256
+_VIDEO_CACHE_LOCK = threading.Lock()
+
+
+def _scan_video(path: Path) -> VideoInfo:
+    """扫一遍文件，把视频轨和音频轨的信息一次拿全。"""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fp:
+            for typ, start, end in _iter_boxes(fp, 0, size):
+                if typ != b"moov":
+                    continue
+                track = _pick_video_track(fp, start, end)
+                codecs = _collect_stsd_codecs(fp, start, end)
+                pcm = any(codec in _PCM_CODECS for codec in codecs)
+                if track:
+                    return VideoInfo(
+                        codec=track[0],
+                        width=track[1] or 0,
+                        height=track[2] or 0,
+                        pcm_audio=pcm,
+                    )
+                return VideoInfo(pcm_audio=pcm)
+    except (OSError, struct.error, ValueError):
+        return VideoInfo()
+    return VideoInfo()
+
+
+def probe_video(path: Path) -> VideoInfo:
+    """一次扫描拿到视频轨编码、宽高和音频类型。
+
+    以前判断「能不能直接播」要分别问三次（编码、尺寸、有没有 PCM 音频），
+    每问一次就把 MP4 的 box 树重扫一遍；合成一次扫描，文件也只开一次。
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return VideoInfo()
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    key = str(path)
+    with _VIDEO_CACHE_LOCK:
+        cached = _VIDEO_CACHE.get(key)
+        if cached is not None:
+            if cached[0] == stamp:
+                _VIDEO_CACHE.move_to_end(key)
+                return cached[1]
+    info = _scan_video(path)
+    with _VIDEO_CACHE_LOCK:
+        _VIDEO_CACHE[key] = (stamp, info)
+        _VIDEO_CACHE.move_to_end(key)
+        while len(_VIDEO_CACHE) > _VIDEO_CACHE_MAX:
+            _VIDEO_CACHE.popitem(last=False)
+    return info

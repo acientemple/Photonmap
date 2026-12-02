@@ -219,8 +219,14 @@ class PhotoLibrary:
         self._records_by_key: dict[str, PhotoRecord] = {}
         self._version = 0
         self._index_loaded = False
+        # 行内容代号：行里任何东西变了就加一（换缩略图也算）。
+        # 版本号管的是「库结构变了没有」，这个管的是「数据还能不能复用」。
+        self._rows_token = 0
         # 分组推断结果按版本缓存：库变了（version+1）才重算
         self._groups_cache: dict[str, tuple[int, list[dict]]] = {}
+        # 非库基准的换算结果同样按代号缓存：坐标换算一次不便宜，
+        # 而页面上的引擎每 2 秒就轮询一次
+        self._shifted_cache: dict[str, tuple[int, list[dict], list[dict]]] = {}
 
     @property
     def version(self) -> int:
@@ -608,20 +614,48 @@ class PhotoLibrary:
             asset_key(record.path): record
             for record in list(located) + [record for record, _ in pending]
         }
+        # 行内容换了，缓存里那份就不能再用了
+        self._rows_token += 1
 
     def rows(self, coord_system: str | None = None) -> dict:
         """返回前端要的照片数据。
 
         坐标基准不同要重新换算（百度是 BD-09，其余是 WGS-84）。
         """
+        return self.rows_snapshot(coord_system)[2]
+
+    def rows_snapshot(self, coord_system: str | None = None) -> tuple[int, int, dict]:
+        """取照片数据，同时给出版本号与数据代号。
+
+        - 版本号（version）：库结构变了就加一，决定分组要不要重算；
+        - 数据代号（token）：行内容有任何变化就加一（包括只换了缩略图
+          这种不动结构的小事），决定缓存能不能复用。
+
+        两者都在同一把锁里取，前端拿版本号判断「要不要重画」，
+        拿数据代号判断「序列化结果还能不能复用」。
+        """
         system = coord_system or self.coord_system
         with self._lock:
+            version = self._version
+            token = self._rows_token
             if system == self.coord_system:
-                return {"photos": list(self._rows), "pending": list(self._pending)}
-            return {
-                "photos": [_shift_row(row, system, self.coord_system) for row in self._rows],
-                "pending": [_shift_pending(row, system, self.coord_system) for row in self._pending],
-            }
+                return (
+                    version,
+                    token,
+                    {"photos": list(self._rows), "pending": list(self._pending)},
+                )
+            # 非库基准：换算一次就缓存起来。
+            # 页面上几个引擎各轮询一次，一轮就是几千行拷贝+换算，
+            # 每 2 秒重算一遍纯属浪费。
+            cached = self._shifted_cache.get(system)
+            if cached is not None and cached[0] == token:
+                return version, token, {"photos": list(cached[1]), "pending": list(cached[2])}
+            photos = [_shift_row(row, system, self.coord_system) for row in self._rows]
+            pending = [
+                _shift_pending(row, system, self.coord_system) for row in self._pending
+            ]
+            self._shifted_cache[system] = (token, photos, pending)
+            return version, token, {"photos": list(photos), "pending": list(pending)}
 
     def source_of(self, name: str) -> Path | None:
         with self._lock:
@@ -749,6 +783,8 @@ class PhotoLibrary:
             entry = self._entries.get(str(updated.path))
             if entry is not None:
                 entry["record"] = updated
+            # 行内容变了：版本号不动（不触发分组重算），但缓存要失效
+            self._rows_token += 1
             return True
 
 

@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 from uuid import uuid4
 
-from PIL import Image, ImageOps
+from PIL import Image
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from . import coords
@@ -33,16 +33,12 @@ from .exporters.html_base import COORD_LABELS, STATIC_ASSETS, TEMPLATE_DIR
 from .ffmpeg_tools import transcode_h264
 from .fsutil import copy_with_retry, replace_with_retry
 from .geocode import Geocoder
-from .imaging import extract_livp_video, open_image
+from .imaging import extract_livp_video_to, open_oriented
 from .importer import import_photo, resolve_subfolder
 from .library import ASSET_PREFIX, PhotoLibrary, asset_key
 from .locate import remove_sidecar, restore_backup, write_exif_gps
 from .trash import TrashStore
-from .video_meta import (
-    has_pcm_audio,
-    video_codec,
-    video_dimensions,
-)
+from .video_meta import probe_video
 
 log = logging.getLogger("photonmap.server")
 
@@ -60,6 +56,9 @@ FULL_CACHE_SIZE = 32
 # 大图缓存再按总字节数封顶：一张 2000px 的 JPEG 可能有大几百 KB，
 # 只数条目不数体积的话，32 张就能吃掉几十 MB
 FULL_CACHE_BYTES = 64 * 1024 * 1024
+# 照片列表的 JSON 缓存上限：库里几千张照片时一份就有好几 MB，
+# 两种坐标基准各留一份，32MB 足够又不至于把内存吃满
+PHOTOS_CACHE_BYTES = 32 * 1024 * 1024
 # 小于这个体积就不值得压缩了（gzip 头本身也有开销）
 GZIP_MIN_SIZE = 1024
 
@@ -313,13 +312,53 @@ class _FullCache:
                 self._size -= len(dropped)
 
 
+class _PhotosCache:
+    """照片列表的序列化结果缓存。
+
+    前端每 2 秒轮询一次 /api/photos，几千张照片的 JSON 有好几 MB。
+    库没变（版本号没动）的时候，重新拼一遍再 dumps 一遍纯属白烧 CPU，
+    而且每次都造一份同样大小的临时字符串，内存峰值也跟着涨。
+    """
+
+    def __init__(self, max_bytes: int = PHOTOS_CACHE_BYTES):
+        self.max_bytes = max_bytes
+        self._items: dict[str, tuple[int, bytes]] = {}
+        self._size = 0
+        self._lock = threading.Lock()
+
+    def get(self, system: str, token: int) -> bytes | None:
+        with self._lock:
+            item = self._items.get(system)
+            if item is not None and item[0] == token:
+                return item[1]
+        return None
+
+    def put(self, system: str, token: int, data: bytes) -> None:
+        with self._lock:
+            old = self._items.pop(system, None)
+            if old is not None:
+                self._size -= len(old[1])
+            self._items[system] = (token, data)
+            self._size += len(data)
+            while self._size > self.max_bytes and len(self._items) > 1:
+                # 基准只有两三种，攒不下多少；超了就先扔最早写进去的那份
+                oldest = next(iter(self._items))
+                dropped = self._items.pop(oldest)
+                self._size -= len(dropped[1])
+
+
 def encode_full_image(path: Path, max_size: int = FULL_MAX_SIZE) -> bytes:
-    """把原图转成浏览器能显示的 JPEG（含 EXIF 方向校正）。"""
-    with open_image(path) as img:
-        img = ImageOps.exif_transpose(img)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
+    """把原图转成浏览器能显示的 JPEG（含 EXIF 方向校正）。
+
+    解码分两步走：先让解码器按接近目标尺寸出图（draft），再缩到 max_size。
+    直接整张解码再缩，4000×3000 的原图会占掉几十 MB 内存，
+    而大图在浏览器里最多也就显示到 2000px。
+    """
+    with open_oriented(path, max_size=max_size) as img:
         img.thumbnail((max_size, max_size), Image.LANCZOS)
+        if img.mode != "RGB":
+            # 先缩后转：缩小之后再转色彩模式，要处理的像素少得多
+            img = img.convert("RGB")
         buffer = io.BytesIO()
         img.save(buffer, "JPEG", quality=88, optimize=True)
         return buffer.getvalue()
@@ -484,7 +523,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             elif path.startswith("/map/"):
                 self._send_engine_page(path[len("/map/"):])
             elif path == "/api/photos":
-                self._send_json(self._photos_payload(parsed))
+                self._send_bytes(self._photos_body(parsed), MIME_TYPES[".json"])
             elif path == "/api/folders":
                 self._send_json(self._folders_payload())
             elif path == "/api/geocode":
@@ -757,20 +796,32 @@ class LiveHandler(BaseHTTPRequestHandler):
             "groups": self.server.library.groups(system),
         }
 
-    def _photos_payload(self, parsed) -> dict:
-        """照片列表；坐标基准随查询参数变化（百度是 BD-09）。"""
+    def _photos_body(self, parsed) -> bytes:
+        """照片列表的 JSON 字节；数据没变就复用上一次序列化好的那份。
+
+        坐标基准随查询参数变化（百度是 BD-09）。
+        """
         system = parse_qs(parsed.query).get("system", [None])[0]
         if system and system not in coords.SYSTEMS:
             system = None
-        data = self.server.library.rows(system)
-        return {
-            "version": self.server.library.version,
-            "session": self.server.session,
-            # 实际使用的坐标基准，前端据此判断响应是不是过期的
-            "system": system or self.server.library.coord_system,
-            "photos": data["photos"],
-            "pending": data["pending"],
-        }
+        version, token, data = self.server.library.rows_snapshot(system)
+        key = system or self.server.library.coord_system
+        cached = self.server.photos_cache.get(key, token)
+        if cached is not None:
+            return cached
+        body = json.dumps(
+            {
+                "version": version,
+                "session": self.server.session,
+                # 实际使用的坐标基准，前端据此判断响应是不是过期的
+                "system": key,
+                "photos": data["photos"],
+                "pending": data["pending"],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        self.server.photos_cache.put(key, token, body)
+        return body
 
     def _send_engine_page(self, engine: str) -> None:
         if engine not in ENGINES:
@@ -1687,10 +1738,11 @@ class LiveHandler(BaseHTTPRequestHandler):
         if mime is None:
             self.send_error(404, "Not Found")
             return
-        codec = video_codec(source)
-        dims = video_dimensions(source)
+        # 编码、尺寸、音频类型一次扫描拿全，不用为每个判断重扫一遍 MP4
+        info = probe_video(source)
+        dims = info.dimensions
         too_large = dims is not None and max(dims) > 1920
-        if codec in ("avc1", "mp4v") and not too_large and not has_pcm_audio(source):
+        if info.codec in ("avc1", "mp4v") and not too_large and not info.pcm_audio:
             self._stream_file(source, mime)
             return
         library = self.server.library
@@ -1714,16 +1766,15 @@ class LiveHandler(BaseHTTPRequestHandler):
         library = self.server.library
         cached = library.assets_dir / "livp" / f"{name}.mov"
         if not cached.exists():
-            data = extract_livp_video(source)
-            if not data:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            # 流式落盘，不把整段视频读进内存
+            part = cached.with_name(f"{cached.stem}.part{cached.suffix}")
+            if not extract_livp_video_to(source, part):
                 self.send_error(404, "No Video")
                 return
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            part = cached.with_name(f"{cached.stem}.part{cached.suffix}")
-            part.write_bytes(data)
             replace_with_retry(part, cached)
-        codec = video_codec(cached)
-        if codec in ("avc1", "mp4v") and not has_pcm_audio(cached):
+        info = probe_video(cached)
+        if info.codec in ("avc1", "mp4v") and not info.pcm_audio:
             self._stream_file(cached, "video/quicktime")
             return
         transcoded = library.assets_dir / "transcoded" / f"livp-{name}.mp4"
@@ -1882,6 +1933,8 @@ class LiveServer(ThreadingHTTPServer):
         self.assets_dir = Path(assets_dir)
         self.shell = shell
         self.full_cache = full_cache
+        # 照片列表的序列化缓存（按版本号失效）
+        self.photos_cache = _PhotosCache()
         self.tiles: list[dict] = []
         self.engine_options: dict = {}
         self.poll_ms = 2000

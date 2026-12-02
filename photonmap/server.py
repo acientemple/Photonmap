@@ -40,6 +40,7 @@ from .live import (
     TokenStore,
     Watcher,
     _FullCache,
+    _PhotosCache,
     _VIDEO_MIME,
     _ai_available,
     _engine_list,

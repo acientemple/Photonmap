@@ -198,3 +198,65 @@ def test_read_photo_video(tmp_path):
 def test_read_photo_video_without_gps_is_skipped_even_with_fallback(tmp_path):
     path = write_mov(tmp_path / "c.mov", 0, 0, with_location=False)
     assert read_photo(path, fallback=(1.0, 2.0)) is None
+
+
+def test_probe_video_gets_everything_in_one_scan(tmp_path):
+    """一次扫描就该把编码、宽高、音频类型都拿到。"""
+    from photonmap.video_meta import probe_video
+
+    path = write_mov(
+        tmp_path / "probe.mov",
+        1,
+        2,
+        codec=b"avc1",
+        width=1920,
+        height=1080,
+        audio_codec=b"lpcm",
+    )
+    info = probe_video(path)
+    assert info.codec == "avc1"
+    assert info.dimensions == (1920, 1080)
+    assert info.pcm_audio is True
+
+
+def test_probe_video_ignores_audio_track_first(tmp_path):
+    """音轨排在前面时也要认得出视频轨。"""
+    from photonmap.video_meta import probe_video
+
+    path = write_mov(
+        tmp_path / "a.mov",
+        1,
+        2,
+        codec=b"avc1",
+        width=1920,
+        height=1080,
+        audio_codec=b"mp4a",
+        audio_first=True,
+    )
+    info = probe_video(path)
+    assert info.codec == "avc1"
+    assert info.dimensions == (1920, 1080)
+    assert info.pcm_audio is False
+
+
+def test_probe_video_follows_file_changes(tmp_path):
+    """文件被改写后缓存要失效，不能拿旧结果糊弄。"""
+    from photonmap.video_meta import probe_video
+
+    path = write_mov(tmp_path / "c.mov", 1, 2, codec=b"avc1", width=640, height=480)
+    assert probe_video(path).dimensions == (640, 480)
+    # 换成另一个尺寸的文件：修改时间变了，缓存必须重算
+    write_mov(tmp_path / "c.mov", 1, 2, codec=b"avc1", width=1280, height=720)
+    import os
+
+    os.utime(path, (0, 0))
+    assert probe_video(path).dimensions == (1280, 720)
+
+
+def test_probe_video_missing_file_is_empty(tmp_path):
+    from photonmap.video_meta import probe_video
+
+    info = probe_video(tmp_path / "nope.mov")
+    assert info.codec is None
+    assert info.dimensions is None
+    assert info.pcm_audio is False

@@ -664,3 +664,73 @@ def test_geofiles_upload_skips_unsupported_and_keeps_session_guard(photo_dir, tm
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_photos_payload_is_reused_when_nothing_changed(photo_dir, tmp_path):
+    """库没变时两次轮询应当给同一份字节，不用每次都重新序列化。"""
+    from photonmap.server import _PhotosCache
+
+    cache = _PhotosCache()
+    cache.put("wgs84", 3, b"payload")
+    assert cache.get("wgs84", 3) == b"payload"
+    # 代号变了说明数据变了，缓存不能再用
+    assert cache.get("wgs84", 4) is None
+
+
+def test_photos_cache_evicts_when_over_budget():
+    from photonmap.server import _PhotosCache
+
+    cache = _PhotosCache(max_bytes=20)
+    cache.put("a", 1, b"x" * 15)
+    cache.put("b", 1, b"y" * 15)
+    # 超预算，最早写进去的那份被丢掉
+    assert cache.get("a", 1) is None
+    assert cache.get("b", 1) == b"y" * 15
+
+
+def test_photos_response_is_byte_identical_between_polls(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/api/photos") as res:
+            first = res.read()
+        with urllib.request.urlopen(base + "/api/photos") as res:
+            second = res.read()
+        assert first == second
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_photos_response_reflects_new_thumbnail(photo_dir, tmp_path):
+    """前端截帧上传后，下一次轮询就要看到新的缩略图。
+
+    版本号不会因为换缩略图而变，但数据变了，缓存必须失效。
+    """
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        before = _get_json(base, "/api/photos")
+        row = before["photos"][0]
+        key = row["key"]
+        thumbs = server.library.assets_dir / "thumbs"
+        markers = server.library.assets_dir / "markers"
+        thumbs.mkdir(parents=True, exist_ok=True)
+        markers.mkdir(parents=True, exist_ok=True)
+        thumb = thumbs / f"{key}.jpg"
+        marker = markers / f"{key}.jpg"
+        Image.new("RGB", (16, 16), (1, 2, 3)).save(thumb)
+        Image.new("RGB", (16, 16), (1, 2, 3)).save(marker)
+        assert server.library.set_video_thumb(key, thumb, marker) is True
+
+        after = _get_json(base, "/api/photos")
+        assert after["version"] == before["version"]
+        again = next(p for p in after["photos"] if p["key"] == key)
+        assert again["thumb"].endswith(".jpg")
+    finally:
+        server.shutdown()
+        server.server_close()

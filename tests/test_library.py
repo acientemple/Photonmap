@@ -442,3 +442,45 @@ def test_same_named_roots_get_distinct_labels(tmp_path):
     labels = {group["folder"] for group in library.groups()}
     assert len(labels) == 2
     assert any("#1" in label or "#2" in label for label in labels)
+
+
+def test_rows_snapshot_returns_version_and_token(photo_dir, tmp_path):
+    """版本号给前端判断要不要重画，数据代号给缓存判断能不能复用。"""
+    library = _library(photo_dir, tmp_path)
+    library.refresh()
+
+    version, token, data = library.rows_snapshot()
+    assert version == library.version
+    assert token >= 1
+    assert len(data["photos"]) == 3
+    assert len(data["pending"]) == 1
+
+
+def test_rows_snapshot_token_changes_with_rows(photo_dir, tmp_path):
+    """行内容变了（哪怕版本号没动），代号必须跟着变。"""
+    library = _library(photo_dir, tmp_path)
+    library.refresh()
+    _, before, _ = library.rows_snapshot()
+
+    row = library.rows()["photos"][0]
+    library.set_video_thumb(
+        row["key"], tmp_path / "files" / "thumbs" / "x.jpg", tmp_path / "files" / "markers" / "x.jpg"
+    )
+    _, after, _ = library.rows_snapshot()
+    assert after > before
+
+
+def test_rows_snapshot_shifted_cache_matches_direct_conversion(photo_dir, tmp_path):
+    """非库基准走缓存，结果要和每次现算的一致。"""
+    library = _library(photo_dir, tmp_path)
+    library.refresh()
+
+    _, _, first = library.rows_snapshot("gcj02")
+    _, _, second = library.rows_snapshot("gcj02")
+    assert first["photos"] == second["photos"]
+
+    origin = library.rows("wgs84")["photos"][0]
+    shifted = library.rows("gcj02")["photos"][0]
+    expected = coords.convert(origin["lat"], origin["lon"], "gcj02", source="wgs84")
+    assert abs(shifted["lat"] - expected[0]) < 1e-6
+    assert abs(shifted["lon"] - expected[1]) < 1e-6
