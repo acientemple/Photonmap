@@ -116,6 +116,7 @@
 - 静态资源复制到工作目录 `%LOCALAPPDATA%\photonmap\<hash>`。
 - 安全：目录穿越防护、Host/Origin/Sec-Fetch-Site 校验、POST 只收 JSON、安全响应头、iframe 不向不透明 origin 发消息、`/api/bye` 带 session。
 - 响应 gzip（≥1KB 文本）；`request_queue_size=128`；分组结果按版本缓存；`/api/photos?system=` 按引擎换基准。
+- `/api/photos` 的序列化结果按数据代号缓存（见「内存与解码效率」）。
 - 定位接口的 `write_exif` 可由请求覆盖（页面开关）。
 
 ### 选文件夹（两处，别混）
@@ -156,6 +157,69 @@
 - `thumbnail.ensure_thumbnails()` 序号命名（导出用）；serve 用路径哈希（照片增删不漂移）。
 - 导出器契约见 `photonmap/exporters/CLAUDE.md`。
 - 前端聚类/adapter/胶卷/灯箱细节见 `photonmap/templates/CLAUDE.md`。
+
+## 内存与解码效率
+
+这一节的规矩都是踩过坑换来的，改解码路径前先看一遍。
+
+### 解码顺序
+
+```python
+with open_oriented(path, max_size=320) as img:   # imaging.py
+    img.thumbnail((320, 320), Image.LANCZOS)
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+```
+
+三步的顺序不能换：
+
+1. **`draft()` 必须在 `load()` 之前**。Pillow 的 `draft` 只影响「还没开始的解码」，
+   图片一旦读进内存就晚了。JPEG 走 DCT 域缩放（1/2、1/4、1/8），
+   HEIF 直接取容器里的内嵌缩略图。
+   代价是 Huffman 解码仍然跑满全图 —— 省下的是 IDCT、色彩转换与内存带宽。
+2. **`exif_transpose()` 默认会 `image.copy()`**（多一份全尺寸副本），
+   要用 `in_place=True`；它内部第一件事就是 `image.load()`，所以必须排在 `draft` 之后。
+3. **先缩后转色彩模式**：`convert("RGB")` 处理的是缩小后的像素，不是原图。
+
+### 降采样目标怎么算
+
+`draft()` 内部是 `scale = min(W // w, H // h)`，所以目标得按比例算：
+
+| 目标 | 4000×3000 原图的解码分辨率 |
+|---|---|
+| `draft((320, 320))` | 500×375（1/8） |
+| `draft((2000, 2000))` | 4000×3000（**没降**，因为 `3000 // 2000 = 1`） |
+| `draft((2000, 1500))` | 2000×1500（1/2） |
+
+`imaging.fit_box(size, max_size)` 就是干这个的；方形标记图要按 `(size, size)` 算
+（`open_oriented(..., square=True)`），因为最后是从中心裁正方形。
+
+实测（4000×3000 高熵 JPEG，5 轮平均，两次运行的抖动在 ±15% 左右）：
+
+| 路径 | 旧 | 新 | 提速 |
+|---|---|---|---|
+| 缩略图 320px | ~110 ms | ~105 ms | 持平（解码缓冲 2.25MB → 0.5MB） |
+| 方形标记 96px | ~210 ms | ~95 ms | **约 2 倍** |
+| 大图 2000px | ~355 ms | ~163 ms | **约 2.2 倍** |
+
+标记图与大图的提速主要来自不再做整图副本（旧路径峰值约 95MB / 78MB，
+新路径约 1MB / 9MB）。
+
+### 轮询路径
+
+- `/api/photos` 的 JSON 按**数据代号**缓存（`library.rows_snapshot()` 返回
+  `version` + `token` + 数据）。3000 张照片时一次轮询：
+  旧 9.5ms（WGS-84）/ 28.4ms（BD-09），新 0ms；tracemalloc 峰值 3.57MB → 0MB。
+- **代号 ≠ 版本号**：版本号只在库结构变化时加一（决定分组要不要重算），
+  代号在行内容有任何变化时加一。`set_video_thumb()` 只换缩略图、不动版本号，
+  但必须让代号加一，否则缓存会拿旧数据糊弄前端。
+- 非库基准（百度 BD-09）的坐标换算结果按代号缓存，不再每 2 秒重算一遍。
+
+### 视频
+
+- `video_meta.probe_video()` 一次扫描拿到编码、宽高、音频类型，
+  按 `(路径, 修改时间, 大小)` 缓存。旧路径一次请求要扫三遍 MP4 的 box 树。
+- livp 内嵌视频用 `extract_livp_video_to()` 流式落盘，不整个读进内存。
 
 ## CLI
 

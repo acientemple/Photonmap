@@ -20,6 +20,10 @@
   - `onZoomChange` / `onMove` **必须返回解绑函数**（`ClusterView.destroy()` 靠它摘掉监听，否则每次重建视图都会多挂一组监听）。`removeMarker` 用于销毁标记。
 - **胶卷按业务 key 记照片，不记数组下标**：`Filmstrip` 打开时把 `photo.key`（静态导出退到 marker+坐标）存进 `keys`，每次渲染/点击都用 `findIndex` 重新解析成当前 `PHOTOS` 里的下标。照片列表在 serve 模式随时会被整体替换（确认位置、轮询发现变化），存旧下标会让点击串位甚至打开空照片——表现就是「点了没反应」。`onPick(k, photoIndex, indices)` 的第三个参数是当前解析出的下标表，模板用它组灯箱子集，不要再依赖打开时记住的簇下标。
 - **图片一律 `loading="lazy" decoding="async"`**（地图标记、侧栏缩略图、胶卷缩略图）：4000 张照片的目录一次会建几千个 `<img>`，不加懒加载就是几千个并发请求，服务端和浏览器都会被打爆（连接被拒、部分图片加载失败）。现在只有视口附近的那几十张真正下载。
+  `loading` 要在设 `src` **之前**写好，否则浏览器已经开始下载了。
+- **侧栏列表用文档片段一次性挂上去**（`PhotoMap.renderList` 与壳页面的 `renderLists`）：
+  逐条 `appendChild` 会让浏览器每插一条就重排一次，几千张照片时页面会明显卡顿。
+  列表项也**不要拼 HTML 字符串**：用 `createElement` + `textContent` 搭，省掉每条一次 HTML 解析。
 - **地图「隐藏照片」**：Leaflet 系引擎（叶子/Google/高德）把「照片标记」作为**右上角图层控件里的一项**（`L.control.layers` 的 overlay，默认勾选；取消勾选切 `body.pm-hide-markers`，CSS 隐藏 `.leaflet-marker-pane` / `.pm-cluster-layer`）。百度没有图层控件，用左上角一个紧凑的 `.pm-tool` 按钮（文字「照片」）切换。
 - **点地图收起胶卷**：地图 click 事件里调 `strip.close()`（Leaflet/Google 直接连；百度忽略 `event.overlay`，点标记不算）。点代表标记打开胶卷不会被立刻关掉——Leaflet marker 默认不冒泡到 map click。
 - **胶卷支持滚轮横向滚动**：`.pm-strip-track` 的 `wheel` 监听把纵向 delta 加到 `scrollLeft`（`passive:false` + `preventDefault`），照片超出屏幕时不用拖滚动条；内容没超出时不拦截。
@@ -43,9 +47,10 @@
 - **文本一律纯文本**：名称/描述只能经 `textContent` 渲染；要放进 HTML 必须用 `photo_map.js` 里的 `PhotoMap.esc()`。
   `stripHtml` 的三步顺序不能换：**反转义实体 → 删标签 → 去掉残留的 `<`**（HTML 里只有 `<` 能开启标记；`>` 单独出现是普通文本，正文里的「温度 > 30」不该掉符号）。
 - **颜色必须经既有校验**才准进 style；KML 的 `aabbggrr` 转 `#rrggbb`；`styleUrl` 引用文档级 `<Style>` / `<StyleMap>`。
-- **源坐标基准默认 WGS-84**：国内不少工具导出的 KML/GPX 其实是 GCJ-02，工具条上的下拉可以让用户选。
+- **源坐标基准默认 WGS-84**：国内不少工具导出的 KML/GPX 其实是 GCJ-02。地图上**不再给基准切换的下拉框**，统一按规范取 WGS-84；确实要按 GCJ-02 读时由调用方传 `options.sourceSystem`（`'wgs84'` / `'gcj02'`）。
 - **导入的要素不参与照片聚类**，单独一层（Leaflet 的图层控件里有一项「地理文件」）。
-- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、定位/清空、导出）都排在这一列里，按钮本身不绝对定位。导入按钮只在静态导出模式出现（`opts.persist` 为假时）。
+- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、导出）都排在这一列里，按钮本身不绝对定位。导入按钮只在静态导出模式出现（`opts.persist` 为假时）。
+  「定位」「清空」两个按钮已撤掉（清空会误伤导入图层，定位在侧栏点地点时本来就会做），但 **`geo.fit()` / `geo.clear()` 两个 API 必须留着** —— 四个引擎页收到 `photonmap:load-geofiles` 快照时是 `geo.clear(); geo.loadEntries(...)` 这样用的。
 - **视野导出**（serve 模式，`geo_import.js`）：工具列「导出」按钮把当前视野内已定位的照片/视频写成 KML / GeoJSON 下载，仅坐标与元数据（不含缩略图/媒体）。
   - 只在 `opts.live` 且模板传入 `getPhotos` 时才显示；四个模板都在 `Geo.mount` 里传 `live: LIVE` 和 `getPhotos: function () { return PHOTOS; }`。
   - **必须用 getter 现取 PHOTOS**：serve 轮询/切底图会整体替换 `PHOTOS`，挂载时缓存引用会导出旧数据。
@@ -57,7 +62,7 @@
 
 ## 导入地理文件与地点侧栏
 
-- **导入入口在左侧栏，不在地图工具列**：左栏「地理文件」一栏有三个按钮——「导入文件」（多选，系统对话框里 Ctrl / Shift 多选）、「导入文件夹」（`webkitdirectory`，整夹连子目录一起收）、「从磁盘添加」（服务端浏览对话框，只登记不复制）。
+- **导入入口在左侧栏，不在地图工具列**：左栏「地理文件」一栏有两个按钮——「导入文件」（多选，系统对话框里 Ctrl / Shift 多选）、「导入文件夹」（`webkitdirectory`，整夹连子目录一起收）。原来的「从磁盘添加」（服务端浏览对话框，只登记不复制）已经撤掉，登记入口改成导入后落到服务端的副本。
 - 浏览器**不提供文件的绝对路径**（`file.path` 已被移除），所以导入的内容必须送到服务端落成副本才谈得上持久化与删除；这也是导入内容以前「刷新即失、删不掉」的根因。
 - `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / rel / display / path / source / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
 - 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在左栏 `#places-list` 按「文件夹 → 子文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。

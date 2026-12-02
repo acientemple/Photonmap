@@ -61,6 +61,8 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **改完 `templates/` 或任何源码后，要让用户用新 exe 时必须重跑 `.\build_exe.ps1`**，
   否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
 - **两种形态**：export 一次产出静态文件；serve 实时轮询。静态导出不含视频/livp 播放。
+- **解码顺序不能改**：`draft()` 必须在 `load()` 之前，`exif_transpose()` 要用 `in_place=True`，
+  缩放要在转色彩模式之前。细节见 `docs/architecture.md` 的「内存与解码效率」。
 - **ffmpeg 不可用时整体降级**：不抽帧、不转码，照片功能不受影响。找 ffmpeg 的顺序是
   imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg（`get_ffmpeg()`）；两者都没有才算降级。
 - 无 GPS 的照片进「待确认」；无 GPS 的**视频直接跳过**。
@@ -72,9 +74,9 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `scanner.py` | 目录遍历与扩展名集合（`MEDIA_EXTENSIONS` 含视频） |
 | `models.py` | `PhotoRecord`（`kind`=photo/video、`livp` 标记） |
 | `exif_reader.py` | EXIF GPS/时间；**文件名时间优先**；livp 静态图无 GPS 时回退内嵌视频 |
-| `video_meta.py` | 纯标准库解析 MOV：坐标、时间、编码、宽高、PCM 音频 |
+| `video_meta.py` | 纯标准库解析 MOV：坐标、时间、编码、宽高、PCM 音频；`probe_video()` 一次扫描拿全 |
 | `ffmpeg_tools.py` | 抽帧/转码（无窗口）；不可用降级 |
-| `imaging.py` | `open_image()` 统一入口；livp 解压 |
+| `imaging.py` | `open_image()` 统一入口；livp 解压；`open_oriented()` 负责降采样解码与方向校正 |
 | `geo.py` / `groups.py` | 候选推断、时间簇推断（视频不参与） |
 | `locate.py` | 旁车、写 EXIF、备份 |
 | `importer.py` / `trash.py` | 导入、回收站 |
