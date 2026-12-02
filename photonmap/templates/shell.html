@@ -76,9 +76,13 @@
   #settings input { width: 100%; box-sizing: border-box; padding: 5px 8px; font-size: 12px;
                     font-family: inherit; background: #1d242b; color: #e8eaed;
                     border: 1px solid #2f3740; border-radius: 4px; }
-  #settings button { margin-top: 10px; width: 100%; padding: 6px; font-size: 12px; font-family: inherit;
-                     background: #1d4e86; border: 1px solid #6ea8fe; color: #fff; border-radius: 4px;
-                     cursor: pointer; }
+  /* 面板自己的主操作按钮：占满一行。
+     只认直接子按钮 —— 地点列表里的行内小控件（展开/收起、删除、移除）
+     与文件夹管理区里的次级按钮都各有各的样式；这条规则是 ID 级权重，
+     一旦无差别地套到它们身上，就会把小控件压成整行蓝条，比例全乱。 */
+  #settings > button { margin-top: 10px; width: 100%; padding: 6px; font-size: 12px; font-family: inherit;
+                       background: #1d4e86; border: 1px solid #6ea8fe; color: #fff; border-radius: 4px;
+                       cursor: pointer; }
   #settings .hint { font-size: 11px; color: #6ea8fe; margin-top: 8px; line-height: 1.5; }
   #settings .check { display: flex; align-items: flex-start; gap: 6px; margin: 12px 0;
                      font-size: 12px; color: #c3c9d0; line-height: 1.5; }
@@ -132,12 +136,17 @@
   /* 地点列表是设置面板的最后一块，与上面隔一条线 */
   #settings #places-head { border-top: 1px solid #262b31; }
   .place-folder-row { display: flex; align-items: center; gap: 4px; padding: 6px 4px 3px; }
-  .place-caret { flex: none; width: 18px; padding: 0; font-size: 9px; line-height: 1.6;
-                 font-family: inherit; color: #9aa0a6; background: transparent;
-                 border: 1px solid transparent; border-radius: 3px; cursor: pointer; }
-  .place-caret:hover { color: #e8eaed; background: #262e37; }
-  .place-folder { flex: 1; min-width: 0; font-size: 12px; color: #9aa0a6;
-                  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 展开/收起按钮自带文件夹名：一个控件两件事，不必再单列一个只放名字的文本块。
+     按钮按内容宽度收缩（不撑满整行），名字过长时省略号截断。 */
+  .place-toggle { flex: 0 1 auto; min-width: 0; max-width: 100%; display: flex;
+                  align-items: center; gap: 4px; padding: 2px 4px; font-size: 12px;
+                  font-family: inherit; text-align: left; color: #9aa0a6;
+                  background: transparent; border: 1px solid transparent;
+                  border-radius: 3px; cursor: pointer; }
+  .place-toggle:hover { color: #e8eaed; background: #262e37; }
+  .place-toggle-caret { flex: none; font-size: 9px; line-height: 1.6; }
+  .place-toggle-name { flex: 1; min-width: 0; overflow: hidden;
+                       text-overflow: ellipsis; white-space: nowrap; }
   .place-folder-body { display: block; }
   .place-folder-body[hidden] { display: none; }
   .place-folder-act { color: #f0a0a0; border-color: #7a3b3b; }
@@ -993,29 +1002,33 @@ function renderFolderRow(dir, depth, body) {
   row.className = 'place-folder-row';
   row.style.paddingLeft = (depth * 12 + 4) + 'px';
 
-  const caret = document.createElement('button');
-  caret.type = 'button';
-  caret.className = 'place-caret';
-  caret.addEventListener('click', function (ev) {
+  /* 展开/收起：按钮上直接带文件夹名 ——
+     一个控件两件事，名字不用再单独占一行。 */
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'place-toggle';
+  const caret = document.createElement('span');
+  caret.className = 'place-toggle-caret';
+  const label = document.createElement('span');
+  label.className = 'place-toggle-name';
+  label.textContent = dir.name;
+  label.title = dir.path;
+  toggle.appendChild(caret);
+  toggle.appendChild(label);
+  toggle.addEventListener('click', function (ev) {
     ev.stopPropagation();
     body.hidden = !body.hidden;
     setCollapsed(dir.path, body.hidden);
-    paintCaret();
+    paintToggle();
   });
-  function paintCaret() {
+  function paintToggle() {
     const collapsed = body.hidden;
     caret.textContent = collapsed ? '▶' : '▼';
-    caret.title = collapsed ? '展开' : '收起';
-    caret.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    toggle.title = (collapsed ? '展开' : '收起') + '文件夹「' + dir.name + '」';
+    toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   }
-  paintCaret();
-  row.appendChild(caret);
-
-  const name = document.createElement('span');
-  name.className = 'place-folder';
-  name.textContent = dir.name;
-  name.title = dir.path;
-  row.appendChild(name);
+  paintToggle();
+  row.appendChild(toggle);
 
   row.appendChild(renderRemoveFolderButton(dir));
   return row;

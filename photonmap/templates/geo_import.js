@@ -1389,16 +1389,18 @@
     /* 导出当前视野：getPhotos 由模板注入（serve 模式 PHOTOS 会被整体替换，
        必须在点击时现取，不能挂载时缓存数组）。只在 serve 模式显示按钮。 */
     if (opts.live && typeof opts.getPhotos === 'function') {
-      var exportFormat = document.createElement('select');
-      exportFormat.className = 'pm-export-format';
-      exportFormat.title = '导出文件的格式';
-      [['kml', 'KML'], ['geojson', 'GeoJSON']].forEach(function (pair) {
-        var option = document.createElement('option');
-        option.value = pair[0];
-        option.textContent = pair[1];
-        exportFormat.appendChild(option);
-      });
-      tools.appendChild(exportFormat);
+      /* 导出格式：一个小按钮，显示当前格式，点一下换一个。
+         原来用的是原生下拉框 —— 那个下拉箭头加上「GeoJSON」字样足有 80px 宽，
+         放在这列 38px 的小按钮旁边格外突兀，比例完全不对。 */
+      var exportGeoJson = false;
+      var exportFormat = makeButton('KML', '导出文件的格式：当前 KML，点击切换到 GeoJSON',
+        function () {
+          exportGeoJson = !exportGeoJson;
+          exportFormat.textContent = exportGeoJson ? 'JSON' : 'KML';
+          exportFormat.title = '导出文件的格式：当前 ' +
+            (exportGeoJson ? 'GeoJSON' : 'KML') + '，点击切换';
+        });
+      exportFormat.className = 'pm-tool pm-export-format';
 
       makeButton('导出', '导出当前视野内的照片与视频（按地点命名，含视角，WGS-84）', function () {
         var bounds = viewportBounds(adapter);
@@ -1422,7 +1424,7 @@
             system: 'wgs84'   /* 文件里存的视角坐标固定 WGS-84 */
           };
           var name = place || 'photos-viewport';
-          var isGeoJson = exportFormat.value === 'geojson';
+          var isGeoJson = exportGeoJson;
           if (isGeoJson) {
             downloadText(
               buildViewportGeoJson(rows, { name: name, view: view }),
