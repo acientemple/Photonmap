@@ -122,6 +122,27 @@ check('「导入」排在「导出」下面',
 check('不再有单独的「文件夹」按钮', tools.ok && !tools.labels.includes('文件夹'),
   JSON.stringify(tools.labels));
 
+/* 1b) 导出格式是个小按钮，点一下轮换 —— 原生下拉框有 81px 宽，
+       在这列 38px 的小按钮里比例完全不对 */
+const fmt = await evaluate(`(() => {
+  const doc = document.getElementById('mapframe').contentDocument;
+  const btn = doc && doc.querySelector('.pm-export-format');
+  if (!btn) return { ok: false };
+  const before = btn.textContent;
+  const width = Math.round(btn.getBoundingClientRect().width);
+  btn.click();
+  const after = btn.textContent;
+  btn.click();
+  return { ok: true, tag: btn.tagName, width: width, before: before, after: after,
+           back: btn.textContent };
+})()`);
+check('导出格式不是原生下拉框', fmt.ok && fmt.tag === 'BUTTON', JSON.stringify(fmt));
+check('导出格式按钮点一下能轮换格式',
+  fmt.ok && fmt.before === 'KML' && fmt.after === 'JSON' && fmt.back === 'KML',
+  JSON.stringify(fmt));
+check('导出格式按钮的宽度与同列按钮相称',
+  fmt.ok && fmt.width <= 60, '宽度=' + fmt.width + 'px');
+
 /* 2) 侧栏设置面板里没有导入按钮了 */
 const sidebar = await evaluate(`(() => {
   const settings = document.getElementById('settings');
@@ -207,6 +228,30 @@ check('导入的要素画到地图上了', drawn.count > 0, '标记数=' + drawn
 /* 7) 壳页面应当给过导入成功的提示 */
 const alerts = await evaluate('window.__alerts || []');
 check('导入完成后壳页面提示过结果', alerts.length > 0, JSON.stringify(alerts));
+
+/* 8) 侧栏地点列表的按钮比例：行内小控件不能被撑成整行，
+       展开/收起按钮上要带文件夹名 */
+const sidebarSizes = await evaluate(`(() => {
+  const settings = document.getElementById('settings');
+  settings.hidden = false;
+  const acts = [];
+  settings.querySelectorAll('.place-act, .place-folder-act').forEach(function (el) {
+    acts.push(Math.round(el.getBoundingClientRect().width));
+  });
+  const toggles = [];
+  settings.querySelectorAll('.place-toggle').forEach(function (el) {
+    toggles.push({ w: Math.round(el.getBoundingClientRect().width),
+                   text: (el.textContent || '').trim() });
+  });
+  return { acts: acts, toggles: toggles };
+})()`);
+check('地点列表的行内小控件没有被撑成整行',
+  sidebarSizes.acts.length > 0 && sidebarSizes.acts.every((w) => w <= 64),
+  JSON.stringify(sidebarSizes.acts));
+check('展开/收起按钮上带文件夹名',
+  sidebarSizes.toggles.length > 0 &&
+  sidebarSizes.toggles.every((t) => t.text.length > 1),
+  JSON.stringify(sidebarSizes.toggles));
 
 /* 收尾：关掉测试标签页，别留一堆空窗口 */
 await send('Target.closeTarget', { targetId: created.targetId });

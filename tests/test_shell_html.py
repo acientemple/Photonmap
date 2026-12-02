@@ -38,9 +38,35 @@ def test_shell_html_inline_script_parses(tmp_path):
 def test_shell_html_keeps_folder_collapse_and_delete():
     """目录树的两个新能力不能被后来的改动悄悄弄没了。"""
     html = TEMPLATE.read_text(encoding="utf-8")
-    assert "place-caret" in html, "文件夹缺少收起/展开的按钮"
+    assert "place-toggle" in html, "文件夹缺少收起/展开的按钮"
     assert "remove-folder" in html, "文件夹缺少删除入口"
     assert "group.display" in html, "目录树没有照显示路径还原层级"
+
+
+def test_shell_html_folder_toggle_shows_the_folder_name():
+    """展开/收起按钮上要带文件夹名。
+
+    早先是一个只放箭头的窄按钮、文件夹名另占一块，
+    两者并排既占地方又对不齐，不如合成一个控件。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    assert "place-toggle-name" in html, "展开/收起按钮上没有文件夹名"
+    assert "label.textContent = dir.name" in html, "按钮里没有写入文件夹名"
+    # 名字得跟着按钮一起截断，不能把整行撑开
+    assert "place-toggle-name" in html and "text-overflow: ellipsis" in html
+
+
+def test_settings_panel_wide_button_rule_does_not_hit_inline_controls():
+    """设置面板那条「占满一行」的规则不能压到行内小控件上。
+
+    `#settings button` 是 ID 级权重，会盖掉 .place-act / .place-toggle 的类规则，
+    把展开、删除、移除这些小控件撑成整行蓝条 —— 实测过 253px、229px。
+    只认面板的直接子按钮即可。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    assert "#settings > button" in html, "面板的整行按钮规则没有限定范围"
+    assert re.search(r"#settings\s+button\s*\{", html) is None, \
+        "仍有无差别的 `#settings button` 规则，会压掉行内小控件的样式"
 
 
 def test_shell_html_shows_file_name_not_embedded_place_name():

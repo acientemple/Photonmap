@@ -1201,9 +1201,12 @@ test('mount: 只有 serve 模式显示导出按钮，点击可生成文件', asy
     assert.ok(blobs[0].includes('<Placemark>'));
     assert.ok(messages.some((m) => m.includes('KML')));
 
-    /* 切到 GeoJSON 再导一次 */
-    const format = tools.children.find((c) => c.className === 'pm-export-format');
-    format.value = 'geojson';
+    /* 切到 GeoJSON 再导一次：格式是个小按钮，点一下轮换 */
+    const format = tools.children.find((c) => String(c.className).indexOf('pm-export-format') >= 0);
+    assert.ok(format, '导出格式控件不见了');
+    assert.equal(format.textContent, 'KML');
+    format.click();
+    assert.equal(format.textContent, 'JSON');
     exportButton.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(JSON.parse(blobs[1]).features.length, 1);
@@ -1238,6 +1241,38 @@ test('mount: persist 模式的导入入口在地图上，排在「导出」下�
       '导入按钮要排在导出按钮下面');
     assert.ok(!labels.includes('定位'), '地图上不该再有「定位」按钮');
     assert.ok(!labels.includes('清空'), '地图上不该再有「清空」按钮');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 导出格式是小按钮，不是原生下拉框', () => {
+  /* 原生 select 带上「GeoJSON」字样实测有 81px 宽，
+     而同一列的按钮只有 38px —— 比例完全不对，所以换成了同尺寸的小按钮。 */
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const container = new El('div');
+    Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      live: true,
+      getPhotos: () => []
+    });
+    const tools = container.querySelector('.pm-map-tools');
+    const format = tools.children.find((c) => String(c.className).indexOf('pm-export-format') >= 0);
+    assert.ok(format, '工具列里没有导出格式控件');
+    assert.equal(String(format.tagName).toUpperCase(), 'BUTTON', '导出格式不该是原生下拉框');
+    assert.ok(String(format.className).indexOf('pm-tool') >= 0,
+      '导出格式要跟同列按钮共用同一套样式');
+    assert.equal(format.textContent, 'KML');
+    /* 点一下换一个，再点回来 */
+    format.click();
+    assert.equal(format.textContent, 'JSON');
+    format.click();
+    assert.equal(format.textContent, 'KML');
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;
