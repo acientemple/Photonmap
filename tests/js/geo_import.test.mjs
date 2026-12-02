@@ -1171,3 +1171,105 @@ test('mount: 只有 serve 模式显示导出按钮，点击可生成文件', asy
     globalThis.URL = savedURL;
   }
 });
+
+/* ---------------- 持久化模式下的导入入口与注册表恢复 ---------------- */
+
+test('mount: persist 模式不在地图上给导入入口（统一走左侧栏）', () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const container = new El('div');
+    Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      live: true,
+      persist: true,
+      getPhotos: () => []
+    });
+    const labels = container.querySelector('.pm-map-tools').children.map((c) => c.textContent);
+    assert.ok(!labels.includes('导入'), '持久化模式不该再有地图内的导入按钮');
+    assert.ok(!labels.includes('文件夹'));
+    assert.ok(labels.includes('定位'));
+    assert.ok(labels.includes('清空'));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 静态导出模式保留临时导入入口', () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const container = new El('div');
+    Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84'
+    });
+    const labels = container.querySelector('.pm-map-tools').children.map((c) => c.textContent);
+    assert.ok(labels.includes('导入'));
+    assert.ok(labels.includes('文件夹'));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('loadEntries: 注册表里的 KMZ 副本能恢复到地图上', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const kml = '<kml><Placemark><Point><coordinates>120.5,30.5</coordinates></Point></Placemark></kml>';
+    const zip = makeZip([{ name: 'doc.kml', data: Buffer.from(kml, 'utf8'), method: 0 }]);
+    const container = new El('div');
+    const geo = Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      fetch: async () => ({ ok: true, arrayBuffer: async () => toArrayBuffer(zip) })
+    });
+    const result = await geo.loadEntries([
+      { path: 'C://work//geofiles//a1b2.kmz', rel: '旅行/a.kmz', folder: '旅行', source: 'import' }
+    ]);
+    assert.equal(result.loaded, 1);
+    assert.deepEqual(result.errors, []);
+    assert.equal(geo.places()[0].rel, '旅行/a.kmz');
+    assert.equal(geo.places()[0].source, 'import');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('loadEntries: 地点带相对路径，侧栏据此还原文件夹层级', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const text = JSON.stringify({
+      type: 'FeatureCollection',
+      photonmap: { place: '西湖区', lat: 30.25, lon: 120.13, zoom: 15, system: 'wgs84' },
+      features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [120.13, 30.25] },
+                   properties: { name: '西湖' } }]
+    });
+    const container = new El('div');
+    const geo = Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      fetch: async () => ({ ok: true, text: async () => text })
+    });
+    await geo.loadEntries([
+      { path: 'C://work//geofiles//a1b2.geojson', rel: '旅行/2024/西湖.geojson',
+        folder: '旅行', source: 'import' }
+    ]);
+    const place = geo.places()[0];
+    assert.equal(place.rel, '旅行/2024/西湖.geojson');
+    assert.equal(place.place, '西湖区');
+    assert.equal(place.zoom, 15);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});

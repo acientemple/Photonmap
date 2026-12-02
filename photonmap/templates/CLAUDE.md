@@ -45,7 +45,7 @@
 - **颜色必须经既有校验**才准进 style；KML 的 `aabbggrr` 转 `#rrggbb`；`styleUrl` 引用文档级 `<Style>` / `<StyleMap>`。
 - **源坐标基准默认 WGS-84**：国内不少工具导出的 KML/GPX 其实是 GCJ-02，工具条上的下拉可以让用户选。
 - **导入的要素不参与照片聚类**，单独一层（Leaflet 的图层控件里有一项「地理文件」）。
-- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、导入/定位/清空、导出）都排在这一列里，按钮本身不绝对定位。
+- **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、定位/清空、导出）都排在这一列里，按钮本身不绝对定位。导入按钮只在静态导出模式出现（`opts.persist` 为假时）。
 - **视野导出**（serve 模式，`geo_import.js`）：工具列「导出」按钮把当前视野内已定位的照片/视频写成 KML / GeoJSON 下载，仅坐标与元数据（不含缩略图/媒体）。
   - 只在 `opts.live` 且模板传入 `getPhotos` 时才显示；四个模板都在 `Geo.mount` 里传 `live: LIVE` 和 `getPhotos: function () { return PHOTOS; }`。
   - **必须用 getter 现取 PHOTOS**：serve 轮询/切底图会整体替换 `PHOTOS`，挂载时缓存引用会导出旧数据。
@@ -57,17 +57,22 @@
 
 ## 导入地理文件与地点侧栏
 
-- 导入支持单文件多选与**整文件夹**（`webkitdirectory`，`webkitRelativePath` 第一段是文件夹名）；工具列按钮「导入」「文件夹」。
-- `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
-- 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在左栏 `#places-list` 按「文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
+- **导入入口在左侧栏，不在地图工具列**：左栏「地理文件」一栏有三个按钮——「导入文件」（多选，系统对话框里 Ctrl / Shift 多选）、「导入文件夹」（`webkitdirectory`，整夹连子目录一起收）、「从磁盘添加」（服务端浏览对话框，只登记不复制）。
+- 浏览器**不提供文件的绝对路径**（`file.path` 已被移除），所以导入的内容必须送到服务端落成副本才谈得上持久化与删除；这也是导入内容以前「刷新即失、删不掉」的根因。
+- `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / rel / path / source / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
+- 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在左栏 `#places-list` 按「文件夹 → 子文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
 - 点地点名 → `gotoPoint(lat, lon, zoom)` → `photonmap:goto` 给 iframe → 地图 `setView` 到该点并恢复导出时的缩放；无 zoom 时用默认 16。
 
 ### 地理文件管理（持久化）
 
-- 服务端 `geofiles.py` 的 `GeoFileRegistry` 把「文件路径 + 分组名」写到工作目录的 `geofiles.json`；**只存路径，不复制/不修改/不删除原文件**。
-- API：`GET /api/geofiles`（列表与分组）、`POST /api/geofiles`（`add`/`remove`/`move`，需 session）、`GET /api/geofiles/content?path=`（只放行注册过的路径，防任意文件读取）。`/api/browse?files=true` 额外返回地理文件。
-- `add` 接受文件或文件夹：文件夹收其中全部地理文件并以文件夹名分组。
-- 页面启动时 shell 拉注册表并发 `photonmap:load-geofiles` 给 iframe；三个 serve 模板（leaflet / amap_maps / baidu_maps）调用 `geo.clear()` + `geo.loadEntries()` 恢复地图，`loadEntries` 走 `/api/geofiles/content` 取文件内容。
-- 侧栏地点行的「移动」= 跨文件夹归类（改 `folder`），「移除」= 从注册表删除条目；两者都不碰磁盘文件。原文件被移走时条目仍保留、地图画不出，由用户决定移除。
-- 临时从 iframe 文件选择器导入的条目没有 `path`，仍显示但不带管理按钮、重启后不保留。
+- 服务端 `geofiles.py` 的 `GeoFileRegistry` 把条目写到工作目录的 `geofiles.json`。条目字段：`path`（磁盘路径）、`folder`（分组）、`rel`（导入时的相对路径，侧栏据此还原目录树）、`source`（`import` = 服务端副本 / `disk` = 用户磁盘上的原文件）。
+- 两种来源：**导入副本**（`store()` 按内容哈希存 `<workdir>/geofiles/`，移除时连副本一起删，**磁盘原文件一概不动**）与**磁盘登记**（`add()` 只记路径，不复制/不修改/不删除原文件）。
+- API：`GET /api/geofiles`（列表与分组）、`POST /api/geofiles`（`add`/`remove`/`move`，需 session）、`POST /api/geofiles/upload`（浏览器导入的内容，base64）、`GET /api/geofiles/content?path=`（只放行注册过的路径，防任意文件读取）。`/api/browse` 带 `files=true` 时额外返回地理文件。
+- `add` 接受文件或文件夹：文件夹**递归**收其中全部地理文件，`rel` 记相对路径。
+- `move` 改归类的同时重写 `rel` 的顶层段，让目录树和归类始终一致。
+- 页面启动时 shell 拉注册表并发 `photonmap:load-geofiles` 给 iframe；三个 serve 模板（leaflet / amap_maps / baidu_maps）调用 `geo.clear()` + `geo.loadEntries()` 恢复地图，`loadEntries` 走 `/api/geofiles/content` 取文件内容（**并发取，再按注册表顺序画**，逐个等的话几十个文件会像卡住）。KMZ 走二进制解 zip，不能按文本解析。
+- **副本的磁盘名是内容哈希，给人看的文件名必须取 `rel` 末段**（`displayName()`）。
+- 侧栏文件行带**归类下拉**与**移除**按钮。归类下拉要把当前分组补进选项：别处刚导入的分组此时还不在 `GEO_FOLDERS` 里，少了这一项浏览器会把选中值清空，看着像变成了「未分组」。
+- **静态导出模式没有服务端**，`mount()` 的 `opts.persist` 为假时才保留地图内的临时导入按钮（`persist: true` 由三个 serve 模板传入）。
+- **改了 `templates/` 后要重启 serve 才生效**：`install_static_files()` 在启动时把资源复制到工作目录，运行中的服务不会自动同步。
 - **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一个常量，加新前端资源时只改这一处。

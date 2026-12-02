@@ -1,8 +1,15 @@
 """地理文件管理：记住用户导入过的 KML / GeoJSON 等文件及其分组。
 
-只存路径与分组名，不复制、不修改、不删除原文件。配置写在当前工作目录
-的 ``geofiles.json``，服务重启后自动重新加载——用户不主动移除就一直在
-地图上显示。
+配置写在当前工作目录的 ``geofiles.json``，服务重启后自动重新加载——用户
+不主动移除就一直在地图上显示。
+
+两类来源：
+
+- **导入副本**：浏览器出于隐私不给出文件的绝对路径，导入的内容必须送到
+  服务端落成副本（``<workdir>/geofiles/``）才谈得上持久化、删除与归类。
+  移除这类条目时只删副本，用户磁盘上的原文件一概不动。
+- **磁盘登记**：用户指定磁盘上的已有文件，服务端只记路径，不复制、不修改、
+  不删除原文件。
 
 路径安全：只接受绝对路径；读取内容时只认注册过的路径，避免被当成任意
 文件读取的入口。
@@ -10,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -44,9 +52,10 @@ class GeoFileRegistry:
         return [dict(item) for item in self.entries]
 
     def add(self, paths: list[str], folder: str = "") -> int:
-        """加入文件或整个文件夹（只收其中的地理文件）；返回新增条数。
+        """登记磁盘上的文件或整个文件夹；返回新增条数。
 
         文件夹按自身名字作为分组；显式给了 folder 时用它覆盖。
+        只记路径，不复制、不修改、不删除原文件。
         """
         added = 0
         for raw in paths or []:
@@ -61,53 +70,106 @@ class GeoFileRegistry:
                 continue
             if candidate.is_dir():
                 target_folder = folder or candidate.name
-                try:
-                    with os.scandir(candidate) as entries:
-                        children = [entry.path for entry in entries
-                                    if is_geo_file(Path(entry.path))]
-                except OSError as exc:
-                    log.warning("扫描地理文件夹 %s 失败：%s", candidate, exc)
-                    continue
-                added += self.add(children, target_folder)
+                added += self._add_dir(candidate, target_folder)
                 continue
             path = self._validate(raw)
             if path is None:
                 continue
-            key = str(path)
-            existing = next((item for item in self.entries if item["path"] == key), None)
-            if existing is not None:
-                existing["folder"] = folder
-                continue
-            self.entries.append({"path": key, "folder": folder})
-            added += 1
+            added += self._register(path, folder, path.name, "disk")
         if added:
             self._save()
         return added
 
+    def store(self, rel: str, data: bytes, folder: str = "") -> str | None:
+        """把导入的文件内容存成副本并登记，返回副本路径。
+
+        浏览器不给出文件的绝对路径，所以导入的内容必须落到服务端才算数。
+        副本按内容哈希命名放在 ``<workdir>/geofiles/`` 下；rel 保留用户选中
+        时的相对路径，侧栏据此还原文件夹层级。内容相同的两份文件共用一个
+        副本，不会重复占地方。
+        """
+        if not data:
+            return None
+        rel_path = str(rel or "").replace("\\", "/").strip("/")
+        name = Path(rel_path).name
+        suffix = Path(name).suffix.lower()
+        if suffix not in ALLOWED_SUFFIXES:
+            return None
+        digest = hashlib.sha1(data).hexdigest()[:16]
+        target_dir = self.path.parent / "geofiles"
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / (digest + suffix)
+            if not target.exists():
+                fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=".geo-", suffix=".part")
+                tmp = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data)
+                    replace_with_retry(tmp, target)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+        except OSError as exc:
+            log.warning("保存导入的地理文件失败：%s", exc)
+            return None
+        key = str(target)
+        existing = next((item for item in self.entries if item["path"] == key), None)
+        entry = {"path": key, "folder": folder or "", "rel": rel_path or name,
+                 "source": "import"}
+        if existing is not None:
+            existing.update(entry)
+        else:
+            self.entries.append(entry)
+        self._save()
+        return key
+
     def remove(self, path: str) -> bool:
-        """仅从列表移除，绝不碰磁盘上的文件。"""
+        """从列表移除。
+
+        导入副本会连副本一起删掉（那是我们自己造的），用户磁盘上的原文件
+        一概不动。
+        """
         try:
             key = str(Path(path).resolve())
         except (OSError, TypeError, ValueError):
             return False
-        before = len(self.entries)
+        gone = [item for item in self.entries if item["path"] == key]
+        if not gone:
+            return False
         self.entries = [item for item in self.entries if item["path"] != key]
-        if len(self.entries) != before:
-            self._save()
-            return True
-        return False
+        self._save()
+        for item in gone:
+            if item.get("source") != "import":
+                continue
+            try:
+                Path(item["path"]).unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("删除导入副本 %s 失败：%s", item["path"], exc)
+        return True
 
     def move(self, path: str, folder: str) -> bool:
-        """跨文件夹归类：只改分组名，不动文件。"""
+        """跨分组移动：只改归类，不动磁盘上的文件。
+
+        分组名同时写进条目的 rel 顶层段，这样侧栏的目录树和归类始终一致：
+        归到「归档」下的文件，在树里也出现在「归档」下面。
+        """
         try:
             key = str(Path(path).resolve())
         except (OSError, TypeError, ValueError):
             return False
         for item in self.entries:
-            if item["path"] == key:
-                item["folder"] = folder
-                self._save()
-                return True
+            if item["path"] != key:
+                continue
+            item["folder"] = folder
+            rel = item.get("rel") or Path(item["path"]).name
+            if "/" in rel:
+                rest = rel.split("/", 1)[1]
+                item["rel"] = f"{folder}/{rest}" if folder else rest
+            else:
+                item["rel"] = f"{folder}/{rel}" if folder else rel
+            self._save()
+            return True
         return False
 
     def content_path(self, path: str) -> Path | None:
@@ -135,6 +197,43 @@ class GeoFileRegistry:
         return seen
 
     # -- 内部 -------------------------------------------------------------
+
+    def _register(self, path: Path, folder: str, rel: str, source: str) -> int:
+        """登记一条；已存在就更新分组，返回真正新增的条数。"""
+        key = str(path)
+        existing = next((item for item in self.entries if item["path"] == key), None)
+        if existing is not None:
+            existing["folder"] = folder
+            existing["rel"] = rel
+            existing["source"] = source
+            return 0
+        self.entries.append({"path": key, "folder": folder, "rel": rel, "source": source})
+        return 1
+
+    def _add_dir(self, root: Path, folder: str, prefix: str = "") -> int:
+        """递归登记目录下的地理文件；rel 记相对路径，侧栏据此显示目录树。"""
+        added = 0
+        try:
+            with os.scandir(root) as scan:
+                items = []
+                for entry in scan:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    items.append((Path(entry.path), is_dir))
+        except OSError as exc:
+            log.warning("扫描地理文件夹 %s 失败：%s", root, exc)
+            return 0
+        for path, is_dir in sorted(items, key=lambda pair: str(pair[0]).lower()):
+            rel = f"{prefix}{path.name}"
+            if is_dir:
+                added += self._add_dir(path, folder, rel + "/")
+                continue
+            if not is_geo_file(path):
+                continue
+            added += self._register(path, folder, rel, "disk")
+        return added
 
     @staticmethod
     def _validate(raw: str) -> Path | None:
@@ -168,13 +267,34 @@ class GeoFileRegistry:
             raw = item.get("path")
             if not isinstance(raw, str) or not raw:
                 continue
+            rel = str(item.get("rel") or "") or Path(raw).name
+            folder = str(item.get("folder") or "")
+            source = str(item.get("source") or "")
+            if not source:
+                # 老配置没有 source 字段：副本都在工作目录的 geofiles/ 下，
+                # 在里面的算导入副本，其余是磁盘上登记的原文件
+                source = "import" if self._is_copy(raw) else "disk"
             path = self._validate(raw)
             if path is None:
                 # 原文件被移走/删了：条目留在列表里，但地图上画不出来，
                 # 侧栏会标成「文件不在」，让用户自己决定移除
-                self.entries.append({"path": raw, "folder": str(item.get("folder") or "")})
+                self.entries.append({"path": raw, "folder": folder,
+                                     "rel": rel, "source": source})
                 continue
-            self.entries.append({"path": str(path), "folder": str(item.get("folder") or "")})
+            self.entries.append({"path": str(path), "folder": folder,
+                                 "rel": rel, "source": source})
+
+    def _is_copy(self, path: str) -> bool:
+        """路径是否落在本注册表管理的副本目录里。"""
+        try:
+            target = Path(path).resolve()
+            copies = (self.path.parent / "geofiles").resolve()
+        except (OSError, ValueError):
+            return False
+        try:
+            return target.is_relative_to(copies)
+        except (OSError, ValueError):
+            return False
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

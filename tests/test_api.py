@@ -470,3 +470,81 @@ def test_bye_requires_session(photo_dir, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_geofiles_upload_stores_copy_and_keeps_relative_path(photo_dir, tmp_path):
+    """浏览器导入的文件落到服务端副本：重启后仍在地图上，且保留相对路径。"""
+    work = tmp_path / "work"
+    server = build_server(photo_dir, TILES, workdir=work, port=0)
+    payload = base64.b64encode(
+        '{"type":"FeatureCollection","features":[]}'.encode("utf-8")
+    ).decode("ascii")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/geofiles/upload", {
+            "session": server.session,
+            "files": [{
+                "name": "西湖.geojson",
+                "rel": "旅行/2024/西湖.geojson",
+                "folder": "旅行",
+                "data": payload,
+            }],
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["added"] == 1
+        assert data["skipped"] == []
+        entry = data["entries"][0]
+        assert entry["rel"] == "旅行/2024/西湖.geojson"
+        assert entry["folder"] == "旅行"
+        assert entry["source"] == "import"
+        assert Path(entry["path"]).exists()
+
+        with urllib.request.urlopen(
+            base + "/api/geofiles/content?path=" + urllib.parse.quote(entry["path"])
+        ) as res:
+            assert json.loads(res.read().decode("utf-8"))["type"] == "FeatureCollection"
+
+        # 换一个 server 实例（相当于重启），注册表与副本都还在
+        server.shutdown()
+        server.server_close()
+        again = build_server(photo_dir, TILES, workdir=work, port=0)
+        entries = again.geofiles.list()
+        assert len(entries) == 1
+        assert entries[0]["rel"] == "旅行/2024/西湖.geojson"
+        assert Path(entries[0]["path"]).exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geofiles_upload_skips_unsupported_and_keeps_session_guard(photo_dir, tmp_path):
+    """不支持的文件类型要如实报跳过；没有 session 一律拒。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        payload = base64.b64encode(b"x").decode("ascii")
+        with _post_json(base, "/api/geofiles/upload", {
+            "session": server.session,
+            "files": [{"name": "notes.txt", "rel": "notes.txt", "data": payload}],
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["added"] == 0
+        assert data["skipped"] == ["notes.txt"]
+
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    base + "/api/geofiles/upload",
+                    data=json.dumps({"files": []}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+            )
+        assert excinfo.value.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()

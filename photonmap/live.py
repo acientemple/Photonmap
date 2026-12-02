@@ -248,6 +248,12 @@ def _video_mime(path: Path) -> str | None:
 # 转码/解压缓存的总大小上限；超了按修改时间删旧的（刚生成的 keep 不动）
 TRANSCODE_CACHE_BYTES = 2 * 1024**3
 
+# 导入地理文件的上传限制：单次请求体 64MB、单文件 32MB、单次最多 500 个。
+# 地理文件都是 KML/GeoJSON 这类文本，base64 后膨胀三分之一，这个量级足够。
+MAX_GEO_UPLOAD_BYTES = 64 * 1024**2
+MAX_GEO_FILE_BYTES = 32 * 1024**2
+MAX_GEO_UPLOAD_FILES = 500
+
 
 def _prune_cache(directory: Path, max_bytes: int, keep: Path | None = None) -> None:
     """缓存目录超过上限时，从最旧的开始删，避免无限增长。"""
@@ -551,6 +557,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._handle_browse()
             elif path == "/api/geofiles":
                 self._handle_geofiles()
+            elif path == "/api/geofiles/upload":
+                self._handle_geofiles_upload()
             else:
                 self.send_error(404, "Not Found")
         except BrokenPipeError:
@@ -647,6 +655,55 @@ class LiveHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": registry.move(path, folder), "entries": registry.list()})
             return
         self.send_error(400, "Bad Request")
+
+    def _handle_geofiles_upload(self) -> None:
+        """接收浏览器导入的地理文件内容，存成副本并登记。
+
+        浏览器出于隐私不给出文件的绝对路径，导入的内容只能走这条路才谈得上
+        持久化：内容送到服务端落成副本，条目进注册表，重启后自动恢复。
+        """
+        payload = self._read_json(max_bytes=MAX_GEO_UPLOAD_BYTES)
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+        files = payload.get("files")
+        if not isinstance(files, list):
+            self.send_error(400, "Bad Request")
+            return
+        registry = self.server.geofiles
+        added = 0
+        skipped: list[str] = []
+        for item in files[:MAX_GEO_UPLOAD_FILES]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            rel = str(item.get("rel") or name).strip()
+            folder = str(item.get("folder") or "")
+            raw = item.get("data")
+            if not isinstance(raw, str) or not raw:
+                skipped.append(name or "文件")
+                continue
+            try:
+                data = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError):
+                skipped.append(name or "文件")
+                continue
+            if len(data) > MAX_GEO_FILE_BYTES:
+                skipped.append(name or "文件")
+                continue
+            if registry.store(rel, data, folder):
+                added += 1
+            else:
+                skipped.append(name or "文件")
+        self._send_json({
+            "ok": True,
+            "added": added,
+            "skipped": skipped,
+            "entries": registry.list(),
+            "folders": registry.folders(),
+        })
 
     def _send_geofile_content(self, parsed) -> None:
         """读注册过的地理文件内容，供页面恢复地图时导入。"""

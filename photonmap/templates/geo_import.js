@@ -1359,32 +1359,40 @@
     });
     tools.appendChild(source);
 
-    var fileInput = document.createElement('input');
-    fileInput.type = 'file';
-    fileInput.accept = '.kml,.kmz,.gpx,.geojson';
-    fileInput.multiple = true;
-    fileInput.hidden = true;
-    fileInput.addEventListener('change', function () {
-      var files = fileInput.files;
-      if (files && files.length) addFiles(files, null);
-      /* 清空：否则连续选同一个文件不会再触发 change */
-      fileInput.value = '';
-    });
-    container.appendChild(fileInput);
+    /* 导入入口分两种：
+       - 持久化模式（serve）：由左侧栏统一导入并存进服务端注册表，重启后仍在，
+         地图上不再重复给入口，免得两处行为不一致。
+       - 静态导出的 HTML：没有服务端可用，只能在这里临时导入，仅本次有效。 */
+    var fileInput = null;
+    var folderInput = null;
+    if (!opts.persist) {
+      fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = '.kml,.kmz,.gpx,.geojson,.json';
+      fileInput.multiple = true;
+      fileInput.hidden = true;
+      fileInput.addEventListener('change', function () {
+        var files = fileInput.files;
+        if (files && files.length) addFiles(files, null);
+        /* 清空：否则连续选同一个文件不会再触发 change */
+        fileInput.value = '';
+      });
+      container.appendChild(fileInput);
 
-    /* 文件夹导入：webkitRelativePath 的第一段就是用户选中的文件夹名，
-       侧栏据此分组显示「文件夹 → 各文件」。 */
-    var folderInput = document.createElement('input');
-    folderInput.type = 'file';
-    folderInput.multiple = true;
-    folderInput.hidden = true;
-    if ('webkitdirectory' in folderInput) folderInput.setAttribute('webkitdirectory', '');
-    folderInput.addEventListener('change', function () {
-      var files = folderInput.files;
-      if (files && files.length) addFiles(files, true);
-      folderInput.value = '';
-    });
-    container.appendChild(folderInput);
+      /* 文件夹导入：webkitRelativePath 的第一段就是用户选中的文件夹名，
+         侧栏据此分组显示「文件夹 → 各文件」。 */
+      folderInput = document.createElement('input');
+      folderInput.type = 'file';
+      folderInput.multiple = true;
+      folderInput.hidden = true;
+      if ('webkitdirectory' in folderInput) folderInput.setAttribute('webkitdirectory', '');
+      folderInput.addEventListener('change', function () {
+        var files = folderInput.files;
+        if (files && files.length) addFiles(files, true);
+        folderInput.value = '';
+      });
+      container.appendChild(folderInput);
+    }
 
     var fitButton = makeButton('定位', '视野回到导入的内容', function () { layer.fit(); });
     var clearButton = makeButton('清空', '清掉导入的地理内容', function () {
@@ -1392,11 +1400,14 @@
       hideInfo();
       updateButtons();
     });
-    makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON', function () { fileInput.click(); });
-    var folderButton = makeButton('文件夹', '整个文件夹导入（KML / KMZ / GPX / GeoJSON）', function () {
-      if ('webkitdirectory' in folderInput) folderInput.click();
-      else report('当前浏览器不支持文件夹导入，请用「导入」多选文件');
-    });
+    if (!opts.persist) {
+      makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON（仅本次有效）',
+                 function () { fileInput.click(); });
+      makeButton('文件夹', '整个文件夹导入（仅本次有效）', function () {
+        if ('webkitdirectory' in folderInput) folderInput.click();
+        else report('当前浏览器不支持文件夹导入，请用「导入」多选文件');
+      });
+    }
 
     /* 导出当前视野：getPhotos 由模板注入（serve 模式 PHOTOS 会被整体替换，
        必须在点击时现取，不能挂载时缓存数组）。只在 serve 模式显示按钮。 */
@@ -1529,14 +1540,19 @@
       }
     }
 
-    function addPlace(meta, file, folder) {
+    function addPlace(meta, file, folder, rel) {
       var fileName = file.name || '文件';
       var zoom = meta && isFinite(meta.zoom) ? meta.zoom : null;
       places.push({
         place: (meta && meta.place) || fileName,
         file: fileName,
         folder: folder || '',
+        /* 完整相对路径：侧栏据此还原文件夹层级（导入文件夹时是「旅行/2024/西湖.kml」） */
+        rel: rel || file.rel || '',
         path: file.path || '',
+        /* import = 服务端存的副本；disk = 用户磁盘上的原文件。
+           移除时的提示不一样，所以要带上。 */
+        source: file.source || '',
         lat: meta ? meta.lat : null,
         lon: meta ? meta.lon : null,
         zoom: zoom,
@@ -1569,7 +1585,7 @@
               };
             }
           }
-          addPlace(meta, file, folderOf(file, asFolder));
+          addPlace(meta, file, folderOf(file, asFolder), file.webkitRelativePath || '');
         } catch (err) {
           errors.push((file.name || '文件') + '：' +
                       (err && err.message ? err.message : String(err)));
@@ -1578,9 +1594,22 @@
       updateButtons();
       emitPlaces();
       var summary = '已导入 ' + added + ' 个要素';
-      if (errors.length) summary += '（' + errors[0] + '）';
+      if (errors.length) {
+        /* 文件夹里混着非地理文件是常事，如实报跳过几个，别只丢一条错误让人以为全失败 */
+        summary += '，跳过 ' + errors.length + ' 个文件（' + errors[0] + '）';
+      }
       report(summary);
       return { added: added, errors: errors, places: places.slice() };
+    }
+
+    /* 条目显示名：副本的磁盘名是内容哈希，给人看的必须是导入时的原文件名 */
+    function displayName(entry) {
+      var rel = String((entry && entry.rel) || '');
+      if (rel) {
+        var parts = rel.split('/');
+        if (parts[parts.length - 1]) return parts[parts.length - 1];
+      }
+      return String((entry && entry.path) || '文件').split(/[\\/]/).pop() || '文件';
     }
 
     /* 从服务端注册表恢复：逐条取文件内容，沿用导入流程画到地图上。
@@ -1590,24 +1619,54 @@
       if (!doFetch) return { loaded: 0, errors: ['当前环境无法读取文件'] };
       var list = Array.isArray(entries) ? entries : [];
       var loaded = 0;
+      /* 先并发把内容取回来，再按注册表顺序画：几十个文件逐个等太久，
+         用户看着像卡住了 */
+      var fetched = await Promise.all(list.map(function (entry) {
+        if (!entry || !entry.path) return null;
+        var url = '/api/geofiles/content?path=' + encodeURIComponent(entry.path);
+        return doFetch(url, { cache: 'no-store' })
+          .then(function (res) {
+            if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 0));
+            return res;
+          })
+          .then(function (res) {
+            var name = displayName(entry);
+            if (name.toLowerCase().slice(-4) === '.kmz') {
+              /* KMZ 是 zip：得按二进制解开，parse() 只认扩展名，认不出 .kmz */
+              return res.arrayBuffer().then(function (buffer) {
+                return readKmz(buffer).then(function (kmz) {
+                  return { entry: entry, text: kmz.text, name: 'doc.kml' };
+                });
+              });
+            }
+            return res.text().then(function (text) {
+              return { entry: entry, text: text, name: name };
+            });
+          })
+          .catch(function (err) {
+            return {
+              entry: entry,
+              error: (err && err.message) ? err.message : String(err)
+            };
+          });
+      }));
+
       var errors = [];
-      for (var i = 0; i < list.length; i++) {
-        var entry = list[i];
-        if (!entry || !entry.path) continue;
+      fetched.forEach(function (item) {
+        if (!item) return;
+        var entry = item.entry;
+        if (item.error) {
+          errors.push(nameOf(entry) + '：' + item.error);
+          return;
+        }
         try {
-          var url = '/api/geofiles/content?path=' + encodeURIComponent(entry.path);
-          var res = await doFetch(url, { cache: 'no-store' });
-          if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 0));
-          var text = await res.text();
-          var name = entry.path.split(/[\\/]/).pop() || '文件';
-          var parsed = parse(text, name);
-          var features = parsed.features || [];
+          var features = parse(item.text, item.name).features || [];
           for (var j = 0; j < features.length; j++) {
             features[j].sourceSystem = source.value;
           }
           var count = layer.addFeatures(features);
           loaded += count;
-          var meta = readViewMeta(text, name);
+          var meta = readViewMeta(item.text, item.name);
           if (!meta && count) {
             /* 外来文件没有视角元数据：用这一份要素自己的范围兜底 */
             var box = { minLat: Infinity, minLon: Infinity, maxLat: -Infinity, maxLon: -Infinity };
@@ -1628,11 +1687,13 @@
               };
             }
           }
-          addPlace(meta, { name: name, path: entry.path }, entry.folder || '');
+          addPlace(meta, { name: item.name, path: entry.path, source: entry.source || '' },
+                   entry.folder || '', entry.rel || '');
         } catch (err) {
-          errors.push(nameOf(entry) + '：' + (err && err.message ? err.message : String(err)));
+          errors.push(nameOf(entry) + '：' +
+                      (err && err.message ? err.message : String(err)));
         }
-      }
+      });
       updateButtons();
       emitPlaces();
       return { loaded: loaded, errors: errors };
