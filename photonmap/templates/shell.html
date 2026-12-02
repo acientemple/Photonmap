@@ -9,11 +9,21 @@
 <style>
   html, body { height: 100%; margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
                background: #101418; color: #e8eaed; }
-  :root { --side-w: 300px; }
+  :root { --side-w: 300px; --split-w: 8px; }
 
   #side { position: absolute; left: 0; top: 0; bottom: 0; width: var(--side-w); overflow-y: auto;
           background: #101418; border-right: 1px solid #262b31; }
-  #side h1 { font-size: 15px; padding: 14px 16px 8px; margin: 0; font-weight: 600; }
+
+  /* 侧栏头部：标题 + 靠边按钮 */
+  .side-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 6px; }
+  .side-head h1 { flex: 1; min-width: 0; font-size: 15px; margin: 0; font-weight: 600;
+                   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 靠边按钮：单击就把侧栏整个贴到左沿收起，不用去够那条几像素的缝 */
+  #side-dock { flex: none; padding: 4px 10px; font-size: 12px; font-family: inherit;
+               background: #1d242b; color: #c3c9d0; border: 1px solid #2f3740;
+               border-radius: 4px; cursor: pointer; }
+  #side-dock:hover { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
+
   .tabs { display: flex; gap: 4px; padding: 0 12px 10px; }
   .tabs button { flex: 1; padding: 6px 4px; font-size: 12px; font-family: inherit;
                  background: #1d242b; color: #c3c9d0; border: 1px solid #2f3740;
@@ -29,20 +39,36 @@
   .section { font-size: 12px; color: #9aa0a6; padding: 10px 16px 6px;
              border-top: 1px solid #262b31; }
   /* iframe 是替换元素：宽度要自己算，给了 width:auto 就会退回 300px 的固有尺寸 */
-  #mapframe { position: absolute; top: 0; left: calc(var(--side-w) + 6px);
-              width: calc(100% - var(--side-w) - 6px); height: 100%;
+  #mapframe { position: absolute; top: 0; left: calc(var(--side-w) + var(--split-w));
+              width: calc(100% - var(--side-w) - var(--split-w)); height: 100%;
               border: 0; background: #1a1f24; }
 
-  /* 拖动分隔条：调整侧栏宽度 */
-  #splitter { position: absolute; top: 0; bottom: 0; left: var(--side-w); width: 6px;
+  /* 拖动分隔条：调整侧栏宽度。往左沿拖会自动吸边收起。 */
+  #splitter { position: absolute; top: 0; bottom: 0; left: var(--side-w); width: var(--split-w);
               cursor: col-resize; z-index: 20; background: transparent; }
-  #splitter:hover, #splitter.dragging { background: #6ea8fe; }
+  #splitter::after { content: ''; position: absolute; left: 50%; top: 50%;
+                     width: 2px; height: 36px; margin-left: -1px; margin-top: -18px;
+                     border-radius: 1px; background: #3a444f; }
+  #splitter:hover, #splitter.dragging { background: rgba(110, 168, 254, .35); }
+  #splitter:hover::after, #splitter.dragging::after { background: #6ea8fe; }
 
-  /* 单击分隔条把侧栏收起：--side-w 归零，地图铺满；再单击恢复 */
-  body.side-collapsed { --side-w: 0px; }
+  /* 收起后的展开把手：贴左沿的竖条，单击把侧栏拉回来 */
+  #side-restore { position: fixed; left: 0; top: 50%; transform: translateY(-50%); z-index: 30;
+                  display: none; width: 24px; padding: 14px 0; font-size: 14px; font-family: inherit;
+                  background: #1d242b; color: #c3c9d0; border: 1px solid #2f3740; border-left: 0;
+                  border-radius: 0 6px 6px 0; cursor: pointer; }
+  #side-restore:hover { background: #1d4e86; border-color: #6ea8fe; color: #fff; }
+
+  /* 吸边收起：侧栏宽度归零，地图铺满；把手留在左沿等用户拉回来 */
+  body.side-collapsed { --side-w: 0px; --split-w: 0px; }
   body.side-collapsed #side { border-right: 0; overflow: hidden; }
-  body.side-collapsed #splitter { width: 10px; background: #262b31; }
-  body.side-collapsed #splitter:hover { background: #6ea8fe; }
+  body.side-collapsed #splitter { display: none; }
+  body.side-collapsed #side-restore { display: block; }
+
+  /* 拖动分隔条时让地图 iframe 停掉指针事件：
+     指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断。 */
+  body.side-dragging #mapframe { pointer-events: none; }
+  body.side-dragging { user-select: none; cursor: col-resize; }
 
   /* 密钥设置 */
   #settings { padding: 0 12px 12px; }
@@ -57,6 +83,16 @@
   #settings .check { display: flex; align-items: flex-start; gap: 6px; margin: 12px 0;
                      font-size: 12px; color: #c3c9d0; line-height: 1.5; }
   #settings .check input { width: auto; margin-top: 2px; flex: none; }
+
+  /* 设置里的可折叠块（照片文件夹等）：默认收起，要看才点开 */
+  .settings-block { margin: 10px 0 4px; border-top: 1px solid #262b31; }
+  .settings-block > summary { cursor: pointer; user-select: none; list-style: none;
+                              font-size: 12px; color: #9aa0a6; padding: 10px 4px 6px; }
+  .settings-block > summary::-webkit-details-marker { display: none; }
+  .settings-block > summary::before { content: '▸ '; color: #9aa0a6; }
+  .settings-block[open] > summary::before { content: '▾ '; }
+  .settings-block[open] > summary { color: #c3c9d0; }
+  .settings-block > summary:hover { color: #e8eaed; }
 
   /* 已定位照片按文件夹折叠 */
   .photo-folder { margin: 1px 0; }
@@ -95,6 +131,9 @@
                              border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
   #geo-import-head button:hover { background: #262e37; }
   #places-list { padding: 0 12px 10px; }
+  /* 地点列表现在在设置面板里：面板自带 12px 内边距，别再叠一层 */
+  #settings #places-list { padding: 0 0 10px; }
+  #settings #geo-import-head { border-top: 1px solid #262b31; }
   .place-folder-row { display: flex; align-items: center; gap: 4px; padding: 6px 4px 3px; }
   .place-caret { flex: none; width: 18px; padding: 0; font-size: 9px; line-height: 1.6;
                  font-family: inherit; color: #9aa0a6; background: transparent;
@@ -374,31 +413,27 @@
 </head>
 <body>
 <div id="side">
-  <h1>照片地图</h1>
+  <div class="side-head">
+    <h1>照片地图</h1>
+    <button type="button" id="side-dock" title="靠边收起侧栏（再点左边缘的把手拉回来）">靠边 ⇤</button>
+  </div>
   <div class="tabs" id="tabs"></div>
   <div class="search-bar">
     <input id="geo-search" type="text" placeholder="搜索地址或地名" />
     <button type="button" id="geo-search-go">搜索</button>
   </div>
   <div id="geo-results"></div>
-  <!-- 导入入口单独一栏，不跟着「地点」藏起来：还没有地点时也得能导入 -->
-  <div class="section" id="geo-import-head">地理文件
-    <button type="button" id="geo-import-files"
-            title="选择地理文件导入，可按住 Ctrl / Shift 多选">导入文件</button>
-    <button type="button" id="geo-import-folder"
-            title="导入整个文件夹及其中的全部文件">导入文件夹</button>
-  </div>
   <input type="file" id="geo-file-input" multiple accept=".kml,.kmz,.gpx,.geojson,.json" hidden />
   <input type="file" id="geo-folder-input" webkitdirectory hidden />
-  <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span></div>
-  <div id="places-list"></div>
   <!-- 删除后的撤销条：手滑点错还能捞回来 -->
   <div id="geo-undo" hidden>
     <span class="undo-text" id="geo-undo-text"></span>
     <button type="button" id="geo-undo-btn">撤销</button>
     <button type="button" id="geo-undo-dismiss" title="关掉这条提示（东西还在回收站里）">✕</button>
   </div>
-  <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前 -->
+  <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前。
+       面板里的条目顺序就是「从上到下」的使用顺序：回收站 → 密钥 → 开关 → 照片文件夹 →
+       地理文件。往左栏加新功能时，一律加在这最后面，不要插到中间。 -->
   <div id="settings" hidden>
     <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span>
       <button type="button" id="trash-purge-all" class="danger" hidden>清空</button>
@@ -420,13 +455,25 @@
       定位后直接写入照片 EXIF（会先备份原图；不勾选则只写旁车 json）
     </label>
 
-    <div class="section">照片文件夹</div>
-    <div id="folder-list"></div>
-    <div class="folder-actions">
-      <button type="button" id="folder-add">添加文件夹</button>
-      <button type="button" id="folder-apply">应用</button>
+    <details class="settings-block" id="folder-block">
+      <summary>照片文件夹</summary>
+      <div id="folder-list"></div>
+      <div class="folder-actions">
+        <button type="button" id="folder-add">添加文件夹</button>
+        <button type="button" id="folder-apply">应用</button>
+      </div>
+      <div class="hint" id="folder-hint">可以添加多个文件夹一起看；应用后页面会重新加载。</div>
+    </details>
+
+    <!-- 地理文件放在设置面板最后：左栏以后新增的功能也都加在这后面 -->
+    <div class="section" id="geo-import-head">地理文件
+      <button type="button" id="geo-import-files"
+              title="选择地理文件导入，可按住 Ctrl / Shift 多选">导入文件</button>
+      <button type="button" id="geo-import-folder"
+              title="导入整个文件夹及其中的全部文件">导入文件夹</button>
     </div>
-    <div class="hint" id="folder-hint">可以添加多个文件夹一起看；应用后页面会重新加载。</div>
+    <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span></div>
+    <div id="places-list"></div>
   </div>
   <div class="section" id="groups-head" hidden><span id="groups-title">按时间分组</span> <span id="groups-count">0</span>
     <button type="button" id="groups-merge" hidden>按地点合并</button>
@@ -517,7 +564,8 @@
   </div>
 </div>
 
-<div id="splitter"></div>
+<div id="splitter" tabindex="0" role="separator" aria-label="拖动调整侧栏宽度"></div>
+<button type="button" id="side-restore" title="把侧栏拉回来">›</button>
 <iframe id="mapframe" title="地图"></iframe>
 
 <div id="locate" hidden>
@@ -686,6 +734,19 @@ function toggleSettings() {
     /* 设置面板排在待确认照片前面：打开时滚到它，别让用户看到的是那堆照片 */
     settingsPanel.scrollIntoView({ block: 'start' });
   }
+}
+
+/* 设置面板里「照片文件夹」那块自己也能折起来：
+   平时用不着切文件夹，把它收起来设置面板短一大截。 */
+const folderBlock = document.getElementById('folder-block');
+if (folderBlock) {
+  const FOLDER_BLOCK_KEY = 'photonmap:folder-block-open';
+  try {
+    folderBlock.open = localStorage.getItem(FOLDER_BLOCK_KEY) === '1';
+  } catch (e) {}
+  folderBlock.addEventListener('toggle', function () {
+    try { localStorage.setItem(FOLDER_BLOCK_KEY, folderBlock.open ? '1' : '0'); } catch (e) {}
+  });
 }
 
 /* 「定位后直接写入 EXIF」开关：仅影响本机浏览器，存 localStorage */
@@ -1341,6 +1402,36 @@ geoInput.addEventListener('keydown', function (event) {
 
 /* ---------------------------------------------------------------- 侧栏 */
 
+/* 已定位照片按文件夹分组。分组默认收起，展开状态记在本地：
+   列表每次轮询都会重画，不记住的话用户刚点开的文件夹又合上了。 */
+const OPEN_FOLDER_KEY = 'photonmap:open-photo-folders';
+let OPEN_FOLDERS = loadOpenFolders();
+
+function loadOpenFolders() {
+  try {
+    const raw = localStorage.getItem(OPEN_FOLDER_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function isOpenFolder(name) {
+  return OPEN_FOLDERS.indexOf(name) >= 0;
+}
+
+function setOpenFolder(name, open) {
+  const index = OPEN_FOLDERS.indexOf(name);
+  if (open && index < 0) OPEN_FOLDERS.push(name);
+  if (!open && index >= 0) OPEN_FOLDERS.splice(index, 1);
+  try {
+    localStorage.setItem(OPEN_FOLDER_KEY, JSON.stringify(OPEN_FOLDERS));
+  } catch (err) {
+    /* 隐私模式下写不了，忽略即可：只是便利功能 */
+  }
+}
+
 function renderLists() {
   const list = document.getElementById('list');
   const pendingList = document.getElementById('pending-list');
@@ -1418,17 +1509,30 @@ function renderLists() {
     details.appendChild(summary);
     const inner = document.createElement('div');
     inner.className = 'photo-folder-items';
-    PhotoMap.renderList(inner, items.map(function (x) { return x.photo; }), function (i) {
-      /* i 是分组内的下标；PHOTOS 的全局下标存在 items 里 */
-      const photo = items[i] && items[i].photo;
-      if (!photo) return;
-      const wgs = PhotoMap.coord.convert(photo.lat, photo.lon, 'wgs84', PHOTO_SYSTEM);
-      gotoPoint(wgs.lat, wgs.lon, 17);
-    }, function (i, photo) {
-      /* 已定位的照片也能随时改位置 */
-      openLocate(photo.key);
-    });
     details.appendChild(inner);
+
+    /* 分组收起时不建里面的照片节点：几千张照片全建出来，
+       侧栏又长又卡，而用户多数时候只想看文件夹名字。 */
+    function fillItems() {
+      if (inner.childElementCount) return;
+      PhotoMap.renderList(inner, items.map(function (x) { return x.photo; }), function (i) {
+        /* i 是分组内的下标；PHOTOS 的全局下标存在 items 里 */
+        const photo = items[i] && items[i].photo;
+        if (!photo) return;
+        const wgs = PhotoMap.coord.convert(photo.lat, photo.lon, 'wgs84', PHOTO_SYSTEM);
+        gotoPoint(wgs.lat, wgs.lon, 17);
+      }, function (i, photo) {
+        /* 已定位的照片也能随时改位置 */
+        openLocate(photo.key);
+      });
+    }
+
+    details.open = isOpenFolder(folder);
+    if (details.open) fillItems();
+    details.addEventListener('toggle', function () {
+      setOpenFolder(folder, details.open);
+      if (details.open) fillItems();
+    });
     listFragment.appendChild(details);
   });
   list.appendChild(listFragment);
@@ -3505,66 +3609,195 @@ document.addEventListener('keydown', function (event) {
 /* ---------------------------------------------------------------- 分隔条 */
 
 const splitter = document.getElementById('splitter');
+const sideDock = document.getElementById('side-dock');
+const sideRestore = document.getElementById('side-restore');
 
-function applySideWidth(width) {
-  /* 只留 40px 给地图：侧栏可以拉得很宽，但不至于把地图完全挤没 */
-  const max = Math.max(220, window.innerWidth - 40);
-  const w = Math.min(Math.max(width, 220), max);
+/* 侧栏宽度的取值范围：
+   - 下限留 120px，够看见文件名就行，不再被 220px 卡着；
+   - 上限给地图留 32px，侧栏可以拉到几乎占满整屏。 */
+const SIDE_MIN = 120;
+const SIDE_DEFAULT = 300;
+/* 拖到这个宽度以内就吸边收起（留一点余量，拖起来不容易误触） */
+const SNAP_COLLAPSE = 64;
+
+let sideCollapsed = false;
+let lastSideWidth = SIDE_DEFAULT;
+/* 当前宽度由 JS 单独记一份，不从 DOM 反读：
+   反读要等浏览器把 CSS 变量回写到元素上，回读不及时就会把
+   拖出来的正确宽度覆盖回旧值，而且每次抬手都强制一次重排。 */
+let currentSideWidth = SIDE_DEFAULT;
+
+function sideMaxWidth() {
+  return Math.max(SIDE_MIN, window.innerWidth - 32);
+}
+
+function setSideWidth(width, remember) {
+  const w = Math.min(Math.max(Math.round(width), SIDE_MIN), sideMaxWidth());
+  currentSideWidth = w;
   document.documentElement.style.setProperty('--side-w', w + 'px');
-  try { localStorage.setItem('photonmap.sideWidth', String(w)); } catch (e) {}
+  if (remember) {
+    lastSideWidth = w;
+    try { localStorage.setItem('photonmap.sideWidth', String(w)); } catch (e) {}
+  }
+  return w;
+}
+
+/* 吸边收起：侧栏宽度归零，地图铺满 */
+function collapseSide() {
+  if (!sideCollapsed) {
+    /* 收起前记住宽度，展开时原样还回来 */
+    if (currentSideWidth > 1) lastSideWidth = currentSideWidth;
+    currentSideWidth = 0;
+  }
+  sideCollapsed = true;
+  document.body.classList.add('side-collapsed');
+}
+
+function expandSide(width) {
+  sideCollapsed = false;
+  document.body.classList.remove('side-collapsed');
+  setSideWidth(width || lastSideWidth || SIDE_DEFAULT, true);
+}
+
+function toggleSidebar() {
+  if (sideCollapsed) expandSide();
+  else collapseSide();
 }
 
 (function restoreSideWidth() {
   let saved = 0;
   try { saved = Number(localStorage.getItem('photonmap.sideWidth')) || 0; } catch (e) {}
-  if (saved) applySideWidth(saved);
+  if (saved) {
+    lastSideWidth = saved;
+    setSideWidth(saved, false);
+  }
 })();
 
-/* 单击分隔条 = 侧栏收起/展开（吸边）；拖动仍然是调宽度 */
-let sideCollapsed = false;
-let lastSideWidth = 0;
-
-function toggleSidebar() {
-  if (sideCollapsed) {
-    sideCollapsed = false;
-    document.body.classList.remove('side-collapsed');
-    applySideWidth(lastSideWidth || 300);
-  } else {
-    const width = document.getElementById('side').getBoundingClientRect().width;
-    if (width > 0) lastSideWidth = width;
-    sideCollapsed = true;
-    document.body.classList.add('side-collapsed');
-  }
-}
-
-splitter.addEventListener('mousedown', function (event) {
+/* 拖动改宽度。
+   两个要点：
+   1) 拖动期间必须让 iframe 停掉指针事件 —— 指针压在 iframe 上时，
+      父文档收不到 pointermove，拖拽当场就断，这是以前
+      「左右移动不灵活」的真正原因；
+   2) 用 Pointer Events 而不是 mouse 事件，触屏与触控板行为一致。
+   单击/双击也在 pointerup 里判，不听 click —— 拖完之后浏览器还会
+   补一个 click，拿它当单击就会莫名其妙地吸边。 */
+function startResize(event, startWidth, handlers) {
   event.preventDefault();
-  splitter.classList.add('dragging');
   const startX = event.clientX;
-  const startWidth = document.getElementById('side').getBoundingClientRect().width;
+  /* 收起状态下按下时，宽度直接以指针位置算（侧栏贴着左沿）；
+     否则以起始宽度加偏移算。 */
+  const startedCollapsed = sideCollapsed;
+  const base = startedCollapsed ? 0 : startWidth;
   let moved = false;
+  document.body.classList.add('side-dragging');
+  try { event.target.setPointerCapture(event.pointerId); } catch (e) {}
 
   function onMove(e) {
     const dx = e.clientX - startX;
-    if (Math.abs(dx) > 3) moved = true;
+    if (!moved && Math.abs(dx) > 3) moved = true;
     if (!moved) return;
-    if (sideCollapsed) {
-      /* 从收起的边缘往右拖 = 展开并跟着鼠标定宽 */
-      sideCollapsed = false;
-      document.body.classList.remove('side-collapsed');
-      applySideWidth(dx);
+    const w = startedCollapsed ? e.clientX : base + dx;
+    if (w <= SNAP_COLLAPSE) {
+      /* 拖到左沿：先塌到 0 给出吸边预告，抬手再正式收起 */
+      currentSideWidth = 0;
+      document.documentElement.style.setProperty('--side-w', '0px');
       return;
     }
-    applySideWidth(startWidth + dx);
+    if (sideCollapsed) {
+      sideCollapsed = false;
+      document.body.classList.remove('side-collapsed');
+    }
+    setSideWidth(w, false);
   }
+
   function onUp() {
-    splitter.classList.remove('dragging');
-    document.removeEventListener('mousemove', onMove);
-    document.removeEventListener('mouseup', onUp);
-    if (!moved) toggleSidebar();
+    document.body.classList.remove('side-dragging');
+    document.removeEventListener('pointermove', onMove);
+    document.removeEventListener('pointerup', onUp);
+    document.removeEventListener('pointercancel', onUp);
+    if (!moved) {
+      handlers.tap();
+      return;
+    }
+    const current = currentSideWidth;
+    if (current <= 1) {
+      /* 吸到左沿：正式收起，回到拖动前的宽度 */
+      lastSideWidth = base || lastSideWidth;
+      collapseSide();
+    } else {
+      setSideWidth(current, true);
+    }
   }
-  document.addEventListener('mousemove', onMove);
-  document.addEventListener('mouseup', onUp);
+
+  document.addEventListener('pointermove', onMove);
+  document.addEventListener('pointerup', onUp);
+  document.addEventListener('pointercancel', onUp);
+}
+
+/* 单击与双击的判定：两次按下间隔在 320ms 内算双击。
+   分隔条的单击是吸边，双击是回到默认宽度。 */
+function tapCounter(handlers) {
+  let count = 0;
+  let timer = null;
+  return function tap() {
+    count += 1;
+    if (count >= 2) {
+      clearTimeout(timer);
+      timer = null;
+      count = 0;
+      handlers.double();
+      return;
+    }
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      timer = null;
+      count = 0;
+      handlers.single();
+    }, 320);
+  };
+}
+
+const splitterTap = tapCounter({
+  single: function () { toggleSidebar(); },
+  double: function () { expandSide(SIDE_DEFAULT); },
+});
+
+splitter.addEventListener('pointerdown', function (event) {
+  if (event.button !== 0) return;
+  startResize(event, currentSideWidth, {
+    tap: splitterTap,
+  });
+});
+
+/* 键盘也能调：分隔条聚焦后用左右方向键改宽度 */
+splitter.addEventListener('keydown', function (event) {
+  const step = event.shiftKey ? 40 : 12;
+  let next = null;
+  if (event.key === 'ArrowLeft') next = (sideCollapsed ? 0 : lastSideWidth) - step;
+  else if (event.key === 'ArrowRight') next = (sideCollapsed ? 0 : lastSideWidth) + step;
+  if (next === null) return;
+  event.preventDefault();
+  if (next <= SNAP_COLLAPSE) collapseSide();
+  else expandSide(next);
+});
+
+/* 侧栏头部的「靠边」按钮：单击就把侧栏贴到左沿收起 */
+sideDock.addEventListener('click', function () {
+  collapseSide();
+});
+
+/* 收起后左沿的把手：单击拉回来，拖动则直接定宽度 */
+sideRestore.addEventListener('pointerdown', function (event) {
+  if (event.button !== 0) return;
+  startResize(event, 0, {
+    tap: function () { expandSide(); },
+  });
+});
+
+/* 窗口尺寸变了，之前记住的宽度可能超范围，重新夹一次 */
+window.addEventListener('resize', function () {
+  if (sideCollapsed) return;
+  setSideWidth(lastSideWidth, false);
 });
 
 /* ---------------------------------------------------------------- 轮询 */
