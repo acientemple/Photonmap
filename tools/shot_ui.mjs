@@ -49,9 +49,7 @@ await send('Runtime.evaluate', {
     const s = document.getElementById('settings');
     s.hidden = false;
     const head = document.getElementById('places-head');
-    if (head) head.scrollIntoView({ block: 'start' });
-    const side = document.getElementById('side');
-    side.scrollTop = side.scrollHeight;
+    if (head) head.scrollIntoView({ block: 'center' });
   })()`
 }, session);
 await sleep(800);
