@@ -94,10 +94,11 @@
 ## 页面与前端
 
 - 三套 SDK iframe 隔离，postMessage 通信，只认同源消息。
-- 消息：`pending-click`、`goto`、`move-photos`、`drag-move`、`move-result`、`thumb-ready`。
+- 消息：`pending-click`、`goto`、`move-photos`、`drag-move`、`move-result`、`thumb-ready`、`geo-files-picked`。
 - 侧栏宽度可拖（120px ~ 窗口宽-32），单击吸边、双击回默认宽度；`#mapframe` 宽度自己算（`calc(100% - var(--side-w) - var(--split-w))`）。拖动期间给 iframe 加 `pointer-events: none`，否则指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断。
-- **侧栏结构**：主区只留地图切换、搜索、待确认、照片；其余（回收站、密钥、开关、照片文件夹、地理文件）都在齿轮打开的设置面板里，且**新功能一律加在面板末尾**。
+- **侧栏结构**：主区只留地图切换、搜索、待确认、照片；其余（回收站、密钥、开关、照片文件夹、已导入的地点）都在齿轮打开的设置面板里，且**新功能一律加在面板末尾**。
 - **吸边入口**：侧栏头部「靠边」按钮（`#side-dock`）单击收起；收起后左沿留把手（`#side-restore`），单击拉回、拖动直接定宽度。单双击在 pointerup 里判定，不听 click。
+- **导入入口在地图工具列**：`.pm-map-tools` 里「导出」下面就是「导入」，一个按钮管文件与文件夹 —— 靠 `webkitRelativePath` 区分（选文件夹时有相对路径，直接点中文件时为空串）。serve 模式下地图页把选好的文件 postMessage 给壳页面（`photonmap:geo-files-picked`），入库与登记归壳页面；结构化克隆不保留 `File.webkitRelativePath`，相对路径要单独带上。
 - 模板变量：`asset_prefix`、`coord_system`、`tiles`、`pending`、`version`、`poll_ms`。
 
 ## 地理文件注册表（`geofiles.py`）

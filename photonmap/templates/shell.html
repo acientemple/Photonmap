@@ -126,14 +126,11 @@
                         font-family: inherit; background: #1d242b; color: #e8eaed;
                         border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
   #places-head button:hover { background: #262e37; }
-  #geo-import-head button { margin-left: 4px; padding: 2px 6px; font-size: 11px;
-                             font-family: inherit; background: #1d242b; color: #e8eaed;
-                             border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
-  #geo-import-head button:hover { background: #262e37; }
   #places-list { padding: 0 12px 10px; }
   /* 地点列表现在在设置面板里：面板自带 12px 内边距，别再叠一层 */
   #settings #places-list { padding: 0 0 10px; }
-  #settings #geo-import-head { border-top: 1px solid #262b31; }
+  /* 地点列表是设置面板的最后一块，与上面隔一条线 */
+  #settings #places-head { border-top: 1px solid #262b31; }
   .place-folder-row { display: flex; align-items: center; gap: 4px; padding: 6px 4px 3px; }
   .place-caret { flex: none; width: 18px; padding: 0; font-size: 9px; line-height: 1.6;
                  font-family: inherit; color: #9aa0a6; background: transparent;
@@ -423,8 +420,6 @@
     <button type="button" id="geo-search-go">搜索</button>
   </div>
   <div id="geo-results"></div>
-  <input type="file" id="geo-file-input" multiple accept=".kml,.kmz,.gpx,.geojson,.json" hidden />
-  <input type="file" id="geo-folder-input" webkitdirectory hidden />
   <!-- 删除后的撤销条：手滑点错还能捞回来 -->
   <div id="geo-undo" hidden>
     <span class="undo-text" id="geo-undo-text"></span>
@@ -433,7 +428,9 @@
   </div>
   <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前。
        面板里的条目顺序就是「从上到下」的使用顺序：回收站 → 密钥 → 开关 → 照片文件夹 →
-       地理文件。往左栏加新功能时，一律加在这最后面，不要插到中间。 -->
+       已导入的地点。往左栏加新功能时，一律加在这最后面，不要插到中间。
+       导入入口不在这里：地图左上角工具列里有一个「导入」按钮（排在「导出」下面），
+       选文件、选文件夹都从那里进。 -->
   <div id="settings" hidden>
     <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span>
       <button type="button" id="trash-purge-all" class="danger" hidden>清空</button>
@@ -465,13 +462,8 @@
       <div class="hint" id="folder-hint">可以添加多个文件夹一起看；应用后页面会重新加载。</div>
     </details>
 
-    <!-- 地理文件放在设置面板最后：左栏以后新增的功能也都加在这后面 -->
-    <div class="section" id="geo-import-head">地理文件
-      <button type="button" id="geo-import-files"
-              title="选择地理文件导入，可按住 Ctrl / Shift 多选">导入文件</button>
-      <button type="button" id="geo-import-folder"
-              title="导入整个文件夹及其中的全部文件">导入文件夹</button>
-    </div>
+    <!-- 已导入的地理文件：只列文件，不再放导入按钮 ——
+         导入入口统一在地图左上角工具列（「导出」下面那个「导入」）。 -->
     <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span></div>
     <div id="places-list"></div>
   </div>
@@ -1256,55 +1248,30 @@ function reportImport(data) {
   alert(text);
 }
 
-document.getElementById('geo-import-files').addEventListener('click', function () {
-  document.getElementById('geo-file-input').click();
-});
-
-/* 多选文件：系统对话框里按住 Ctrl / Shift 就能一次选多个 */
-document.getElementById('geo-file-input').addEventListener('change', async function () {
-  const files = Array.from(this.files || []);
-  this.value = '';
-  const usable = files.filter(function (file) { return GEO_SUFFIX.test(file.name); });
-  if (!usable.length) {
-    if (files.length) alert('选中的不是地理文件（支持 KML / KMZ / GPX / GeoJSON）');
-    return;
-  }
-  const items = usable.map(function (file) {
-    return { name: file.name, rel: file.name, folder: '', file: file };
+/* 地图左上角「导入」按钮选好的文件，由地图页递过来（文件本体随消息一起过来，
+   相对路径单独带上 —— postMessage 的结构化克隆不保留 webkitRelativePath）。
+   入库与登记仍由这一侧做：注册表在服务端，地图那边只负责画。 */
+async function importPickedFiles(picked) {
+  const list = Array.isArray(picked) ? picked : [];
+  const usable = list.filter(function (item) {
+    if (!item || !item.file) return false;
+    return GEO_SUFFIX.test(item.name || item.file.name || '');
   });
-  try {
-    reportImport(await importGeoFiles(items));
-  } catch (err) {
-    alert('导入失败：' + err.message);
-  }
-});
-
-document.getElementById('geo-import-folder').addEventListener('click', function () {
-  const input = document.getElementById('geo-folder-input');
-  if (!('webkitdirectory' in input)) {
-    alert('当前浏览器不支持文件夹导入，请改用「导入文件」多选');
-    return;
-  }
-  input.click();
-});
-
-/* 文件夹导入：整个文件夹连同子目录里的文件一起收，保留完整相对路径 */
-document.getElementById('geo-folder-input').addEventListener('change', async function () {
-  const files = Array.from(this.files || []);
-  this.value = '';
-  const usable = files.filter(function (file) { return GEO_SUFFIX.test(file.name); });
   if (!usable.length) {
-    if (files.length) alert('这个文件夹里没有地理文件（支持 KML / KMZ / GPX / GeoJSON）');
+    if (list.length) alert('选中的不是地理文件（支持 KML / KMZ / GPX / GeoJSON）');
     return;
   }
-  const items = usable.map(function (file) {
-    const rel = file.webkitRelativePath || file.name;
+  const items = usable.map(function (item) {
+    const name = item.name || item.file.name;
+    /* 选文件夹时 rel 是「文件夹/子目录/文件」，第一段就是分组用的文件夹名；
+       直接选文件时 rel 就是文件名，不分组。 */
+    const rel = item.rel || name;
     const parts = rel.split('/');
     return {
-      name: file.name,
+      name: name,
       rel: rel,
       folder: parts.length > 1 ? parts[0] : '',
-      file: file
+      file: item.file
     };
   });
   try {
@@ -1312,7 +1279,7 @@ document.getElementById('geo-folder-input').addEventListener('change', async fun
   } catch (err) {
     alert('导入失败：' + err.message);
   }
-});
+}
 
 /* 主地图上把单张照片拖到新位置后点「保存」：
    先拿一次性令牌再写入，结果回给地图页决定收起还是恢复原位置。 */
@@ -3022,6 +2989,11 @@ window.addEventListener('message', function (event) {
   /* 地图 iframe 导入地理文件后回报的地点列表 */
   if (data.type === 'photonmap:places') {
     renderPlaces(data.places);
+    return;
+  }
+  /* 地图左上角「导入」按钮选好的文件：入库交给这一侧 */
+  if (data.type === 'photonmap:geo-files-picked') {
+    importPickedFiles(data.files);
     return;
   }
 });

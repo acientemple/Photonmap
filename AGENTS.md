@@ -62,8 +62,14 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   （常是用户改名前的旧名），显示跟文件名走；`addPlace()` 的 `name` 字段供显示，
   `place` 只在悬停提示里出现。
 - **左栏新增功能一律加在设置面板末尾**：设置面板（`#settings`）里的条目顺序是
-  回收站 → 密钥 → 开关 → 照片文件夹 → 地理文件；以后加新功能就往后接，
+  回收站 → 密钥 → 开关 → 照片文件夹 → 已导入的地点；以后加新功能就往后接，
   不要插到中间，也不要放回侧栏主区。主区只留每天都要看的东西。
+- **导入入口在地图左上角工具列，不在侧栏**：工具列里只有一个「导入」按钮，排在「导出」下面。
+  系统对话框里选文件就导入选中的那些，选文件夹就整个文件夹连子目录一起收 —— 靠
+  `webkitRelativePath` 区分（选文件夹时有相对路径，直接点中文件时是空串）。
+  serve 模式下地图页只把选好的文件递给壳页面（`photonmap:geo-files-picked`），
+  入库与登记仍归壳页面；**相对路径必须单独带上**，postMessage 的结构化克隆
+  不保留 `File.webkitRelativePath`。
 - **拖动侧栏分隔条时必须让 iframe 停掉指针事件**（`body.side-dragging #mapframe { pointer-events: none }`）：
   指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断 —— 这是以前
   「左右移动不灵活」的真正原因。事件用 Pointer Events，单双击在 pointerup 里判定，

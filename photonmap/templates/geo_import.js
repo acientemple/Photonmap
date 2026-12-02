@@ -1352,53 +1352,39 @@
        options.sourceSystem（'wgs84' / 'gcj02'）。 */
     var sourceSystem = opts.sourceSystem || 'wgs84';
 
-    /* 导入入口分两种：
-       - 持久化模式（serve）：由左侧栏统一导入并存进服务端注册表，重启后仍在，
-         地图上不再重复给入口，免得两处行为不一致。
-       - 静态导出的 HTML：没有服务端可用，只能在这里临时导入，仅本次有效。 */
-    var fileInput = null;
-    var folderInput = null;
-    if (!opts.persist) {
-      fileInput = document.createElement('input');
-      fileInput.type = 'file';
-      fileInput.accept = '.kml,.kmz,.gpx,.geojson,.json';
-      fileInput.multiple = true;
-      fileInput.hidden = true;
-      fileInput.addEventListener('change', function () {
-        var files = fileInput.files;
-        if (files && files.length) addFiles(files, null);
-        /* 清空：否则连续选同一个文件不会再触发 change */
-        fileInput.value = '';
-      });
-      container.appendChild(fileInput);
-
-      /* 文件夹导入：webkitRelativePath 的第一段就是用户选中的文件夹名，
-         侧栏据此分组显示「文件夹 → 各文件」。 */
-      folderInput = document.createElement('input');
-      folderInput.type = 'file';
-      folderInput.multiple = true;
-      folderInput.hidden = true;
-      if ('webkitdirectory' in folderInput) folderInput.setAttribute('webkitdirectory', '');
-      folderInput.addEventListener('change', function () {
-        var files = folderInput.files;
-        if (files && files.length) addFiles(files, true);
-        folderInput.value = '';
-      });
-      container.appendChild(folderInput);
-    }
+    /* 导入入口只有一个按钮，文件与文件夹都从这里进。
+       带 webkitdirectory 的输入框在 Chrome 里两种都能选：
+         - 选文件夹：每个文件的 webkitRelativePath 是「文件夹/子目录/文件」；
+         - 直接点中某个文件：相对路径是空的。
+       同一个判据就能分开两种情况，不必给用户两个按钮。
+       （Firefox 的 webkitdirectory 只给目录，选文件时相对路径同样为空。） */
+    var importInput = document.createElement('input');
+    importInput.type = 'file';
+    importInput.multiple = true;
+    importInput.hidden = true;
+    /* 不设 accept：带扩展名过滤时目录选择器会藏掉不匹配的文件，
+       整个文件夹导入就会漏东西。过滤放到前端按后缀做。 */
+    if ('webkitdirectory' in importInput) importInput.setAttribute('webkitdirectory', '');
+    importInput.addEventListener('change', function () {
+      var files = Array.from(importInput.files || []);
+      /* 清空：否则连续选同一个文件不会再触发 change */
+      importInput.value = '';
+      if (!files.length) return;
+      if (opts.persist) {
+        /* 有服务端：入库交给壳页面 —— 注册表与落盘都在那边，
+           重启后仍在。地图这边只负责把选中的文件递过去。 */
+        pickForParent(files);
+      } else {
+        /* 静态导出的 HTML：没有服务端可用，只能临时画在地图上。 */
+        addFiles(files);
+      }
+    });
+    container.appendChild(importInput);
 
     /* 「定位」「清空」这两个按钮已经从地图上撤掉：
        清空会误伤已导入的图层，定位在侧栏点地点时本来就会做。
        但 fit/clear 两个 API 留着 —— 引擎页收到新的注册表快照时
        要先 geo.clear() 再重画，得走同一套 API。 */
-    if (!opts.persist) {
-      makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON（仅本次有效）',
-                 function () { fileInput.click(); });
-      makeButton('文件夹', '整个文件夹导入（仅本次有效）', function () {
-        if ('webkitdirectory' in folderInput) folderInput.click();
-        else report('当前浏览器不支持文件夹导入，请用「导入」多选文件');
-      });
-    }
 
     /* 导出当前视野：getPhotos 由模板注入（serve 模式 PHOTOS 会被整体替换，
        必须在点击时现取，不能挂载时缓存数组）。只在 serve 模式显示按钮。 */
@@ -1462,6 +1448,12 @@
       });
     }
 
+    /* 导入按钮排在「导出」下面：两个都是跟文件打交道的动作，
+       挨在一列里比一个塞在侧栏、一个在地图上好找。
+       一个按钮管两种选择：选文件就导入选中的，选文件夹就整个收进来。 */
+    makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON：选文件就导入选中的那些，选文件夹就整个文件夹连子目录一起收',
+      function () { importInput.click(); });
+
     /* 底部信息条：点开要素时显示名称与描述。
        内容一律走 textContent —— 导入的文件来自互联网，当不可信数据处理。 */
     var info = document.createElement('div');
@@ -1512,11 +1504,30 @@
     /* 侧栏地点条目：从文件的视角元数据来，没有元数据的用要素范围兜底 */
     var places = [];
 
-    function folderOf(file, asFolder) {
-      if (!asFolder) return '';
+    /* 文件夹分组：相对路径的第一段就是用户选中的那个文件夹。
+       直接选中单个文件时相对路径是空的 → 不分组。
+       两种选择方式用同一个判据，不必再分「导入文件/导入文件夹」两个入口。 */
+    function folderOf(file) {
       var relative = file.webkitRelativePath || '';
       var parts = relative.split('/');
       return parts.length > 1 ? parts[0] : '';
+    }
+
+    /* 把选中的文件递给壳页面去入库。
+       相对路径要单独带上：postMessage 的结构化克隆不保留
+       File.webkitRelativePath，只剩 name 与文件本体。 */
+    function pickForParent(files) {
+      if (typeof opts.onPickFiles !== 'function') {
+        report('当前环境无法导入文件');
+        return;
+      }
+      opts.onPickFiles(files.map(function (file) {
+        return {
+          name: file.name,
+          rel: file.webkitRelativePath || '',
+          file: file
+        };
+      }));
     }
 
     function emitPlaces() {
@@ -1561,7 +1572,7 @@
     }
 
     /* 逐个文件解析：某个文件坏了不影响其它文件 */
-    async function addFiles(files, asFolder) {
+    async function addFiles(files) {
       var added = 0;
       var errors = [];
       for (var i = 0; i < files.length; i++) {
@@ -1585,7 +1596,7 @@
               };
             }
           }
-          addPlace(meta, file, folderOf(file, asFolder), file.webkitRelativePath || '');
+          addPlace(meta, file, folderOf(file), file.webkitRelativePath || '');
         } catch (err) {
           errors.push((file.name || '文件') + '：' +
                       (err && err.message ? err.message : String(err)));

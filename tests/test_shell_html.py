@@ -81,7 +81,7 @@ def test_shell_html_undo_text_is_not_html_string():
 
 
 def test_geo_section_lives_at_the_end_of_settings_panel():
-    """地理文件功能要落在设置面板的最后面。
+    """地点列表要落在设置面板的最后面。
 
     约定：左栏以后新增的功能一律加在设置面板末尾，
     不要插到已有设置项中间，也不要放回侧栏主区。
@@ -91,14 +91,39 @@ def test_geo_section_lives_at_the_end_of_settings_panel():
     end = html.index('<div class="section" id="groups-head"', start)
     panel = html[start:end]
 
-    assert "geo-import-head" in panel, "地理文件入口没在设置面板里"
     assert "places-list" in panel, "地点列表没在设置面板里"
 
-    # 地理文件必须在设置面板的所有既有项目之后（回收站、密钥、EXIF、照片文件夹）
-    assert panel.index("trash-head") < panel.index("geo-import-head")
-    assert panel.index("key-baidu") < panel.index("geo-import-head")
-    assert panel.index("write-exif") < panel.index("geo-import-head")
-    assert panel.index("folder-block") < panel.index("geo-import-head")
+    # 地点列表必须在设置面板的所有既有项目之后（回收站、密钥、EXIF、照片文件夹）
+    assert panel.index("trash-head") < panel.index("places-head")
+    assert panel.index("key-baidu") < panel.index("places-head")
+    assert panel.index("write-exif") < panel.index("places-head")
+    assert panel.index("folder-block") < panel.index("places-head")
+
+
+def test_sidebar_has_no_import_buttons_anymore():
+    """导入入口已经挪到地图左上角工具列，侧栏不该再有导入按钮。
+
+    合并成一个按钮后，选文件与选文件夹都由地图上那个「导入」入口进。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    assert 'id="geo-import-files"' not in html, "侧栏不该再有「导入文件」按钮"
+    assert 'id="geo-import-folder"' not in html, "侧栏不该再有「导入文件夹」按钮"
+    assert 'id="geo-file-input"' not in html, "侧栏不该再有选文件的隐藏输入框"
+    assert 'id="geo-folder-input"' not in html, "侧栏不该再有选文件夹的隐藏输入框"
+
+
+def test_shell_handles_files_picked_from_the_map():
+    """地图上「导入」按钮选好的文件，由壳页面接过去入库。
+
+    文件本体随 postMessage 过来，但结构化克隆不保留 webkitRelativePath，
+    所以相对路径必须单独带过来 —— 少了它，文件夹层级就还原不出来。
+    """
+    html = TEMPLATE.read_text(encoding="utf-8")
+    assert "photonmap:geo-files-picked" in html, "壳页面没接地图递来的文件"
+    assert "importPickedFiles" in html, "没有处理地图递来文件的函数"
+    assert "item.rel" in html, "没用传过来的相对路径，文件夹层级会丢"
+    assert "webkitRelativePath" not in html.split("importPickedFiles")[1][:2000], \
+        "相对路径要取消息里的 rel，不要指望克隆后的 File 还带着 webkitRelativePath"
 
 
 def test_sidebar_has_a_prominent_dock_button():

@@ -746,7 +746,12 @@ function fakeDom() {
     this.className = '';
     this.value = '';
     this.files = [];
+    this.attrs = {};
   }
+  El.prototype.setAttribute = function (name, value) { this.attrs[name] = value; };
+  El.prototype.getAttribute = function (name) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  };
   El.prototype.appendChild = function (child) {
     this.children.push(child);
     /* 浏览器里 select 的默认选中项是第一个 option，桩上也照做 */
@@ -788,6 +793,19 @@ function fakeFile(name, text) {
     text: async () => text,
     arrayBuffer: async () => new ArrayBuffer(0)
   };
+}
+
+/* 目录模式下的文件：webkitRelativePath 有值（「文件夹/子目录/文件」）。
+   浏览器不告诉页面绝对路径，只有这个相对路径能还原层级。 */
+function fakeFolderFile(rel, text) {
+  const file = fakeFile(rel.split('/').pop(), text);
+  file.webkitRelativePath = rel;
+  return file;
+}
+
+/* 找容器里的文件输入框（导入入口用的那一个） */
+function findFileInput(container) {
+  return container.children.find((c) => c.tagName === 'input');
 }
 
 test('mount: 建出工具条，导入后要素进层里', async () => {
@@ -1200,7 +1218,7 @@ test('mount: 只有 serve 模式显示导出按钮，点击可生成文件', asy
 
 /* ---------------- 持久化模式下的导入入口与注册表恢复 ---------------- */
 
-test('mount: persist 模式不在地图上给导入入口（统一走左侧栏）', () => {
+test('mount: persist 模式的导入入口在地图上，排在「导出」下面', () => {
   const El = fakeDom();
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => new El(tag) };
@@ -1214,8 +1232,10 @@ test('mount: persist 模式不在地图上给导入入口（统一走左侧栏�
       getPhotos: () => []
     });
     const labels = container.querySelector('.pm-map-tools').children.map((c) => c.textContent);
-    assert.ok(!labels.includes('导入'), '持久化模式不该再有地图内的导入按钮');
-    assert.ok(!labels.includes('文件夹'));
+    assert.ok(labels.includes('导入'), '持久化模式也该有地图内的导入按钮');
+    assert.ok(!labels.includes('文件夹'), '导入与文件夹已经合并成一个按钮');
+    assert.ok(labels.indexOf('导入') > labels.indexOf('导出'),
+      '导入按钮要排在导出按钮下面');
     assert.ok(!labels.includes('定位'), '地图上不该再有「定位」按钮');
     assert.ok(!labels.includes('清空'), '地图上不该再有「清空」按钮');
   } finally {
@@ -1261,7 +1281,95 @@ test('mount: 静态导出模式保留临时导入入口', () => {
     });
     const labels = container.querySelector('.pm-map-tools').children.map((c) => c.textContent);
     assert.ok(labels.includes('导入'));
-    assert.ok(labels.includes('文件夹'));
+    assert.ok(!labels.includes('文件夹'), '导入与文件夹已经合并成一个按钮');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 导入输入框带目录模式，且不设 accept（否则整夹导入会漏文件）', () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  /* 浏览器支持目录模式时，input 上有 webkitdirectory 这个属性 */
+  El.prototype.webkitdirectory = true;
+  try {
+    const container = new El('div');
+    Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84'
+    });
+    const fileInput = findFileInput(container);
+    assert.ok(fileInput, '导入入口应该有一个隐藏的文件输入框');
+    assert.equal(fileInput.type, 'file');
+    assert.equal(fileInput.multiple, true, '要能一次选多个');
+    assert.equal(fileInput.getAttribute('webkitdirectory'), '',
+      '同一个输入框要能选文件夹');
+    assert.ok(!('accept' in fileInput) || !fileInput.accept,
+      '不能设 accept：带扩展名过滤时目录选择器会藏掉不匹配的文件');
+  } finally {
+    delete El.prototype.webkitdirectory;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: persist 模式把选中的文件交给壳页面，相对路径一并带上', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const picked = [];
+    const container = new El('div');
+    Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      live: true,
+      persist: true,
+      getPhotos: () => [],
+      onPickFiles: (files) => picked.push(...files)
+    });
+    const fileInput = findFileInput(container);
+    fileInput.files = [
+      fakeFile('西湖.kml', ''),
+      fakeFolderFile('旅行/2024/青岛.kml', '')
+    ];
+    fileInput.listeners.change[0]();
+    assert.equal(picked.length, 2, '两个文件都要递过去');
+    assert.equal(picked[0].name, '西湖.kml');
+    assert.equal(picked[0].rel, '', '直接选中的文件没有相对路径');
+    assert.equal(picked[1].rel, '旅行/2024/青岛.kml', '文件夹里的文件要带上相对路径');
+    assert.ok(picked[0].file, '文件本体也要递过去');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 静态模式下选中的文件按相对路径分组：选文件不分组，选文件夹按第一段分组', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const kml = '<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></kml>';
+    const container = new El('div');
+    const geo = Geo.mount(container, fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84'
+    });
+    const fileInput = findFileInput(container);
+    fileInput.files = [
+      fakeFile('散装.kml', kml),
+      fakeFolderFile('旅行/子目录/整夹.kml', kml)
+    ];
+    fileInput.listeners.change[0]();
+    await new Promise((r) => setTimeout(r, 0));
+    const places = geo.places();
+    const loose = places.find((p) => p.file === '散装.kml');
+    const inFolder = places.find((p) => p.file === '整夹.kml');
+    assert.equal(loose.folder, '', '直接选的文件不该分组');
+    assert.equal(inFolder.folder, '旅行', '文件夹里的文件按第一段分组');
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;
