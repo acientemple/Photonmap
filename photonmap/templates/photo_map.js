@@ -1420,16 +1420,35 @@
   /* onEdit 给列表项加一个次级入口（比如「改位置」），静态导出不用它。 */
   function renderList(container, photos, onOpen, onEdit) {
     container.innerHTML = '';
+    /* 先攒进文档片段，最后一次性挂上去。
+       逐条 appendChild 会让浏览器每插一条就重排一次，
+       几千张照片的列表能卡出明显停顿。 */
+    var fragment = document.createDocumentFragment();
     photos.forEach(function (p, i) {
       var el = document.createElement('div');
       el.className = 'item';
       el.dataset.index = String(i);
       var thumbSrc = p.thumb || (p.kind === 'video' ? VIDEO_PLACEHOLDER : '');
-      var imgHtml = thumbSrc
-        ? '<img src="' + esc(thumbSrc) + '" data-pm-key="' + esc(p.key || '') + '" loading="lazy" decoding="async" alt="" />'
-        : '<span class="noimg"></span>';
-      el.innerHTML =
-        imgHtml + '<span class="nm">' + esc(p.name) + '</span>';
+      if (thumbSrc) {
+        /* 用 DOM 而不是拼 HTML 字符串：省掉每条一次 HTML 解析，
+           文本也顺带不用再转义。 */
+        var img = document.createElement('img');
+        /* loading 要在 src 之前设好，否则浏览器已经开始下载了 */
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.alt = '';
+        img.dataset.pmKey = p.key || '';
+        img.src = thumbSrc;
+        el.appendChild(img);
+      } else {
+        var noimg = document.createElement('span');
+        noimg.className = 'noimg';
+        el.appendChild(noimg);
+      }
+      var nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = p.name;
+      el.appendChild(nm);
       el.addEventListener('click', function () {
         Array.prototype.forEach.call(container.children, function (child) {
           child.classList.toggle('active', child === el);
@@ -1448,8 +1467,9 @@
         });
         el.appendChild(button);
       }
-      container.appendChild(el);
+      fragment.appendChild(el);
     });
+    container.appendChild(fragment);
   }
 
   function highlight(container, index) {

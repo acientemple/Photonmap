@@ -1358,6 +1358,8 @@ function renderLists() {
   document.getElementById('located-count').textContent = String(PHOTOS.length);
 
   pendingList.innerHTML = '';
+  /* 攒进文档片段最后一次性挂上：逐条 appendChild 会让浏览器反复重排 */
+  const pendingFragment = document.createDocumentFragment();
   PENDING.forEach(function (photo) {
     const row = document.createElement('div');
     row.className = 'pending';
@@ -1366,21 +1368,41 @@ function renderLists() {
     const hint = candidate
       ? '候选：' + candidate.confidence + '（来自 ' + candidate.source_name + '）'
       : '没有可推断的候选位置，请直接在地图上标出';
-    row.innerHTML =
-      '<input type="checkbox" class="pick" title="勾选后可批量处理" />' +
-      '<img loading="lazy" decoding="async" src="' + PhotoMap.esc(photo.thumb) + '" alt="" />' +
-      '<div><div class="nm">' + PhotoMap.esc(photo.name) + '</div>' +
-      '<div class="hint">' + PhotoMap.esc(hint) + '</div></div>';
+    /* 用 DOM 而不是拼 HTML 字符串：文本不用再转义，也省掉每条一次解析 */
+    const pick = document.createElement('input');
+    pick.type = 'checkbox';
+    pick.className = 'pick';
+    pick.title = '勾选后可批量处理';
+    row.appendChild(pick);
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    /* 没有缩略图时不设 src，但保留元素占位，布局才不会跳 */
+    if (photo.thumb) img.src = photo.thumb;
+    row.appendChild(img);
+    const body = document.createElement('div');
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = photo.name;
+    const hintEl = document.createElement('div');
+    hintEl.className = 'hint';
+    hintEl.textContent = hint;
+    body.appendChild(nm);
+    body.appendChild(hintEl);
+    row.appendChild(body);
     /* 勾选框只管选择，不要顺带打开定位浮层 */
-    row.querySelector('.pick').addEventListener('click', function (event) {
+    pick.addEventListener('click', function (event) {
       event.stopPropagation();
     });
     row.addEventListener('click', function () { openLocate(photo.key); });
-    pendingList.appendChild(row);
+    pendingFragment.appendChild(row);
   });
+  pendingList.appendChild(pendingFragment);
 
   /* 已定位照片按文件夹分组、默认收起：照片多时平铺太长 */
   list.innerHTML = '';
+  const listFragment = document.createDocumentFragment();
   const groups = new Map();
   PHOTOS.forEach(function (photo, index) {
     const folder = photo.folder || '（根目录）';
@@ -1407,8 +1429,9 @@ function renderLists() {
       openLocate(photo.key);
     });
     details.appendChild(inner);
-    list.appendChild(details);
+    listFragment.appendChild(details);
   });
+  list.appendChild(listFragment);
 }
 
 /* ---------------------------------------------------------------- 待确认照片批量操作 */
