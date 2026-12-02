@@ -534,8 +534,8 @@ body.pm-hide-video-markers .pm-video-layer { display: none !important; }
 /* 地图左上角的竖排工具列：照片/视频开关、导入工具都在这一列里 */
 .pm-map-tools { position: absolute; top: 84px; left: 10px; z-index: 1000;
                 display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
-/* 导入时的源坐标基准选择、导出时的格式选择 */
-.pm-geo-source, .pm-export-format { font-size: 11px; font-family: inherit; color: #e8eaed;
+/* 导出时的格式选择 */
+.pm-export-format { font-size: 11px; font-family: inherit; color: #e8eaed;
                  background: rgba(16, 20, 24, .88); border: 1px solid #2f3740;
                  border-radius: 4px; padding: 2px 4px; }
 /* 导入的地理要素的点标记 */

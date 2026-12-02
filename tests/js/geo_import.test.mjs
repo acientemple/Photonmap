@@ -805,8 +805,8 @@ test('mount: 建出工具条，导入后要素进层里', async () => {
     assert.ok(tools, '工具条应该建在地图容器里');
     const labels = tools.children.map((c) => c.textContent);
     assert.ok(labels.includes('导入'));
-    assert.ok(labels.includes('定位'));
-    assert.ok(labels.includes('清空'));
+    assert.ok(!labels.includes('定位'), '地图上不该再有「定位」按钮');
+    assert.ok(!labels.includes('清空'), '地图上不该再有「清空」按钮');
 
     const kml = '<kml><Placemark><name>点</name><Point><coordinates>120.5,30.5</coordinates></Point></Placemark></kml>';
     const result = await geo.addFiles([fakeFile('a.kml', kml)]);
@@ -845,18 +845,44 @@ test('mount: 坏文件不影响其它文件', async () => {
   }
 });
 
-test('mount: 源基准下拉默认 WGS-84', () => {
+test('mount: 源基准按规范默认 WGS-84，工具列里不再有基准下拉', () => {
   const El = fakeDom();
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => new El(tag) };
   try {
     const container = new El('div');
     Geo.mount(container, fakeAdapter(), { convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84' });
-    const select = container.querySelector('.pm-map-tools').children
-      .find((c) => c.tagName === 'select');
-    assert.ok(select);
-    assert.equal(select.value, 'wgs84');
-    assert.deepEqual(select.children.map((c) => c.value), ['wgs84', 'gcj02']);
+    const tools = container.querySelector('.pm-map-tools');
+    const selects = tools.children.filter((c) => c.tagName === 'select');
+    assert.equal(selects.length, 0, '工具列里不该再有坐标基准下拉');
+    assert.ok(!tools.children.some((c) => c.className === 'pm-geo-source'));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: options.sourceSystem 能指定导入文件的源基准', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const adapter = fakeAdapter();
+    const container = new El('div');
+    const seen = [];
+    const geo = Geo.mount(container, adapter, {
+      convert: (l, o, target, source) => {
+        seen.push(source);
+        return { lat: l, lon: o };
+      },
+      system: 'wgs84',
+      sourceSystem: 'gcj02'
+    });
+    const kml = '<kml><Placemark><Point><coordinates>120.5,30.5</coordinates></Point></Placemark></kml>';
+    await geo.addFiles([fakeFile('a.kml', kml)]);
+    assert.ok(seen.length > 0, '应当走过坐标换算');
+    /* 折 WGS-84 那一步用源基准；落到底图基准那一步的源是 WGS-84 */
+    assert.ok(seen.includes('gcj02'), '源基准应当传给坐标换算');
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;
@@ -1190,8 +1216,33 @@ test('mount: persist 模式不在地图上给导入入口（统一走左侧栏�
     const labels = container.querySelector('.pm-map-tools').children.map((c) => c.textContent);
     assert.ok(!labels.includes('导入'), '持久化模式不该再有地图内的导入按钮');
     assert.ok(!labels.includes('文件夹'));
-    assert.ok(labels.includes('定位'));
-    assert.ok(labels.includes('清空'));
+    assert.ok(!labels.includes('定位'), '地图上不该再有「定位」按钮');
+    assert.ok(!labels.includes('清空'), '地图上不该再有「清空」按钮');
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('mount: 撤掉「定位」「清空」按钮后 fit / clear API 仍在', () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const adapter = fakeAdapter();
+    const container = new El('div');
+    const geo = Geo.mount(container, adapter, {
+      convert: (l, o) => ({ lat: l, lon: o }),
+      system: 'wgs84',
+      live: true,
+      persist: true,
+      getPhotos: () => []
+    });
+    assert.equal(typeof geo.fit, 'function');
+    assert.equal(typeof geo.clear, 'function');
+    geo.fit();
+    geo.clear();
+    assert.equal(geo.count(), 0);
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;

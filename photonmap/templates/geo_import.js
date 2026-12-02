@@ -1347,17 +1347,10 @@
     }
 
     /* 源坐标基准：KML/GPX/GeoJSON 规范上是 WGS-84，
-       但国内不少工具导出的其实是 GCJ-02，所以让用户自己选 */
-    var source = document.createElement('select');
-    source.className = 'pm-geo-source';
-    source.title = '导入文件的源坐标基准';
-    [['wgs84', 'WGS-84'], ['gcj02', 'GCJ-02']].forEach(function (pair) {
-      var option = document.createElement('option');
-      option.value = pair[0];
-      option.textContent = pair[1];
-      source.appendChild(option);
-    });
-    tools.appendChild(source);
+       国内不少工具导出的其实是 GCJ-02。地图上不再给基准切换的控件，
+       统一按规范取 WGS-84；确实需要按 GCJ-02 读时由调用方传
+       options.sourceSystem（'wgs84' / 'gcj02'）。 */
+    var sourceSystem = opts.sourceSystem || 'wgs84';
 
     /* 导入入口分两种：
        - 持久化模式（serve）：由左侧栏统一导入并存进服务端注册表，重启后仍在，
@@ -1394,12 +1387,10 @@
       container.appendChild(folderInput);
     }
 
-    var fitButton = makeButton('定位', '视野回到导入的内容', function () { layer.fit(); });
-    var clearButton = makeButton('清空', '清掉导入的地理内容', function () {
-      layer.clear();
-      hideInfo();
-      updateButtons();
-    });
+    /* 「定位」「清空」这两个按钮已经从地图上撤掉：
+       清空会误伤已导入的图层，定位在侧栏点地点时本来就会做。
+       但 fit/clear 两个 API 留着 —— 引擎页收到新的注册表快照时
+       要先 geo.clear() 再重画，得走同一套 API。 */
     if (!opts.persist) {
       makeButton('导入', '导入 KML / KMZ / GPX / GeoJSON（仅本次有效）',
                  function () { fileInput.click(); });
@@ -1505,12 +1496,6 @@
       info.textContent = '';
     }
 
-    function updateButtons() {
-      var empty = layer.count() === 0;
-      fitButton.disabled = empty;
-      clearButton.disabled = empty;
-    }
-
     async function parseFile(file) {
       var name = file.name || '';
       var lower = name.toLowerCase();
@@ -1585,7 +1570,7 @@
           var parsed = await parseFile(file);
           var features = parsed.features;
           for (var j = 0; j < features.length; j++) {
-            features[j].sourceSystem = source.value;
+            features[j].sourceSystem = sourceSystem;
           }
           var count = layer.addFeatures(features);
           added += count;
@@ -1606,7 +1591,6 @@
                       (err && err.message ? err.message : String(err)));
         }
       }
-      updateButtons();
       emitPlaces();
       var summary = '已导入 ' + added + ' 个要素';
       if (errors.length) {
@@ -1677,7 +1661,7 @@
         try {
           var features = parse(item.text, item.name).features || [];
           for (var j = 0; j < features.length; j++) {
-            features[j].sourceSystem = source.value;
+            features[j].sourceSystem = sourceSystem;
           }
           var count = layer.addFeatures(features);
           loaded += count;
@@ -1688,7 +1672,7 @@
             for (var k = 0; k < features.length; k++) {
               var coords = features[k].coords || [];
               for (var m = 0; m < coords.length; m++) {
-                var p = opts.convert(coords[m][0], coords[m][1], 'wgs84', source.value);
+                var p = opts.convert(coords[m][0], coords[m][1], 'wgs84', sourceSystem);
                 box.minLat = Math.min(box.minLat, p.lat);
                 box.maxLat = Math.max(box.maxLat, p.lat);
                 box.minLon = Math.min(box.minLon, p.lon);
@@ -1710,7 +1694,6 @@
                       (err && err.message ? err.message : String(err)));
         }
       });
-      updateButtons();
       emitPlaces();
       return { loaded: loaded, errors: errors };
     }
@@ -1719,8 +1702,6 @@
       var parts = String(entry.path || '文件').split(/[\\/]/);
       return parts[parts.length - 1] || '文件';
     }
-
-    updateButtons();
 
     return {
       layer: layer,
@@ -1732,7 +1713,6 @@
         places = [];
         hideInfo();
         emitPlaces();
-        updateButtons();
       },
       fit: function () { layer.fit(); },
       setVisible: function (visible) { layer.setVisible(visible); },

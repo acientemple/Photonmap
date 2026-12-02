@@ -387,8 +387,6 @@
             title="选择地理文件导入，可按住 Ctrl / Shift 多选">导入文件</button>
     <button type="button" id="geo-import-folder"
             title="导入整个文件夹及其中的全部文件">导入文件夹</button>
-    <button type="button" id="geo-add-disk"
-            title="从磁盘登记已有的地理文件（只记路径，不复制原文件）">从磁盘添加</button>
   </div>
   <input type="file" id="geo-file-input" multiple accept=".kml,.kmz,.gpx,.geojson,.json" hidden />
   <input type="file" id="geo-folder-input" webkitdirectory hidden />
@@ -1253,11 +1251,6 @@ document.getElementById('geo-folder-input').addEventListener('change', async fun
   } catch (err) {
     alert('导入失败：' + err.message);
   }
-});
-
-/* 从磁盘登记：只记路径，不复制原文件，用服务端目录浏览挑 */
-document.getElementById('geo-add-disk').addEventListener('click', function () {
-  openBrowse('geo');
 });
 
 /* 主地图上把单张照片拖到新位置后点「保存」：
@@ -2186,8 +2179,7 @@ async function browseTo(path) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         path: path || '',
-        session: SESSION,
-        files: browseMode === 'geo'
+        session: SESSION
       })
     });
     data = await res.json();
@@ -2213,8 +2205,7 @@ async function browseTo(path) {
   const list = document.getElementById('browse-list');
   list.innerHTML = '';
   const dirs = data.dirs || [];
-  const files = browseMode === 'geo' ? (data.files || []) : [];
-  if (!dirs.length && !files.length) {
+  if (!dirs.length) {
     list.innerHTML = '<div class="hint">没有子文件夹</div>';
     return;
   }
@@ -2224,23 +2215,6 @@ async function browseTo(path) {
     item.textContent = dir.name;
     item.title = dir.path;
     item.addEventListener('click', function () { browseTo(dir.path); });
-    list.appendChild(item);
-  });
-  /* 地理文件模式：点文件名直接登记，只记路径不复制原文件 */
-  files.forEach(function (file) {
-    const item = document.createElement('div');
-    item.className = 'browse-item browse-file';
-    item.textContent = file.name;
-    item.title = file.path;
-    item.addEventListener('click', async function () {
-      try {
-        await geoAction('add', { paths: [file.path], folder: '' });
-        item.classList.add('added');
-        item.title = file.path + '（已登记）';
-      } catch (err) {
-        alert('添加失败：' + err.message);
-      }
-    });
     list.appendChild(item);
   });
 }
@@ -2285,25 +2259,18 @@ async function loadBrowseDrives() {
   renderBrowseDrives();
 }
 
-/* 目录浏览有两种用途：挑照片文件夹，或挑磁盘上已有的地理文件 */
-let browseMode = 'dirs';
-
-function openBrowse(mode) {
-  browseMode = mode || 'dirs';
+/* 目录浏览：挑照片文件夹 */
+function openBrowse() {
   const dialog = document.getElementById('browse');
   const title = dialog.querySelector('.head');
-  if (title) {
-    title.textContent = browseMode === 'geo'
-      ? '挑要登记的地理文件（点文件名加入，只记路径不复制）'
-      : '挑照片文件夹';
-  }
+  if (title) title.textContent = '挑照片文件夹';
   dialog.hidden = false;
   loadBrowseDrives();
   browseTo(FOLDER_ROOTS[FOLDER_ROOTS.length - 1] || '');
 }
 
 document.getElementById('folder-add').addEventListener('click', function () {
-  openBrowse('dirs');
+  openBrowse();
 });
 
 document.getElementById('browse-up').addEventListener('click', function () {
