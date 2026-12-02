@@ -58,3 +58,23 @@ def test_shell_html_shows_file_name_not_embedded_place_name():
     assert not any(text.strip().startswith("place.place") for text in assigns), \
         "地点行仍在用文件内部记的旧地名当显示名"
     assert "原记录地名" in html, "旧地名没有降级为悬停提示"
+
+
+def test_shell_html_has_undo_bar_for_deleted_items():
+    """删错了得能捞回来：撤销条与它的按钮不能被后来的改动弄没了。"""
+    html = TEMPLATE.read_text(encoding="utf-8")
+    assert 'id="geo-undo"' in html, "缺少撤销条"
+    assert 'id="geo-undo-btn"' in html, "撤销条缺少撤销按钮"
+    assert "showUndoBar" in html, "删除后没有弹出撤销提示"
+    assert "'undo'" in html, "撤销动作没有发到服务端"
+    # 删除文件夹与移除文件都要接上撤销
+    assert html.count("showUndoBar(batch)") >= 2, \
+        "删除文件夹与移除文件应当都能撤销"
+
+
+def test_shell_html_undo_text_is_not_html_string():
+    """撤销条里的文件名来自本地磁盘，只能走 textContent。"""
+    html = TEMPLATE.read_text(encoding="utf-8")
+    # 不许用 innerHTML 拼文件名
+    assert "undoText.innerHTML" not in html, "撤销提示不能用 innerHTML 拼路径"
+    assert "undoText.textContent" in html, "撤销提示应当用 textContent 写文字"

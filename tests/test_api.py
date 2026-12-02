@@ -229,6 +229,78 @@ def test_geofiles_api_remove_folder_deletes_copies_only(photo_dir, tmp_path):
         server.server_close()
 
 
+def test_geofiles_api_undo_restores_removed_folder(photo_dir, tmp_path):
+    """撤销：删掉的文件夹与副本原样回来，磁盘原文件从头到尾没动过。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    origin = tmp_path / "西湖.geojson"
+    origin.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    payload = base64.b64encode(origin.read_bytes()).decode("ascii")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/geofiles/upload", {
+            "session": server.session,
+            "files": [{
+                "name": "西湖.geojson",
+                "rel": "旅行/西湖.geojson",
+                "folder": "旅行",
+                "data": payload,
+            }],
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        copy_path = data["entries"][0]["path"]
+        copy_bytes = Path(copy_path).read_bytes()
+
+        with _post_json(base, "/api/geofiles", {
+            "action": "remove-folder", "folder": "旅行", "session": server.session,
+        }) as res:
+            removed = json.loads(res.read().decode("utf-8"))
+        assert removed["removed"] == 1
+        assert removed["entries"] == []
+        assert not Path(copy_path).exists()
+        # 删除后回收站里应当有一条记录，前端据此给撤销入口
+        assert len(removed["trash"]) == 1
+        token = removed["trash"][0]["token"]
+
+        with _post_json(base, "/api/geofiles", {
+            "action": "undo", "token": token, "session": server.session,
+        }) as res:
+            undone = json.loads(res.read().decode("utf-8"))
+        assert undone["ok"] is True
+        assert undone["restored"] == 1
+        entries = undone["entries"]
+        assert len(entries) == 1
+        assert entries[0]["rel"] == "旅行/西湖.geojson"
+        assert entries[0]["folder"] == "旅行"
+        # 副本原样回来，内容一字不差
+        assert Path(copy_path).exists()
+        assert Path(copy_path).read_bytes() == copy_bytes
+        assert origin.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geofiles_api_undo_requires_valid_token(photo_dir, tmp_path):
+    """撤销也要带 session，token 认不出来时不许瞎改注册表。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/geofiles", {
+            "action": "undo", "token": "不存在的批次", "session": server.session,
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert data["ok"] is False
+        assert data["restored"] == 0
+        assert data["entries"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_geofiles_content_rejects_unregistered_path(photo_dir, tmp_path):
     server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
     other = tmp_path / "secret.geojson"

@@ -618,6 +618,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             "ok": True,
             "entries": registry.list(),
             "folders": registry.folders(),
+            "trash": registry.trash_batches(),
         }
 
     def _handle_geofiles(self) -> None:
@@ -644,18 +645,32 @@ class LiveHandler(BaseHTTPRequestHandler):
             if not isinstance(path, str):
                 self.send_error(400, "Bad Request")
                 return
-            self._send_json({"ok": registry.remove(path), "entries": registry.list()})
+            ok = registry.remove(path)
+            self._send_json({"ok": ok, "entries": registry.list(),
+                             "trash": registry.trash_batches()})
             return
         if action == "remove-folder":
             # 删整个文件夹：按侧栏目录树里的显示路径匹配，导入副本连副本
-            # 一起删，磁盘上的原文件一概不动
+            # 一起移走，磁盘上的原文件一概不动 —— 副本先进回收站，可撤销
             folder = payload.get("folder")
             if not isinstance(folder, str):
                 self.send_error(400, "Bad Request")
                 return
             removed = registry.remove_folder(folder)
             self._send_json({"ok": True, "removed": removed,
-                             "entries": registry.list()})
+                             "entries": registry.list(),
+                             "trash": registry.trash_batches()})
+            return
+        if action == "undo":
+            # 撤销上一次删除：条目与副本原样搬回来
+            token = payload.get("token")
+            if not isinstance(token, str):
+                self.send_error(400, "Bad Request")
+                return
+            restored = registry.undo(token)
+            self._send_json({"ok": restored > 0, "restored": restored,
+                             "entries": registry.list(),
+                             "trash": registry.trash_batches()})
             return
         if action == "move":
             path = payload.get("path")

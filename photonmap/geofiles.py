@@ -32,7 +32,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from .fsutil import replace_with_retry
@@ -40,6 +42,11 @@ from .fsutil import replace_with_retry
 log = logging.getLogger(__name__)
 
 CONFIG_NAME = "geofiles.json"
+# 撤销用的回收站：删除的副本先进这里，用户反悔时原样搬回去
+TRASH_CONFIG_NAME = "geofiles-trash.json"
+TRASH_DIR_NAME = "geofiles-trash"
+# 副本在回收站里最多留几天，过期自动清理（免得越攒越多）
+TRASH_TTL_DAYS = 7
 # 与 geo_import.js 的导入格式保持一致
 ALLOWED_SUFFIXES = {".kml", ".kmz", ".gpx", ".geojson", ".json"}
 COPY_DIR_NAME = "geofiles"
@@ -117,6 +124,11 @@ class GeoFileRegistry:
         self.path = Path(workdir) / CONFIG_NAME
         self.entries: list[dict[str, str]] = []
         self._load()
+        # 回收站里过期的东西顺手清掉（用户上次删的、早就没打算撤销的）
+        try:
+            self._expire_trash()
+        except Exception as exc:  # noqa: BLE001 - 清理失败不该挡住启动
+            log.warning("清理过期回收站失败：%s", exc)
 
     # -- 对外 -------------------------------------------------------------
 
@@ -221,8 +233,9 @@ class GeoFileRegistry:
     def remove(self, path: str) -> bool:
         """从列表移除。
 
-        导入副本会连副本一起删掉（那是我们自己造的），用户磁盘上的原文件
-        一概不动。
+        导入副本会连副本一起移走（那是我们自己造的），用户磁盘上的原文件
+        一概不动。副本不是直接删掉，而是先进回收站 —— 用户反悔时能原样
+        撤销回来。
         """
         try:
             key = str(Path(path).resolve())
@@ -233,15 +246,14 @@ class GeoFileRegistry:
             return False
         self.entries = [item for item in self.entries if item["path"] != key]
         self._save()
-        for item in gone:
-            self._release_copy(item.get("path", ""))
+        self._stash(gone)
         return True
 
     def remove_folder(self, prefix: str) -> int:
         """删掉一整个文件夹（侧栏目录树里的那个节点），返回删掉的条数。
 
         按**显示路径**匹配：``归档/旅行`` 这个节点下的文件全走。导入副本
-        连副本一起删，磁盘上的原文件一概不动。
+        连副本一起移走，磁盘上的原文件一概不动 —— 副本先进回收站，可以撤销。
         """
         target = norm_rel(prefix)
         if not target:
@@ -255,8 +267,7 @@ class GeoFileRegistry:
             return 0
         self.entries = [item for item in self.entries if item not in doomed]
         self._save()
-        for item in doomed:
-            self._release_copy(item.get("path", ""))
+        self._stash(doomed)
         return len(doomed)
 
     def move(self, path: str, folder: str) -> bool:
@@ -301,7 +312,203 @@ class GeoFileRegistry:
                 seen.append(folder)
         return seen
 
+    def undo(self, token: str) -> int:
+        """撤销上一次删除：把条目与副本原样搬回来，返回恢复的条数。
+
+        副本在回收站里躺了多久都能搬回来 —— 文件是**移动**过去的，不是
+        复制过去后删掉的，内容完好。磁盘上登记的原文件（``source="disk"``）
+        本来就没被碰过，这里只是把条目放回列表。
+        """
+        key = str(token or "").strip()
+        if not key:
+            return 0
+        batch = self._find_trash_batch(key)
+        if batch is None:
+            return 0
+        restored = 0
+        for record in batch.get("items", []):
+            item = {
+                "path": record.get("path", ""),
+                "folder": record.get("folder", ""),
+                "rel": record.get("rel", ""),
+                "source": record.get("source", ""),
+            }
+            if not item["path"]:
+                continue
+            # 副本已经搬回原位，条目里的 path 不用改
+            if item["source"] == "import":
+                back = self._restore_copy(record, key)
+                if back is None:
+                    # 副本丢了（被手工删过）：条目仍然恢复，但地图上画不出来
+                    log.warning("撤销 %s：副本已不在原处，条目按原路径恢复", key)
+                else:
+                    item["path"] = back
+            self.entries.append(item)
+            restored += 1
+        if restored:
+            self._save()
+        self._drop_trash_batch(key)
+        return restored
+
+    def trash_batches(self) -> list[dict]:
+        """回收站里的删除批次（供页面提示可以撤销）。"""
+        return [
+            {
+                "token": batch.get("token", ""),
+                "label": batch.get("label", ""),
+                "count": len(batch.get("items", [])),
+                "at": batch.get("at", 0),
+            }
+            for batch in self._load_trash()
+        ]
+
     # -- 内部 -------------------------------------------------------------
+
+    def _stash(self, items: list[dict]) -> None:
+        """把删掉的条目与副本送进回收站。
+
+        副本是**移动**过去的（``shutil.move``），不是复制后删除：撤销时能
+        原样搬回来。磁盘上登记的原文件压根不碰。
+        """
+        if not items:
+            return
+        token = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(3).hex()
+        batch_dir = self.path.parent / TRASH_DIR_NAME / token
+        records: list[dict] = []
+        for item in items:
+            record = {
+                "path": item.get("path", ""),
+                "folder": item.get("folder", ""),
+                "rel": item.get("rel", ""),
+                "source": item.get("source", ""),
+                "trash": "",
+            }
+            if item.get("source") == "import":
+                moved = self._move_to_trash(item.get("path", ""), batch_dir)
+                if moved:
+                    record["trash"] = moved
+            records.append(record)
+        label = ""
+        if records:
+            first = records[0]
+            label = display_path(first.get("rel", ""), first.get("folder", ""))
+            if len(records) > 1:
+                label = f"{label} 等 {len(records)} 项"
+        batches = self._load_trash()
+        batches.append({
+            "token": token,
+            "label": label,
+            "at": time.time(),
+            "items": records,
+        })
+        self._save_trash(batches)
+        self._expire_trash()
+
+    def _move_to_trash(self, path: str, batch_dir: Path) -> str:
+        """把副本移进回收站，返回它在回收站里的相对路径。"""
+        if not path:
+            return ""
+        source = Path(path)
+        if not self._is_copy(str(source)):
+            return ""
+        try:
+            rel = source.resolve().relative_to(
+                (self.path.parent / COPY_DIR_NAME).resolve()
+            )
+        except (OSError, ValueError):
+            return ""
+        target = batch_dir / rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+        except (OSError, shutil.Error) as exc:
+            log.warning("把副本 %s 移进回收站失败：%s", source, exc)
+            return ""
+        self._prune_empty_dirs(source.parent)
+        return str(rel).replace("\\", "/")
+
+    def _restore_copy(self, record: dict, token: str) -> str | None:
+        """把回收站里的副本搬回原来的位置，返回还原后的路径。"""
+        rel = str(record.get("trash") or "")
+        if not rel:
+            return None
+        source = self.path.parent / TRASH_DIR_NAME / token / rel
+        if not source.is_file():
+            return None
+        target = self.path.parent / COPY_DIR_NAME / rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+        except (OSError, shutil.Error) as exc:
+            log.warning("把副本 %s 从回收站搬回失败：%s", source, exc)
+            return None
+        return str(target)
+
+    def _trash_path(self) -> Path:
+        return self.path.parent / TRASH_CONFIG_NAME
+
+    def _load_trash(self) -> list[dict]:
+        try:
+            data = json.loads(self._trash_path().read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError):
+            return []
+        batches = data.get("batches") if isinstance(data, dict) else None
+        if not isinstance(batches, list):
+            return []
+        return [b for b in batches if isinstance(b, dict)]
+
+    def _save_trash(self, batches: list[dict]) -> None:
+        path = self._trash_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"batches": batches}, ensure_ascii=False, indent=2)
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".geotrash-", suffix=".tmp")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                replace_with_retry(tmp, path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            log.warning("写回收站配置失败：%s", exc)
+
+    def _find_trash_batch(self, token: str) -> dict | None:
+        for batch in self._load_trash():
+            if batch.get("token") == token:
+                return batch
+        return None
+
+    def _drop_trash_batch(self, token: str) -> None:
+        """删掉一个批次记录，并清掉它在磁盘上的副本。"""
+        batches = self._load_trash()
+        remaining = [b for b in batches if b.get("token") != token]
+        if len(remaining) != len(batches):
+            self._save_trash(remaining)
+        folder = self.path.parent / TRASH_DIR_NAME / token
+        try:
+            if folder.is_dir():
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError as exc:
+            log.warning("清理回收站目录 %s 失败：%s", folder, exc)
+
+    def _expire_trash(self) -> None:
+        """清掉超过保留期的批次（副本和记录一起没）。"""
+        deadline = time.time() - TRASH_TTL_DAYS * 86400
+        batches = self._load_trash()
+        stale = [b for b in batches if float(b.get("at") or 0) < deadline]
+        if not stale:
+            return
+        keep = [b for b in batches if float(b.get("at") or 0) >= deadline]
+        self._save_trash(keep)
+        for batch in stale:
+            folder = self.path.parent / TRASH_DIR_NAME / str(batch.get("token") or "")
+            try:
+                if folder.is_dir():
+                    shutil.rmtree(folder, ignore_errors=True)
+            except OSError as exc:
+                log.warning("清理过期回收站目录 %s 失败：%s", folder, exc)
 
     def _register(self, path: Path, folder: str, rel: str, source: str) -> int:
         """登记一条；已存在就更新分组，返回真正新增的条数。"""

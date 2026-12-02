@@ -271,3 +271,125 @@ def test_remove_folder_nested_path(tmp_path):
     assert [item["rel"] for item in registry.list()] == ["旅行/2024/下/西湖.kml"]
     assert Path(b).exists()
     assert not Path(a).exists()
+
+
+# -- 撤销 ------------------------------------------------------------------
+
+def test_undo_restores_imported_copy_byte_for_byte(tmp_path):
+    """删掉的副本要能原样捞回来：内容、路径、文件名一个都不能差。"""
+    registry = GeoFileRegistry(tmp_path / "work")
+    payload = "<kml>西湖</kml>".encode("utf-8")
+    key = registry.store("旅行/2024/西湖.kml", payload, "旅行")
+    original = Path(key).read_bytes()
+    assert registry.remove(key) is True
+    assert not Path(key).exists()
+
+    batches = registry.trash_batches()
+    assert len(batches) == 1
+    token = batches[0]["token"]
+    assert batches[0]["count"] == 1
+
+    assert registry.undo(token) == 1
+    entries = registry.list()
+    assert len(entries) == 1
+    assert entries[0]["path"] == key
+    assert entries[0]["rel"] == "旅行/2024/西湖.kml"
+    assert entries[0]["folder"] == "旅行"
+    assert Path(key).read_bytes() == original
+    # 撤销完了回收站里不该还留着这份
+    assert registry.trash_batches() == []
+
+
+def test_undo_restores_whole_folder(tmp_path):
+    """整夹删掉也要能整夹捞回来，层级与文件名保持原样。"""
+    registry = GeoFileRegistry(tmp_path / "work")
+    a = registry.store("旅行/西湖.kml", b"<kml/>a</kml>", "旅行")
+    b = registry.store("旅行/2024/灵隐寺.kml", b"<kml/>b</kml>", "旅行")
+    assert registry.remove_folder("旅行") == 2
+    assert registry.list() == []
+
+    token = registry.trash_batches()[0]["token"]
+    assert registry.undo(token) == 2
+    rels = sorted(item["rel"] for item in registry.list())
+    assert rels == ["旅行/2024/灵隐寺.kml", "旅行/西湖.kml"]
+    assert Path(a).read_bytes() == b"<kml/>a</kml>"
+    assert Path(b).read_bytes() == b"<kml/>b</kml>"
+
+
+def test_undo_never_touches_disk_original(tmp_path):
+    """磁盘上登记的原文件从头到尾没被碰过，撤销只是把条目放回去。"""
+    origin = _geo(tmp_path, "origin.geojson")
+    registry = GeoFileRegistry(tmp_path / "work")
+    registry.add([str(origin)], "旅行")
+    assert registry.remove(str(origin)) is True
+    assert origin.exists()
+
+    token = registry.trash_batches()[0]["token"]
+    assert registry.undo(token) == 1
+    assert origin.exists()
+    assert origin.read_text(encoding="utf-8").startswith("{")
+    entries = registry.list()
+    assert len(entries) == 1
+    assert entries[0]["path"] == str(origin.resolve())
+
+
+def test_undo_survives_restart(tmp_path):
+    """删完关掉服务再打开，撤销入口还在，撤销照样有效。"""
+    work = tmp_path / "work"
+    registry = GeoFileRegistry(work)
+    key = registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    registry.remove(key)
+
+    again = GeoFileRegistry(work)
+    batches = again.trash_batches()
+    assert len(batches) == 1
+    assert again.undo(batches[0]["token"]) == 1
+    assert Path(key).read_bytes() == b"<kml/>"
+
+
+def test_undo_unknown_token_does_nothing(tmp_path):
+    registry = GeoFileRegistry(tmp_path / "work")
+    registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    assert registry.undo("根本没有这个批次") == 0
+    assert len(registry.list()) == 1
+
+
+def test_undo_twice_only_restores_once(tmp_path):
+    """同一个批次撤销两次，第二次没东西可恢复（不能凭空多出条目）。"""
+    registry = GeoFileRegistry(tmp_path / "work")
+    key = registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    registry.remove(key)
+    token = registry.trash_batches()[0]["token"]
+    assert registry.undo(token) == 1
+    assert registry.undo(token) == 0
+    assert len(registry.list()) == 1
+    assert registry.list()[0]["path"] == key
+
+
+def test_trash_keeps_copies_out_of_the_map_directory(tmp_path):
+    """回收站里的副本不能留在 geofiles/ 下，否则重开服务会被当成还在用。"""
+    registry = GeoFileRegistry(tmp_path / "work")
+    key = registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    registry.remove(key)
+    copies = tmp_path / "work" / "geofiles"
+    assert list(copies.rglob("*.kml")) == []
+    trash = tmp_path / "work" / "geofiles-trash"
+    assert len(list(trash.rglob("*.kml"))) == 1
+
+
+def test_expired_trash_is_cleaned_up(tmp_path):
+    """超过保留期的批次：副本与记录一起没，免得越攒越多。"""
+    work = tmp_path / "work"
+    registry = GeoFileRegistry(work)
+    registry.store("旅行/西湖.kml", b"<kml/>", "旅行")
+    registry.remove(registry.list()[0]["path"])
+
+    # 把批次的时间戳改到过期
+    trash_file = work / "geofiles-trash.json"
+    data = json.loads(trash_file.read_text(encoding="utf-8"))
+    data["batches"][0]["at"] = 0
+    trash_file.write_text(json.dumps(data), encoding="utf-8")
+
+    again = GeoFileRegistry(work)
+    assert again.trash_batches() == []
+    assert list((work / "geofiles-trash").rglob("*.kml")) == []

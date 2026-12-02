@@ -123,6 +123,27 @@
                border-radius: 3px; cursor: pointer; }
   .place-act:hover { color: #e8eaed; background: #262e37; }
 
+  /* 删除后的撤销条：贴着左下角，30 秒后自动收起（数据还在服务端，
+     随时能再撤）。删错了不用重导 —— 这是给「顺手点掉」兜底。 */
+  #geo-undo { position: fixed; left: 12px; bottom: 12px; z-index: 12000;
+              max-width: 340px; display: flex; align-items: center; gap: 10px;
+              padding: 9px 12px; font-size: 12px; color: #e8eaed;
+              background: #1d242b; border: 1px solid #3a4753; border-radius: 6px;
+              box-shadow: 0 6px 20px rgba(0, 0, 0, .45); }
+  #geo-undo[hidden] { display: none; }
+  #geo-undo .undo-text { flex: 1; min-width: 0; line-height: 1.45;
+                         overflow: hidden; text-overflow: ellipsis; }
+  #geo-undo .undo-text b { color: #f0c674; font-weight: 600; }
+  #geo-undo button { flex: none; padding: 4px 12px; font-size: 12px; font-family: inherit;
+                     color: #fff; background: #1d4e86; border: 1px solid #6ea8fe;
+                     border-radius: 4px; cursor: pointer; }
+  #geo-undo button:hover { background: #2a5f9e; }
+  #geo-undo button:disabled { opacity: .5; cursor: default; }
+  #geo-undo .undo-dismiss { flex: none; padding: 4px 8px; font-size: 12px;
+                            font-family: inherit; color: #9aa0a6; background: transparent;
+                            border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
+  #geo-undo .undo-dismiss:hover { color: #e8eaed; background: #262e37; }
+
   /* 设置里的文件夹管理 */
   #folder-list .folder-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; }
   #folder-list .folder-row .path { flex: none; max-width: 55%; font-size: 12px; color: #e8eaed;
@@ -373,6 +394,12 @@
   <input type="file" id="geo-folder-input" webkitdirectory hidden />
   <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span></div>
   <div id="places-list"></div>
+  <!-- 删除后的撤销条：手滑点错还能捞回来 -->
+  <div id="geo-undo" hidden>
+    <span class="undo-text" id="geo-undo-text"></span>
+    <button type="button" id="geo-undo-btn">撤销</button>
+    <button type="button" id="geo-undo-dismiss" title="关掉这条提示（东西还在回收站里）">✕</button>
+  </div>
   <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前 -->
   <div id="settings" hidden>
     <div class="section" id="trash-head" title="点开看被删除的照片">回收站 <span id="trash-count">0</span>
@@ -752,6 +779,12 @@ async function loadGeoFiles() {
     const data = await res.json();
     GEO_FOLDERS = data.folders || [];
     postToFrame({ type: 'photonmap:load-geofiles', entries: data.entries || [] });
+    /* 刷新后回收站里还有东西（比如刚才删完就关了页面）：给个撤销入口。
+       已经在显示的提示条不覆盖 —— 用户刚点的那个优先。 */
+    const trash = data.trash || [];
+    if (trash.length && undoBar.hidden) {
+      showUndoBar(trash[trash.length - 1], true);
+    }
   } catch (err) {
     /* 服务暂时不可用：下一轮轮询会再试 */
   }
@@ -769,6 +802,68 @@ async function geoAction(action, extra) {
   await loadGeoFiles();
   return data;
 }
+
+/* ---------------------------------------------------------------- 撤销
+   删除只是把条目与副本移进服务端回收站（磁盘原文件一律不动），所以
+   点错了能原样捞回来。提示条 30 秒后自动收起，但东西还在回收站里 ——
+   刷新页面还能再撤。 */
+const UNDO_BAR_MS = 30000;
+const undoBar = document.getElementById('geo-undo');
+const undoText = document.getElementById('geo-undo-text');
+const undoBtn = document.getElementById('geo-undo-btn');
+const undoDismiss = document.getElementById('geo-undo-dismiss');
+let undoToken = '';
+let undoTimer = null;
+
+function showUndoBar(batch, stale) {
+  if (!batch || !batch.token) return;
+  undoToken = batch.token;
+  const label = batch.label || '所选内容';
+  const count = batch.count || 1;
+  /* 文字走 textContent：路径来自本地磁盘，当不可信数据处理 */
+  undoText.textContent = '已删除「' + label + '」'
+    + (count > 1 ? ' 等 ' + count + ' 项' : '') + '，';
+  const strong = document.createElement('b');
+  strong.textContent = '可撤销';
+  undoText.appendChild(strong);
+  undoText.appendChild(document.createTextNode(stale ? '' : '（30 秒内）'));
+  undoBar.hidden = false;
+  undoBtn.disabled = false;
+  undoBtn.textContent = '撤销';
+  if (undoTimer) clearTimeout(undoTimer);
+  /* 页面刷新后捞回来的旧删除：不再限时，倒计时只对刚删的那次有意义 */
+  if (!stale) {
+    undoTimer = setTimeout(hideUndoBar, UNDO_BAR_MS);
+  } else {
+    undoTimer = null;
+  }
+}
+
+function hideUndoBar() {
+  undoBar.hidden = true;
+  undoToken = '';
+  if (undoTimer) { clearTimeout(undoTimer); undoTimer = null; }
+}
+
+undoBtn.addEventListener('click', async function () {
+  if (!undoToken) return;
+  const token = undoToken;
+  undoBtn.disabled = true;
+  undoBtn.textContent = '撤销中…';
+  try {
+    const data = await geoAction('undo', { token: token });
+    hideUndoBar();
+    PhotoMap.toast(data.restored
+      ? '已撤销，' + data.restored + ' 项回来了'
+      : '没找到可撤销的内容');
+  } catch (err) {
+    undoBtn.disabled = false;
+    undoBtn.textContent = '撤销';
+    alert('撤销失败：' + err.message);
+  }
+});
+
+undoDismiss.addEventListener('click', hideUndoBar);
 
 /* 按文件聚合：一个文件可能有多个地点，操作按钮只挂一次 */
 function groupPlaces(list) {
@@ -875,22 +970,25 @@ function renderFolderRow(dir, depth, body) {
   return row;
 }
 
-/* 删整个文件夹：导入副本连副本一起删，磁盘上的原文件一概不动 */
+/* 删整个文件夹：导入副本连副本一起移走，磁盘上的原文件一概不动。
+   删完弹一条撤销提示 —— 顺手点错还能捞回来。 */
 function renderRemoveFolderButton(dir) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'place-act place-folder-act';
   button.textContent = '删除';
-  button.title = '删除这个文件夹及其中的文件';
+  button.title = '删除这个文件夹及其中的文件（删了还能撤销）';
   button.addEventListener('click', async function (ev) {
     ev.stopPropagation();
     const total = countFiles(dir);
     const tip = '删除文件夹「' + dir.name + '」'
       + (total ? '及其中的 ' + total + ' 个文件' : '')
-      + '？\n导入的副本会被删掉，磁盘上的原文件不受影响。';
+      + '？\n导入的副本会被移走，磁盘上的原文件不受影响。\n（删完还能撤销）';
     if (!confirm(tip)) return;
     try {
-      await geoAction('remove-folder', { folder: dir.path });
+      const data = await geoAction('remove-folder', { folder: dir.path });
+      const batch = (data.trash || [])[data.trash.length - 1];
+      showUndoBar(batch);
     } catch (err) {
       alert('删除失败：' + err.message);
     }
@@ -994,15 +1092,17 @@ function renderRemoveButton(group) {
   button.type = 'button';
   button.className = 'place-act';
   button.textContent = '移除';
-  button.title = '从地图移除';
+  button.title = '从地图移除（移除后还能撤销）';
   button.addEventListener('click', async function () {
     const isCopy = group.source === 'import';
     const tip = isCopy
-      ? '从地图移除「' + group.file + '」？\n导入的副本会被删掉，磁盘上的原文件不受影响。'
+      ? '从地图移除「' + group.file + '」？\n导入的副本会被移走，磁盘上的原文件不受影响。\n（移除后还能撤销）'
       : '从地图移除「' + group.file + '」？磁盘文件不会删除。';
     if (!confirm(tip)) return;
     try {
-      await geoAction('remove', { path: group.path });
+      const data = await geoAction('remove', { path: group.path });
+      const batch = (data.trash || [])[data.trash.length - 1];
+      showUndoBar(batch);
     } catch (err) {
       alert('移除失败：' + err.message);
     }
