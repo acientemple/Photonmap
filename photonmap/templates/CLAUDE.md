@@ -51,6 +51,7 @@
 - **导入的要素不参与照片聚类**，单独一层（Leaflet 的图层控件里有一项「地理文件」）。
 - **左上角工具列** `.pm-map-tools`：所有地图小按钮（3D、照片/视频开关、导出、导入）都排在这一列里，按钮本身不绝对定位。**「导入」按钮排在「导出」下面**，两种模式都有（serve 模式交壳页面入库，静态导出模式临时画在地图上）。
   「定位」「清空」两个按钮已撤掉（清空会误伤导入图层，定位在侧栏点地点时本来就会做），但 **`geo.fit()` / `geo.clear()` 两个 API 必须留着** —— 四个引擎页收到 `photonmap:load-geofiles` 快照时是 `geo.clear(); geo.loadEntries(...)` 这样用的。
+  **这一列的控件要同宽同高**：导出格式原来是个原生 `<select>`，下拉箭头加上「GeoJSON」字样实测有 81px 宽，而同列按钮只有 38px，比例全乱；现在换成一个 `.pm-tool pm-export-format` 小按钮，显示当前格式（KML / JSON），点一下轮换，完整格式名放在 title 里。`.pm-export-format` 只留 `min-width` 与居中，其余样式跟 `.pm-tool` 共用。
 - **视野导出**（serve 模式，`geo_import.js`）：工具列「导出」按钮把当前视野内已定位的照片/视频写成 KML / GeoJSON 下载，仅坐标与元数据（不含缩略图/媒体）。
   - 只在 `opts.live` 且模板传入 `getPhotos` 时才显示；四个模板都在 `Geo.mount` 里传 `live: LIVE` 和 `getPhotos: function () { return PHOTOS; }`。
   - **必须用 getter 现取 PHOTOS**：serve 轮询/切底图会整体替换 `PHOTOS`，挂载时缓存引用会导出旧数据。

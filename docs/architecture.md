@@ -99,6 +99,9 @@
 - **侧栏结构**：主区只留地图切换、搜索、待确认、照片；其余（回收站、密钥、开关、照片文件夹、已导入的地点）都在齿轮打开的设置面板里，且**新功能一律加在面板末尾**。
 - **吸边入口**：侧栏头部「靠边」按钮（`#side-dock`）单击收起；收起后左沿留把手（`#side-restore`），单击拉回、拖动直接定宽度。单双击在 pointerup 里判定，不听 click。
 - **导入入口在地图工具列**：`.pm-map-tools` 里「导出」下面就是「导入」，一个按钮管文件与文件夹 —— 靠 `webkitRelativePath` 区分（选文件夹时有相对路径，直接点中文件时为空串）。serve 模式下地图页把选好的文件 postMessage 给壳页面（`photonmap:geo-files-picked`），入库与登记归壳页面；结构化克隆不保留 `File.webkitRelativePath`，相对路径要单独带上。
+- **按钮比例**：设置面板的「占满一行」规则只认直接子按钮（`#settings > button`）。地点列表的行内小控件各用类规则 —— `#settings button` 是 ID 级权重，无差别套上去会把展开/删除/移除压成整行蓝条（实测 253px / 229px，正常 32px）。
+  地图工具列同理要同宽同高：导出格式曾用原生 `<select>`，箭头加「GeoJSON」字样有 81px 宽，同列按钮只有 38px；现改成 `.pm-tool pm-export-format` 小按钮，点一下轮换格式。
+  `tools/check_button_sizes.mjs` 用 CDP 实测各控件宽度并对照上限，守住这两条线。
 - 模板变量：`asset_prefix`、`coord_system`、`tiles`、`pending`、`version`、`poll_ms`。
 
 ## 地理文件注册表（`geofiles.py`）
