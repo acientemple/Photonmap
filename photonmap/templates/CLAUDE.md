@@ -61,4 +61,13 @@
 - `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
 - 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在左栏 `#places-list` 按「文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
 - 点地点名 → `gotoPoint(lat, lon, zoom)` → `photonmap:goto` 给 iframe → 地图 `setView` 到该点并恢复导出时的缩放；无 zoom 时用默认 16。
+
+### 地理文件管理（持久化）
+
+- 服务端 `geofiles.py` 的 `GeoFileRegistry` 把「文件路径 + 分组名」写到工作目录的 `geofiles.json`；**只存路径，不复制/不修改/不删除原文件**。
+- API：`GET /api/geofiles`（列表与分组）、`POST /api/geofiles`（`add`/`remove`/`move`，需 session）、`GET /api/geofiles/content?path=`（只放行注册过的路径，防任意文件读取）。`/api/browse?files=true` 额外返回地理文件。
+- `add` 接受文件或文件夹：文件夹收其中全部地理文件并以文件夹名分组。
+- 页面启动时 shell 拉注册表并发 `photonmap:load-geofiles` 给 iframe；三个 serve 模板（leaflet / amap_maps / baidu_maps）调用 `geo.clear()` + `geo.loadEntries()` 恢复地图，`loadEntries` 走 `/api/geofiles/content` 取文件内容。
+- 侧栏地点行的「移动」= 跨文件夹归类（改 `folder`），「移除」= 从注册表删除条目；两者都不碰磁盘文件。原文件被移走时条目仍保留、地图画不出，由用户决定移除。
+- 临时从 iframe 文件选择器导入的条目没有 `path`，仍显示但不带管理按钮、重启后不保留。
 - **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一个常量，加新前端资源时只改这一处。

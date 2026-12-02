@@ -537,6 +537,11 @@ window.addEventListener('message', function (event) {
     map.setZoomAndCenter(data.zoom || 16, [point.lon, point.lat]);
     return;
   }
+  if (data.type === 'photonmap:load-geofiles') {
+    geo.clear();
+    geo.loadEntries(data.entries || []);
+    return;
+  }
   /* 就地改位置：在主地图上放一个可拖动的标记 */
   if (data.type === 'photonmap:edit-start') {
     if (!LIVE) return;

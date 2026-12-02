@@ -1536,6 +1536,7 @@
         place: (meta && meta.place) || fileName,
         file: fileName,
         folder: folder || '',
+        path: file.path || '',
         lat: meta ? meta.lat : null,
         lon: meta ? meta.lon : null,
         zoom: zoom,
@@ -1582,11 +1583,72 @@
       return { added: added, errors: errors, places: places.slice() };
     }
 
+    /* 从服务端注册表恢复：逐条取文件内容，沿用导入流程画到地图上。
+       路径只在服务端配置里，页面只需要按 path 取内容。 */
+    async function loadEntries(entries, fetcher) {
+      var doFetch = fetcher || opts.fetch || (typeof fetch === 'function' ? fetch : null);
+      if (!doFetch) return { loaded: 0, errors: ['当前环境无法读取文件'] };
+      var list = Array.isArray(entries) ? entries : [];
+      var loaded = 0;
+      var errors = [];
+      for (var i = 0; i < list.length; i++) {
+        var entry = list[i];
+        if (!entry || !entry.path) continue;
+        try {
+          var url = '/api/geofiles/content?path=' + encodeURIComponent(entry.path);
+          var res = await doFetch(url, { cache: 'no-store' });
+          if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 0));
+          var text = await res.text();
+          var name = entry.path.split(/[\\/]/).pop() || '文件';
+          var parsed = parse(text, name);
+          var features = parsed.features || [];
+          for (var j = 0; j < features.length; j++) {
+            features[j].sourceSystem = source.value;
+          }
+          var count = layer.addFeatures(features);
+          loaded += count;
+          var meta = readViewMeta(text, name);
+          if (!meta && count) {
+            /* 外来文件没有视角元数据：用这一份要素自己的范围兜底 */
+            var box = { minLat: Infinity, minLon: Infinity, maxLat: -Infinity, maxLon: -Infinity };
+            for (var k = 0; k < features.length; k++) {
+              var coords = features[k].coords || [];
+              for (var m = 0; m < coords.length; m++) {
+                var p = opts.convert(coords[m][0], coords[m][1], 'wgs84', source.value);
+                box.minLat = Math.min(box.minLat, p.lat);
+                box.maxLat = Math.max(box.maxLat, p.lat);
+                box.minLon = Math.min(box.minLon, p.lon);
+                box.maxLon = Math.max(box.maxLon, p.lon);
+              }
+            }
+            if (isFinite(box.minLat)) {
+              meta = {
+                place: '', lat: (box.minLat + box.maxLat) / 2,
+                lon: (box.minLon + box.maxLon) / 2, zoom: null, system: 'wgs84'
+              };
+            }
+          }
+          addPlace(meta, { name: name, path: entry.path }, entry.folder || '');
+        } catch (err) {
+          errors.push(nameOf(entry) + '：' + (err && err.message ? err.message : String(err)));
+        }
+      }
+      updateButtons();
+      emitPlaces();
+      return { loaded: loaded, errors: errors };
+    }
+
+    function nameOf(entry) {
+      var parts = String(entry.path || '文件').split(/[\\/]/);
+      return parts[parts.length - 1] || '文件';
+    }
+
     updateButtons();
 
     return {
       layer: layer,
       addFiles: addFiles,
+      loadEntries: loadEntries,
       places: function () { return places.slice(); },
       clear: function () {
         layer.clear();

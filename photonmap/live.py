@@ -485,6 +485,10 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._send_json(self._geocode_payload(parsed))
             elif path == "/api/geocode/reverse":
                 self._send_json(self._geocode_reverse_payload(parsed))
+            elif path == "/api/geofiles":
+                self._send_json(self._geofiles_payload())
+            elif path == "/api/geofiles/content":
+                self._send_geofile_content(parsed)
             elif path == "/api/groups":
                 self._send_json(self._groups_payload(parsed))
             elif path == "/api/trash":
@@ -545,6 +549,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self._handle_folders()
             elif path == "/api/browse":
                 self._handle_browse()
+            elif path == "/api/geofiles":
+                self._handle_geofiles()
             else:
                 self.send_error(404, "Not Found")
         except BrokenPipeError:
@@ -594,6 +600,69 @@ class LiveHandler(BaseHTTPRequestHandler):
             return {"ok": False, "label": "", "error": "反查不到地名"}
         return {"ok": True, "label": result["label"], "detail": result.get("detail", ""),
                 "source": result.get("source", "")}
+
+    # -- 地理文件管理 -----------------------------------------------------
+
+    def _geofiles_payload(self) -> dict:
+        """已注册的地理文件列表（含分组），供页面启动时恢复地图。"""
+        registry = self.server.geofiles
+        return {
+            "ok": True,
+            "entries": registry.list(),
+            "folders": registry.folders(),
+        }
+
+    def _handle_geofiles(self) -> None:
+        """增删、跨文件夹归类地理文件。只动配置，不碰原文件。"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        if payload.get("session") != self.server.session:
+            self.send_error(409, "Stale Session")
+            return
+        registry = self.server.geofiles
+        action = str(payload.get("action") or "").strip().lower()
+        if action == "add":
+            paths = payload.get("paths")
+            if not isinstance(paths, list):
+                self.send_error(400, "Bad Request")
+                return
+            folder = str(payload.get("folder") or "")
+            added = registry.add(paths, folder)
+            self._send_json({"ok": True, "added": added, "entries": registry.list()})
+            return
+        if action == "remove":
+            path = payload.get("path")
+            if not isinstance(path, str):
+                self.send_error(400, "Bad Request")
+                return
+            self._send_json({"ok": registry.remove(path), "entries": registry.list()})
+            return
+        if action == "move":
+            path = payload.get("path")
+            folder = payload.get("folder")
+            if not isinstance(path, str) or not isinstance(folder, str):
+                self.send_error(400, "Bad Request")
+                return
+            self._send_json({"ok": registry.move(path, folder), "entries": registry.list()})
+            return
+        self.send_error(400, "Bad Request")
+
+    def _send_geofile_content(self, parsed) -> None:
+        """读注册过的地理文件内容，供页面恢复地图时导入。"""
+        raw = parse_qs(parsed.query).get("path", [""])[0]
+        target = self.server.geofiles.content_path(raw)
+        if target is None:
+            self.send_error(404, "Not Found")
+            return
+        try:
+            data = target.read_bytes()
+        except OSError:
+            self.send_error(404, "Not Found")
+            return
+        suffix = target.suffix.lower()
+        mime = MIME_TYPES.get(suffix, "application/octet-stream")
+        self._send_bytes(data, mime)
 
     def _groups_payload(self, parsed) -> dict:
         """时间簇列表；推断出的坐标按请求的基准返回。"""
@@ -1234,8 +1303,9 @@ class LiveHandler(BaseHTTPRequestHandler):
         return {"ok": True, "roots": [str(item) for item in self.server.library.roots]}
 
     def _browse_payload(self, payload: dict) -> dict:
-        """列目录，给「添加文件夹」用。只列目录，不列文件。"""
+        """列目录；带 files=true 时一并列地理文件，给「添加地理文件」用。"""
         raw = str(payload.get("path") or "").strip()
+        with_files = payload.get("files") is True
         if not raw:
             if os.name == "nt":
                 drives = []
@@ -1255,21 +1325,27 @@ class LiveHandler(BaseHTTPRequestHandler):
         if not target.is_dir():
             return {"ok": False, "error": "目录不存在"}
         dirs = []
+        files = []
         try:
             with os.scandir(target) as entries:
                 # 边扫边收，够 500 个就停：不要先把整目录（可能几十万项）排序再截断
                 for entry in entries:
                     try:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            dirs.append({"name": entry.name, "path": entry.path})
+                        elif with_files and entry.is_file(follow_symlinks=False):
+                            from .geofiles import is_geo_file
+
+                            if is_geo_file(Path(entry.path)):
+                                files.append({"name": entry.name, "path": entry.path})
                     except OSError:
                         continue
-                    dirs.append({"name": entry.name, "path": entry.path})
-                    if len(dirs) >= 500:
+                    if len(dirs) >= 500 or len(files) >= 500:
                         break
         except OSError as exc:
             return {"ok": False, "error": f"无法读取：{exc}"}
         dirs.sort(key=lambda item: item["name"].lower())
+        files.sort(key=lambda item: item["name"].lower())
         if target.parent != target:
             parent: str | None = str(target.parent)
         elif os.name == "nt":
@@ -1280,7 +1356,10 @@ class LiveHandler(BaseHTTPRequestHandler):
         else:
             # POSIX 的 / 上一层给 home（空路径在非 Windows 上就是 home）
             parent = str(Path.home())
-        return {"ok": True, "path": str(target), "parent": parent, "dirs": dirs}
+        result = {"ok": True, "path": str(target), "parent": parent, "dirs": dirs}
+        if with_files:
+            result["files"] = files
+        return result
 
     def _handle_browse(self) -> None:
         """列目录。要带 session：目录列表不该被任意页面拿到。"""
@@ -1888,6 +1967,9 @@ def build_server(
     server.poll_ms = poll_ms
     server.session = session
     server.workdir = base
+    from .geofiles import GeoFileRegistry
+
+    server.geofiles = GeoFileRegistry(base)
     server.geocoder = Geocoder(amap_key=amap_key)
     return server
 

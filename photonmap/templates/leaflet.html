@@ -620,6 +620,12 @@ window.addEventListener('message', function (event) {
     map.setView([point.lat, point.lon], data.zoom || 16);
     return;
   }
+  /* 壳页面要求恢复已注册的地理文件（重启后或切引擎后） */
+  if (data.type === 'photonmap:load-geofiles') {
+    geo.clear();
+    geo.loadEntries(data.entries || []);
+    return;
+  }
     /* 就地改位置：在主地图上放一个可拖动的标记 */
   if (data.type === 'photonmap:edit-start') {
     if (!LIVE) return;

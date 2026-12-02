@@ -80,6 +80,7 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `importer.py` / `trash.py` | 导入、回收站 |
 | `server.py` | `PhotoLibrary` + HTTP 服务 + 各种端点 |
 | `geocode.py` | 地址搜索与坐标反查地名（源跟随引擎，反查接口 `/api/geocode/reverse`） |
+| `geofiles.py` | 地理文件注册表：持久化路径与分组到 `geofiles.json`，增删移动都不碰原文件 |
 | `ai.py` | 可选 AI 地名识别 |
 | `launcher.py` | tkinter 启动器 |
 | `folder_picker.py` | 自绘的文件夹选择窗口：左侧列盘符（C:/D:…）、右侧列子目录、底下粘路径 |

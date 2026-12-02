@@ -1035,6 +1035,44 @@ test('视野导出: 导出按钮按地名命名并写入视角', async () => {
   }
 });
 
+test('视野导出: loadEntries 从服务端恢复地理文件与分组', async () => {
+  const El = fakeDom();
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  try {
+    const view = { place: '三亚', lat: 18.25, lon: 109.5, zoom: 14, system: 'wgs84' };
+    const text = Geo.buildViewportGeoJson(
+      [{ name: 'a.jpg', lat: 18.25, lon: 109.5, wgs_lat: 18.25, wgs_lon: 109.5 }],
+      { view }
+    );
+    const fetched = [];
+    const fetcher = async (url) => {
+      fetched.push(url);
+      return { ok: true, text: async () => text };
+    };
+    const emitted = [];
+    const geo = Geo.mount(new El('div'), fakeAdapter(), {
+      convert: (l, o) => ({ lat: l, lon: o }), system: 'wgs84',
+      onPlaces: (places) => emitted.push(places),
+      fetch: fetcher
+    });
+    const result = await geo.loadEntries([
+      { path: 'C:\\trip\\三亚.geojson', folder: '旅行' }
+    ]);
+    assert.equal(result.loaded, 1);
+    assert.deepEqual(result.errors, []);
+    assert.ok(fetched[0].includes('path='));
+    const last = emitted[emitted.length - 1];
+    assert.equal(last[0].place, '三亚');
+    assert.equal(last[0].folder, '旅行');
+    assert.equal(last[0].path, 'C:\\trip\\三亚.geojson');
+    assert.equal(last[0].zoom, 14);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test('视野导出: 导入文件回报地点列表（含文件夹分组）', async () => {
   const El = fakeDom();
   const savedDocument = globalThis.document;

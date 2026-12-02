@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -144,6 +145,84 @@ def test_geocode_reverse_endpoint_returns_label(photo_dir, tmp_path):
         assert data["ok"] is True
         assert data["label"] == "西湖区"
         assert calls == [(30.25, 120.13, "amap")]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geofiles_api_add_move_remove_and_content(photo_dir, tmp_path):
+    """地理文件注册表：增删改只动配置，原文件始终保留。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    geo_file = tmp_path / "西湖.geojson"
+    geo_file.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/geofiles", {
+            "action": "add", "paths": [str(geo_file)], "folder": "旅行",
+            "session": server.session,
+        }) as res:
+            assert json.loads(res.read().decode("utf-8"))["added"] == 1
+
+        data = _get_json(base, "/api/geofiles")
+        assert data["entries"][0]["folder"] == "旅行"
+        assert data["folders"] == ["旅行"]
+
+        with urllib.request.urlopen(
+            base + "/api/geofiles/content?path=" + urllib.parse.quote(str(geo_file))
+        ) as res:
+            assert json.loads(res.read().decode("utf-8"))["type"] == "FeatureCollection"
+
+        with _post_json(base, "/api/geofiles", {
+            "action": "move", "path": str(geo_file), "folder": "出差",
+            "session": server.session,
+        }):
+            pass
+        assert _get_json(base, "/api/geofiles")["entries"][0]["folder"] == "出差"
+
+        with _post_json(base, "/api/geofiles", {
+            "action": "remove", "path": str(geo_file), "session": server.session,
+        }):
+            pass
+        assert _get_json(base, "/api/geofiles")["entries"] == []
+        assert geo_file.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geofiles_content_rejects_unregistered_path(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    other = tmp_path / "secret.geojson"
+    other.write_text("{}", encoding="utf-8")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(
+                base + "/api/geofiles/content?path=" + urllib.parse.quote(str(other))
+            )
+        assert exc.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browse_lists_geo_files_when_requested(photo_dir, tmp_path):
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0)
+    (tmp_path / "x.geojson").write_text("{}", encoding="utf-8")
+    (tmp_path / "y.txt").write_text("x", encoding="utf-8")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with _post_json(base, "/api/browse", {
+            "path": str(tmp_path), "files": True, "session": server.session,
+        }) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        assert [f["name"] for f in data["files"]] == ["x.geojson"]
     finally:
         server.shutdown()
         server.server_close()

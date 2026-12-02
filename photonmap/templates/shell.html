@@ -86,13 +86,23 @@
                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* 导入地理文件后的地点列表：文件夹 → 文件 → 地点名 */
+  #places-head button { margin-left: 4px; padding: 2px 6px; font-size: 11px;
+                        font-family: inherit; background: #1d242b; color: #e8eaed;
+                        border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
+  #places-head button:hover { background: #262e37; }
   #places-list { padding: 0 12px 10px; }
   .place-folder { font-size: 12px; color: #9aa0a6; padding: 6px 4px 3px; }
   .place-file { font-size: 11px; color: #7a828c; padding: 3px 4px 1px 10px;
                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .place-hit { padding: 4px 8px 4px 18px; border-radius: 4px; cursor: pointer; font-size: 12px;
-               color: #e8eaed; }
+  .place-hit { display: flex; align-items: center; gap: 4px; padding: 4px 8px 4px 18px;
+               border-radius: 4px; font-size: 12px; color: #e8eaed; }
+  .place-hit > span { flex: 1; min-width: 0; cursor: pointer;
+                      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .place-hit:hover { background: #1a2028; }
+  .place-act { flex: none; padding: 1px 5px; font-size: 10px; font-family: inherit;
+               color: #9aa0a6; background: transparent; border: 1px solid #2f3740;
+               border-radius: 3px; cursor: pointer; }
+  .place-act:hover { color: #e8eaed; background: #262e37; }
 
   /* 设置里的文件夹管理 */
   #folder-list .folder-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; }
@@ -328,7 +338,10 @@
     <button type="button" id="geo-search-go">搜索</button>
   </div>
   <div id="geo-results"></div>
-  <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span></div>
+  <div class="section" id="places-head" hidden>地点 <span id="places-count">0</span>
+    <button type="button" id="geo-add-file" title="添加地理文件（KML / KMZ / GPX / GeoJSON）">+ 文件</button>
+    <button type="button" id="geo-add-folder" title="添加文件夹下全部地理文件">+ 文件夹</button>
+  </div>
   <div id="places-list"></div>
   <!-- 设置面板放在「待确认定位 / 按时间分组」这些还没定位置的照片之前 -->
   <div id="settings" hidden>
@@ -699,12 +712,40 @@ function gotoPoint(lat, lon, zoom) {
 const placesHead = document.getElementById('places-head');
 const placesCount = document.getElementById('places-count');
 const placesList = document.getElementById('places-list');
+let GEO_PLACES = [];
+let GEO_FOLDERS = [];
+
+/* 地理文件注册表：服务重启后据此恢复地图；增删移动都只改配置，不碰原文件。 */
+async function loadGeoFiles() {
+  try {
+    const res = await fetch('/api/geofiles', { cache: 'no-store' });
+    const data = await res.json();
+    GEO_FOLDERS = data.folders || [];
+    postToFrame({ type: 'photonmap:load-geofiles', entries: data.entries || [] });
+  } catch (err) {
+    /* 服务暂时不可用：下一轮轮询会再试 */
+  }
+}
+
+async function geoAction(action, extra) {
+  const body = Object.assign({ action: action, session: SESSION }, extra || {});
+  const res = await fetch('/api/geofiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  await loadGeoFiles();
+  return data;
+}
 
 function renderPlaces(places) {
+  GEO_PLACES = Array.isArray(places) ? places.slice() : [];
   placesList.textContent = '';
-  const list = Array.isArray(places) ? places.filter(function (p) {
+  const list = GEO_PLACES.filter(function (p) {
     return p && isFinite(Number(p.lat)) && isFinite(Number(p.lon));
-  }) : [];
+  });
   placesHead.hidden = !list.length;
   placesCount.textContent = String(list.length);
   if (!list.length) return;
@@ -721,23 +762,73 @@ function renderPlaces(places) {
       lastFile = null;
     }
     if (place.file && place.file !== lastFile) {
-      const file = document.createElement('div');
-      file.className = 'place-file';
-      file.textContent = place.file;
-      placesList.appendChild(file);
+      const row = document.createElement('div');
+      row.className = 'place-file';
+      row.textContent = place.file;
+      placesList.appendChild(row);
       lastFile = place.file;
     }
     const row = document.createElement('div');
     row.className = 'place-hit';
-    row.textContent = place.place || place.file || '(未命名)';
-    row.title = '跳到 ' + (place.place || place.file || '') + '（缩放 ' +
-                (place.zoom ? place.zoom : '默认') + '）';
-    row.addEventListener('click', function () {
+    const name = document.createElement('span');
+    name.textContent = place.place || place.file || '(未命名)';
+    name.title = '跳到此处（缩放 ' + (place.zoom ? place.zoom : '默认') + '）';
+    name.addEventListener('click', function () {
       gotoPoint(Number(place.lat), Number(place.lon), place.zoom);
     });
+    row.appendChild(name);
+
+    /* 只有注册过的文件才能管理；iframe 里临时拖进来的文件没有 path */
+    if (place.path) {
+      const move = document.createElement('button');
+      move.type = 'button';
+      move.className = 'place-act';
+      move.textContent = '移动';
+      move.title = '跨文件夹归类（不移动磁盘文件）';
+      move.addEventListener('click', async function () {
+        const target = prompt('移到哪个文件夹？（留空则取消分组）', place.folder || '');
+        if (target === null) return;
+        try { await geoAction('move', { path: place.path, folder: target.trim() }); }
+        catch (err) { alert('移动失败：' + err.message); }
+      });
+      row.appendChild(move);
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'place-act';
+      remove.textContent = '移除';
+      remove.title = '只从地图移除，不删除磁盘文件';
+      remove.addEventListener('click', async function () {
+        if (!confirm('从地图移除「' + (place.file || place.path) + '」？磁盘文件不会删除。')) return;
+        try { await geoAction('remove', { path: place.path }); }
+        catch (err) { alert('移除失败：' + err.message); }
+      });
+      row.appendChild(remove);
+    }
     placesList.appendChild(row);
   });
 }
+
+document.getElementById('geo-add-file').addEventListener('click', async function () {
+  const raw = prompt('地理文件路径（KML / KMZ / GPX / GeoJSON，可用分号分隔多个）：');
+  if (!raw || !raw.trim()) return;
+  const paths = raw.split(';').map(function (s) { return s.trim(); }).filter(Boolean);
+  const folder = prompt('归到哪个文件夹？（可留空）', '') || '';
+  try {
+    const data = await geoAction('add', { paths: paths, folder: folder });
+    alert('已添加 ' + data.added + ' 个地理文件（原文件未改动）');
+  } catch (err) { alert('添加失败：' + err.message); }
+});
+
+document.getElementById('geo-add-folder').addEventListener('click', async function () {
+  const raw = prompt('文件夹完整路径（会加入其中全部地理文件，原文件不动）：');
+  if (!raw || !raw.trim()) return;
+  const folder = prompt('显示为哪个分组名？（留空则用文件夹名）', '') || '';
+  try {
+    const data = await geoAction('add', { paths: [raw.trim()], folder: folder });
+    alert('已添加 ' + data.added + ' 个地理文件（原文件未改动）');
+  } catch (err) { alert('添加失败：' + err.message); }
+});
 
 /* 主地图上把单张照片拖到新位置后点「保存」：
    先拿一次性令牌再写入，结果回给地图页决定收起还是恢复原位置。 */
@@ -3063,7 +3154,12 @@ async function poll() {
 }
 
 buildTabs();
+frame.addEventListener('load', function () {
+  /* iframe 重新载入（首次打开、切引擎）后重放已注册的地理文件 */
+  loadGeoFiles();
+});
 frame.src = engineSrc(currentEngine);
+loadGeoFiles();
 poll();
 
 /* 页面关闭 / 跳走时通知本地服务，启动器据此退出（刷新会立刻重连，不会误杀） */
