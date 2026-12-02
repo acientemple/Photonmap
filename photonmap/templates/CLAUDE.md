@@ -62,10 +62,16 @@
 
 ## 导入地理文件与地点侧栏
 
-- **导入入口在左侧栏，不在地图工具列**：左栏「地理文件」一栏有两个按钮——「导入文件」（多选，系统对话框里 Ctrl / Shift 多选）、「导入文件夹」（`webkitdirectory`，整夹连子目录一起收）。原来的「从磁盘添加」（服务端浏览对话框，只登记不复制）已经撤掉，登记入口改成导入后落到服务端的副本。
+- **导入入口在设置面板末尾，不在地图工具列**：设置面板最后一项是「地理文件」，两个按钮——「导入文件」（多选，系统对话框里 Ctrl / Shift 多选）、「导入文件夹」（`webkitdirectory`，整夹连子目录一起收）。原来的「从磁盘添加」（服务端浏览对话框，只登记不复制）已经撤掉，登记入口改成导入后落到服务端的副本。
+- **左栏新增功能一律加在设置面板末尾**：设置面板里已有条目的顺序是 回收站 → 密钥 → 开关 → 照片文件夹 → 地理文件；以后加新功能就往后接，不要插到中间，也不要放回侧栏主区。主区只留「地图切换 / 搜索 / 待确认 / 照片」这类每天都要看的东西。
+- **设置面板里的「照片文件夹」本身是可折叠的**（`<details id="folder-block">`）：平时用不着切文件夹，收起来设置面板短一大截；展开状态存 localStorage。
+- **侧栏宽度的约束**：`SIDE_MIN = 120`、`SIDE_MAX = 窗口宽 - 32`（给地图留一条），宽度存 localStorage（`photonmap.sideWidth`）。
+- **拖动分隔条必须让 iframe 停掉指针事件**（`body.side-dragging #mapframe { pointer-events: none }`）：指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断 —— 这是以前「左右移动不灵活」的真正原因。事件用 Pointer Events，不用 mouse 事件。
+- **吸边有两套入口**：侧栏头部的「靠边」按钮（`#side-dock`）单击收起；收起后左沿留把手（`#side-restore`），单击拉回、拖动直接定宽度。分隔条单击是吸边，双击回到默认宽度 —— 单双击在 pointerup 里判定（`tapCounter`），不听 click：拖完浏览器还会补一个 click，拿它当单击会莫名其妙地吸边。
+- **已定位照片按文件夹分组，默认收起**：展开状态存 localStorage（`photonmap:open-photo-folders`），重画后仍保持；而且**收起时不建里面的照片节点**（`fillItems()` 懒建）—— 几千张照片全建出来，侧栏又长又卡。
 - 浏览器**不提供文件的绝对路径**（`file.path` 已被移除），所以导入的内容必须送到服务端落成副本才谈得上持久化与删除；这也是导入内容以前「刷新即失、删不掉」的根因。
 - `mount()` 维护 `places` 列表：每个成功导入的文件一条，含 place / file / folder / rel / display / path / source / lat / lon / zoom / system；有视角元数据的用文件里的，没有的用要素范围中心、zoom 为空。
-- 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在左栏 `#places-list` 按「文件夹 → 子文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
+- 模板传 `onPlaces` 回调（四个模板都用 `postToParent` 发 `photonmap:places`）；壳页面 `shell.html` 收后在**设置面板末尾**的 `#places-list` 按「文件夹 → 子文件夹 → 文件 → 地点名」渲染，**文字一律 `textContent`**（文件名来自本地磁盘，不可信）。
 - 点地点名 → `gotoPoint(lat, lon, zoom)` → `photonmap:goto` 给 iframe → 地图 `setView` 到该点并恢复导出时的缩放；无 zoom 时用默认 16。
 
 ### 地理文件管理（持久化）

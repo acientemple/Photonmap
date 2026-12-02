@@ -17,6 +17,7 @@ $CLAUDE_JOB_DIR/
 .superpowers/
 .playwright-mcp/
 .claude/
+.workbuddy/
 
 # 内部规划文档（含本机路径）
 docs/superpowers/

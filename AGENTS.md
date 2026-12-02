@@ -61,6 +61,13 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **侧栏地点行显示文件名，不显示文件内部记的地名**：KML `ExtendedData` 里的地名是导出时写的
   （常是用户改名前的旧名），显示跟文件名走；`addPlace()` 的 `name` 字段供显示，
   `place` 只在悬停提示里出现。
+- **左栏新增功能一律加在设置面板末尾**：设置面板（`#settings`）里的条目顺序是
+  回收站 → 密钥 → 开关 → 照片文件夹 → 地理文件；以后加新功能就往后接，
+  不要插到中间，也不要放回侧栏主区。主区只留每天都要看的东西。
+- **拖动侧栏分隔条时必须让 iframe 停掉指针事件**（`body.side-dragging #mapframe { pointer-events: none }`）：
+  指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断 —— 这是以前
+  「左右移动不灵活」的真正原因。事件用 Pointer Events，单双击在 pointerup 里判定，
+  不听 click（拖完浏览器会补一个 click，拿它当单击会莫名其妙地吸边）。
 - **改了 `templates/` 或任何源码后，要让用户用新 exe 必须重跑 `.\build_exe.ps1`**，
   否则 `dist/PhotonMap/_internal/` 里还是旧代码（打包产物是 onedir 目录）。
 - **双击启动的进程拿不到 `setx` 写的用户级环境变量**（继承的是资源管理器的环境块），

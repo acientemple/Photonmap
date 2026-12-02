@@ -95,7 +95,9 @@
 
 - 三套 SDK iframe 隔离，postMessage 通信，只认同源消息。
 - 消息：`pending-click`、`goto`、`move-photos`、`drag-move`、`move-result`、`thumb-ready`。
-- 侧栏宽度可拖、单击吸边；`#mapframe` 宽度自己算（`calc(100% - var(--side-w) - 6px)`）。
+- 侧栏宽度可拖（120px ~ 窗口宽-32），单击吸边、双击回默认宽度；`#mapframe` 宽度自己算（`calc(100% - var(--side-w) - var(--split-w))`）。拖动期间给 iframe 加 `pointer-events: none`，否则指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断。
+- **侧栏结构**：主区只留地图切换、搜索、待确认、照片；其余（回收站、密钥、开关、照片文件夹、地理文件）都在齿轮打开的设置面板里，且**新功能一律加在面板末尾**。
+- **吸边入口**：侧栏头部「靠边」按钮（`#side-dock`）单击收起；收起后左沿留把手（`#side-restore`），单击拉回、拖动直接定宽度。单双击在 pointerup 里判定，不听 click。
 - 模板变量：`asset_prefix`、`coord_system`、`tiles`、`pending`、`version`、`poll_ms`。
 
 ## 地理文件注册表（`geofiles.py`）
@@ -220,6 +222,14 @@ with open_oriented(path, max_size=320) as img:   # imaging.py
 - `video_meta.probe_video()` 一次扫描拿到编码、宽高、音频类型，
   按 `(路径, 修改时间, 大小)` 缓存。旧路径一次请求要扫三遍 MP4 的 box 树。
 - livp 内嵌视频用 `extract_livp_video_to()` 流式落盘，不整个读进内存。
+
+### 侧栏渲染
+
+- 已定位照片按文件夹分组，**默认收起**（`details.photo-folder`）：展开状态存
+  localStorage（`photonmap:open-photo-folders`），列表每轮重画后仍保持。
+- **收起时不建里面的照片节点**（`fillItems()` 懒建，展开时才填）：几千张照片
+  一次全建出来，侧栏既长又卡，而用户多数时候只想看文件夹名字。
+- 设置面板里的「照片文件夹」是 `<details>`，同样默认收起、状态存 localStorage。
 
 ## CLI
 
