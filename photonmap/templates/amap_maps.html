@@ -4,10 +4,14 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>照片地图 · 高德地图</title>
+<!-- 预建连：在解析阶段就建立 DNS/TCP/TLS，脚本真正请求时零等待 -->
+<link rel="preconnect" href="https://webapi.amap.com" crossorigin>
+<link rel="dns-prefetch" href="https://webapi.amap.com">
 {% if not options.amap_js_key %}
 <style>
   #warn { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 5;
           background: #fff3cd; color: #664d03; padding: 10px 16px; border-radius: 6px; font-size: 13px; }
+  #pm-loading { display: none; }
 </style>
 {% endif %}
 <link rel="stylesheet" href="{{ asset_prefix }}/photo_map.css" />
@@ -21,6 +25,18 @@
   #side h1 { font-size: 15px; padding: 14px 16px; margin: 0; font-weight: 600; }
   #side p.count { font-size: 12px; color: #9aa0a6; padding: 0 16px 12px; margin: 0; }
   {% endif %}
+  /* SDK 加载中占位层：脚本下载/执行期间显示，就绪后 JS 隐藏 */
+  #pm-loading {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #fafafa; color: #555; font-size: 14px; z-index: 10;
+    transition: opacity 0.2s, visibility 0.2s;
+  }
+  #pm-loading.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+  #pm-loading .spinner {
+    width: 28px; height: 28px; border: 3px solid #ddd; border-top-color: #1a73e8;
+    border-radius: 50%; animation: pm-spin 0.8s linear infinite; margin-right: 10px;
+  }
+  @keyframes pm-spin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -43,46 +59,445 @@
   <button type="button" class="pm-drag-cancel">取消</button>
 </div>
 
+<!-- SDK 加载中提示：就绪回调里移 .hidden -->
+<div id="pm-loading" role="status" aria-live="polite">
+  <div class="spinner" aria-hidden="true"></div>
+  <span>正在加载高德地图…</span>
+</div>
+
 {% if options.amap_js_key %}
 <!-- 安全密钥必须在高德脚本之前设置：window._AMapSecurityConfig 要先于脚本生效 -->
 <script>
   window._AMapSecurityConfig = { securityJsCode: "{{ options.amap_js_code }}" };
 </script>
-<script src="https://webapi.amap.com/maps?v=2.0&key={{ options.amap_js_key }}&plugin=AMap.ToolBar,AMap.MapType,AMap.Scale"></script>
 {% endif %}
 <script src="{{ asset_prefix }}/photo_map.js"></script>
 <script src="{{ asset_prefix }}/geo_import.js"></script>
 <script>
-const LIVE = {{ options.live|tojson }};
-/* 发给父页面的目标 origin：静态导出走 file:// 时只能 '*' */
-const PARENT_ORIGIN = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
-  ? window.location.origin : '*';
-/* 只向同源父页面发消息：静态导出是 file://（origin 不透明），
-   这时把坐标/照片 key 发给任意嵌入者会泄漏数据 */
+/* ---- SDK 异步加载器（就绪后自动调用 window._pmOnAMapReady） ---- */
+(function () {
+  var key = "{{ options.amap_js_key }}";
+  if (!key) return; // 无 Key 时不加载，页面会显示 warn 提示
+
+  var LOAD_TIMEOUT_MS = 15000;
+  var script = document.createElement('script');
+  var timer = null;
+  var done = false;
+
+  function finish(err) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    var loading = document.getElementById('pm-loading');
+    if (loading) loading.classList.add('hidden');
+
+    if (err) {
+      // 失败兜底：把错误写到页面，避免白屏无提示
+      var msg = err.message || String(err);
+      var warn = document.getElementById('warn');
+      if (!warn) {
+        warn = document.createElement('div');
+        warn.id = 'warn';
+        warn.style.cssText = 'position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:5;background:#f8d7da;color:#721c24;padding:10px 16px;border-radius:6px;font-size:13px;';
+        document.body.insertBefore(warn, document.body.firstChild);
+      }
+      warn.textContent = '高德地图加载失败：' + msg + '（请检查网络或 Key 配置）';
+      return;
+    }
+    // 成功：触发主逻辑就绪回调
+    if (typeof window._pmOnAMapReady === 'function') {
+      window._pmOnAMapReady();
+    }
+  }
+
+  script.onload = function () { finish(); };
+  script.onerror = function () { finish(new Error('脚本下载失败')); };
+  timer = setTimeout(function () { finish(new Error('加载超时 ' + LOAD_TIMEOUT_MS + 'ms')); }, LOAD_TIMEOUT_MS);
+
+  // 官方异步加载契约：callback=initAMap -> 全局 initAMap() 被调用
+  window.initAMap = function () { finish(); };
+  script.src = 'https://webapi.amap.com/maps?v=2.0&key=' + encodeURIComponent(key) +
+    '&plugin=AMap.ToolBar,AMap.MapType,AMap.Scale&callback=initAMap';
+  document.head.appendChild(script);
+})();
+</script>
+<script>
+/* ---- 消息缓冲：SDK 就绪前收到的 postMessage 先存队列，就绪后回放 ---- */
+var _pmMsgBuffer = [];
+var _pmMsgFlushed = false;
 function postToParent(message) {
   if (window.parent === window) return;
   if (PARENT_ORIGIN === '*') return;
+  if (!_pmMsgFlushed) {
+    _pmMsgBuffer.push(message);
+    return;
+  }
   window.parent.postMessage(message, PARENT_ORIGIN);
 }
+function _pmFlushBuffer() {
+  _pmMsgFlushed = true;
+  _pmMsgBuffer.forEach(function (m) { window.parent.postMessage(m, PARENT_ORIGIN); });
+  _pmMsgBuffer = [];
+}
 
-let PHOTOS = {{ photos|tojson }};
-const PENDING = {{ (pending or [])|tojson }};
-const COORD_LABEL = {{ coord_label|tojson }};
-const COORD_SYSTEM = {{ coord_system|tojson }};
-const POLL_MS = {{ poll_ms|tojson }};
+/* ---- 主逻辑：SDK 就绪回调里执行 ---- */
+window._pmOnAMapReady = function () {
+  const LIVE = {{ options.live|tojson }};
+  /* 发给父页面的目标 origin：静态导出走 file:// 时只能 '*' */
+  const PARENT_ORIGIN = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
+    ? window.location.origin : '*';
 
-const list = document.getElementById('list');
-const lightbox = new PhotoMap.Lightbox(PHOTOS, { coordLabel: COORD_LABEL, mapLabel: COORD_LABEL });
+  let PHOTOS = {{ photos|tojson }};
+  const PENDING = {{ (pending or [])|tojson }};
+  const COORD_LABEL = {{ coord_label|tojson }};
+  const COORD_SYSTEM = {{ coord_system|tojson }};
+  const POLL_MS = {{ poll_ms|tojson }};
 
-/* 导入的地理要素：记着才能整层显隐 */
-const geoHandles = [];
+  const list = document.getElementById('list');
+  const lightbox = new PhotoMap.Lightbox(PHOTOS, { coordLabel: COORD_LABEL, mapLabel: COORD_LABEL });
 
-/* 高德的地图：境内数据是 GCJ-02 */
-const map = new AMap.Map('map', {
-  zoom: 2,
-  center: [0, 0],
-  viewMode: '2D'
-});
+  /* 导入的地理要素：记着才能整层显隐 */
+  const geoHandles = [];
+
+  /* 高德的地图：境内数据是 GCJ-02 */
+  const map = new AMap.Map('map', {
+    zoom: 2,
+    center: [0, 0],
+    viewMode: '2D'
+  });
+
+  /* 高德官方的控件：工具条（左下）、比例尺（右下）、路网/卫星切换（右上） */
+  map.plugin(['AMap.ToolBar', 'AMap.MapType', 'AMap.Scale'], function () {
+    map.addControl(new AMap.ToolBar({ position: 'LB' }));
+    map.addControl(new AMap.Scale({ position: 'RB' }));
+    map.addControl(new AMap.MapType({ defaultType: 0, position: 'RT' }));
+  });
+
+  /* 地图适配器：把三套地图各自的坐标/像素 API 抹平成同一套接口。
+     高德的坐标数组是 [lng, lat]，和本项目内部的 (lat, lon) 相反 —— 翻转只在这里做。 */
+  const adapter = {
+    container: document.getElementById('map'),
+    getZoom: function () { return map.getZoom(); },
+    toPixel: function (lat, lon) {
+      const pixel = map.lngLatToContainer(new AMap.LngLat(lat, lon));
+      return { x: pixel.x, y: pixel.y };
+    },
+    fromPixel: function (x, y) {
+      const ll = map.containerToLngLat(new AMap.Pixel(x, y));
+      return { lat: ll.lat, lon: ll.lng };
+    },
+    createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
+      const markerSrc = photo.marker || (photo.kind === 'video' ? PhotoMap.VIDEO_PLACEHOLDER : '');
+      const marker = new AMap.Marker({
+        position: [lon, lat],
+        content: '<img class="pm-marker-img" loading="lazy" decoding="async" src="' +
+          PhotoMap.esc(markerSrc) + '" alt="" />',
+        offset: new AMap.Pixel(-32, -32),
+        zIndex: zIndexOffset || 0,
+        cursor: 'pointer'
+      });
+      marker.on('click', onClick);
+      map.add(marker);
+      return marker;
+    },
+    createVideoMarker: function (lat, lon, photo, onClick) {
+      const markerSrc = photo.marker || PhotoMap.VIDEO_PLACEHOLDER;
+      const marker = new AMap.Marker({
+        position: [lon, lat],
+        content: '<img class="pm-marker-img pm-video-marker" loading="lazy" decoding="async" src="' +
+          PhotoMap.esc(markerSrc) + '" alt="" />',
+        offset: new AMap.Pixel(-32, -32),
+        cursor: 'pointer'
+      });
+      marker.on('click', onClick);
+      map.add(marker);
+      return marker;
+    },
+    setMarkerPosition: function (marker, lat, lon) { marker.setPosition([lon, lat]); },
+    setMarkerDraggable: function (marker, draggable, onDrop) {
+      if (!marker) return;
+      if (draggable) {
+        marker.setDraggable(true);
+        marker.on('dragend', function () {
+          const position = marker.getPosition();
+          onDrop({ lat: position.lat, lon: position.lng });
+        });
+      } else {
+        marker.setDraggable(false);
+      }
+    },
+    setMarkerVisible: function (marker, visible) {
+      if (visible) marker.show();
+      else marker.hide();
+    },
+    removeMarker: function (marker) { map.remove(marker); },
+    onZoomChange: function (cb) {
+      map.on('zoomend', cb);
+      return function () { map.off('zoomend', cb); };
+    },
+    onMove: function (cb) {
+      map.on('mapmove', cb);
+      return function () { map.off('mapmove', cb); };
+    },
+    /* ---------------- 导入的地理内容 ---------------- */
+    createGeoPoint: function (lat, lon, style, onClick) {
+      const marker = new AMap.Marker({
+        position: [lon, lat],
+        content: '<div class="pm-geo-dot"></div>',
+        offset: new AMap.Pixel(-6, -6),
+        cursor: 'pointer'
+      });
+      if (onClick) marker.on('click', onClick);
+      map.add(marker);
+      geoHandles.push(marker);
+      return marker;
+    },
+    createGeoLine: function (coords, style) {
+      const line = new AMap.Polyline({
+        path: coords.map(function (c) { return [c[1], c[0]]; }),
+        strokeColor: style.color,
+        strokeWeight: style.width,
+        strokeOpacity: 0.9,
+        zIndex: 50
+      });
+      map.add(line);
+      geoHandles.push(line);
+      return line;
+    },
+    createGeoArea: function (coords, style) {
+      const area = new AMap.Polygon({
+        path: coords.map(function (c) { return [c[1], c[0]]; }),
+        strokeColor: style.color,
+        strokeWeight: style.width,
+        fillColor: style.fill,
+        fillOpacity: 0.35,
+        zIndex: 40
+      });
+      map.add(area);
+      geoHandles.push(area);
+      return area;
+    },
+    removeGeo: function (handle) {
+      map.remove(handle);
+      const index = geoHandles.indexOf(handle);
+      if (index >= 0) geoHandles.splice(index, 1);
+    },
+    fitBounds: function (minLat, minLon, maxLat, maxLon) {
+      map.setFitView([
+        new AMap.LngLat(minLat, minLon),
+        new AMap.LngLat(maxLat, maxLon)
+      ], false, [60, 60, 60, 60]);
+    },
+    setGeoVisible: function (visible) {
+      geoHandles.forEach(function (handle) {
+        if (visible) handle.show();
+        else handle.hide();
+      });
+    }
+  };
+
+  /* 导入地理文件：解析与绘制都在 geo_import.js 里 */
+  const geo = PhotoMap.Geo.mount(document.getElementById('map'), adapter, {
+    convert: PhotoMap.coord.convert,
+    system: COORD_SYSTEM,
+    live: LIVE,
+    /* serve 模式 PHOTOS 会被整体替换，导出时现取，不能用挂载时的引用 */
+    getPhotos: function () { return PHOTOS; },
+    /* 有服务端：导入统一入库到服务端注册表（重启后仍在），
+       文件本体由地图页递给壳页面 */
+    persist: true,
+    /* 地图左上角「导入」按钮选好的文件交给壳页面入库。
+       相对路径单独带上：postMessage 的结构化克隆不保留 webkitRelativePath。 */
+    onPickFiles: function (files) {
+      postToParent({ type: 'photonmap:geo-files-picked', files: files });
+    },
+    /* 导入的地点列表交给壳页面显示在左侧栏 */
+    onPlaces: function (places) { postToParent({ type: 'photonmap:places', places: places }); }
+  });
+
+  /* ---------------------------------------------------------------- 右键菜单
+     只有 live 模式有写盘的通路：菜单画在 iframe 里，动作一律 postToParent 交给壳页面。 */
+  let suppressMapMenuUntil = 0;
+  const menu = LIVE ? new PhotoMap.ContextMenu() : null;
+
+  function copyCoord(lat, lon) {
+    const text = Number(lat).toFixed(6) + ', ' + Number(lon).toFixed(6);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { PhotoMap.toast('已复制坐标 ' + text); },
+        function () { PhotoMap.toast('坐标 ' + text); }
+      );
+    } else {
+      PhotoMap.toast('坐标 ' + text);
+    }
+  }
+
+  function photoMenu(clientX, clientY, photo, pending) {
+    if (!menu || !photo || !photo.key) return;
+    suppressMapMenuUntil = Date.now() + 250;
+    const point = pending ? photo.candidate : photo;
+    menu.open(clientX, clientY, [
+      { label: pending ? '定位到这里…' : '改动位置', onSelect: function () {
+          postToParent({ type: 'photonmap:edit-location', key: photo.key });
+        } },
+      { label: '复制坐标',
+        disabled: !(point && isFinite(point.lat) && isFinite(point.lon)),
+        onSelect: function () { copyCoord(point.lat, point.lon); } },
+      { label: '删除照片', danger: true, onSelect: function () {
+          postToParent({ type: 'photonmap:trash-photos', keys: [photo.key] });
+        } }
+    ]);
+  }
+
+  if (LIVE) {
+    const container = document.getElementById('map');
+    container.addEventListener('contextmenu', function (event) {
+      event.preventDefault();
+      if (Date.now() < suppressMapMenuUntil) return;
+      const rect = container.getBoundingClientRect();
+      const point = adapter.fromPixel(event.clientX - rect.left, event.clientY - rect.top);
+      if (!point) return;
+      menu.open(event.clientX, event.clientY, [
+        { label: '在这里添加照片', onSelect: function () {
+            postToParent({
+              type: 'photonmap:add-photos',
+              lat: point.lat, lon: point.lon, system: COORD_SYSTEM
+            });
+          } },
+        { label: '复制坐标', onSelect: function () { copyCoord(point.lat, point.lon); } }
+      ]);
+    });
+  }
+
+  /* 就地改位置用的标记 */
+  let editMarker = null;
+  function removeEditMarker() {
+    if (editMarker) { map.remove(editMarker); editMarker = null; }
+  }
+
+  let currentCluster = null;
+  /* 打开胶卷时的缩放级别：「返回」回到它，不把地图缩小 */
+  let stripZoomBefore = null;
+
+  const strip = new PhotoMap.Filmstrip(PHOTOS, {
+    onPick: function (k, photoIndex, indices) {
+      const group = (indices && indices.length) ? indices : [photoIndex];
+      const subset = group.map(function (idx) { return PHOTOS[idx]; }).filter(Boolean);
+      const at = group.indexOf(photoIndex);
+      lightbox.setPhotos(subset, at >= 0 ? at : 0);
+    },
+    onClose: function () { currentCluster = null; },
+    onReturn: function () {
+      if (!currentCluster || !currentCluster.length) return;
+      const pts = currentCluster.map(function (i) { return PHOTOS[i]; }).filter(Boolean);
+      if (!pts.length) return;
+      /* 回到打开胶卷时的缩放级别，只挪位置不缩小 */
+      const zoom = stripZoomBefore === null ? map.getZoom() : stripZoomBefore;
+      if (pts.length === 1) {
+        map.setZoomAndCenter(zoom, [pts[0].lon, pts[0].lat]);
+        return;
+      }
+      const lng = pts.reduce(function (a, p) { return a + p.lon / pts.length; }, 0);
+      const lat = pts.reduce(function (a, p) { return a + p.lat / pts.length; }, 0);
+      map.setZoomAndCenter(zoom, [lng, lat]);
+    }
+  });
+
+  /* 聚类视图：把同一坐标的多张照片合并显示，放大到一定级别自动散开 */
+  const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
+    onSelect: function (photoIndex, indices, scoped) {
+      /* 聚类用的是可能被过滤的 activePhotos，胶片栏按 PHOTOS 下标取照片 */
+      const index = PHOTOS.indexOf(activePhotos[photoIndex]);
+      if (list && index >= 0) PhotoMap.highlight(list, index);
+      if (scoped) {
+        /* 散开的簇（圈内）：直接以子集打开灯箱，不弹胶卷 */
+        const mapped = indices
+          .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
+          .filter(function (i) { return i >= 0; });
+        const at = mapped.indexOf(index);
+        lightbox.setPhotos(mapped.map(function (i) { return PHOTOS[i]; }), at >= 0 ? at : 0);
+        return;
+      }
+      if (indices.length < 2) {
+        lightbox.open(index);
+        return;
+      }
+      const mapped = indices
+        .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
+        .filter(function (i) { return i >= 0; });
+      currentCluster = mapped;
+      strip.open(mapped);
+    },
+    createMarker: adapter.createMarker,
+    createVideoMarker: adapter.createVideoMarker,
+    setMarkerVisible: adapter.setMarkerVisible,
+    removeMarker: adapter.removeMarker,
+    setMarkerPosition: adapter.setMarkerPosition
+  });
+
+  /* serve 模式：父页面推送完整 PHOTOS 替换 */
+  window.addEventListener('message', function (event) {
+    if (event.origin !== PARENT_ORIGIN && PARENT_ORIGIN !== '*') return;
+    const data = event.data;
+    if (!data || !data.type) return;
+
+    if (data.type === 'photonmap:photos') {
+      PHOTOS = data.photos;
+      lightbox.setPhotos(PHOTOS);
+      clusterView.update(PHOTOS);
+    } else if (data.type === 'photonmap:pending') {
+      clusterView.setPending(data.pending || []);
+    } else if (data.type === 'photonmap:coord-system') {
+      clusterView.setCoordSystem(data.system);
+    } else if (data.type === 'photonmap:edit-location') {
+      const photo = PHOTOS.find(function (p) { return p.key === data.key; });
+      if (!photo) return;
+      removeEditMarker();
+      editMarker = adapter.createMarker(data.lat, data.lon, photo, function () {}, -1);
+      map.setCenter([data.lon, data.lat]);
+    } else if (data.type === 'photonmap:load-geofiles') {
+      if (data.geofiles) {
+        geo.clear();
+        data.geofiles.forEach(function (gf) { geo.addGeoFile(gf); });
+      }
+    } else if (data.type === 'photonmap:toggle-geo') {
+      adapter.setGeoVisible(data.visible);
+    } else if (data.type === 'photonmap:add-photos') {
+      // serve 模式由壳页面处理
+    }
+  });
+
+  /* 侧栏列表：列表项点击 -> 高亮对应标记 */
+  if (list) {
+    PhotoMap.List.mount(list, PHOTOS, {
+      coordLabel: COORD_LABEL,
+      getMarker: function (i) { return clusterView.getMarker(i); },
+      onSelect: function (i) { clusterView.select(i); }
+    });
+  }
+
+  /* 待确认视图：PENDING 为空时不挂载 */
+  if (PENDING && PENDING.length) {
+    PhotoMap.Pending.mount(document.getElementById('map'), adapter, PENDING, {
+      coordLabel: COORD_LABEL,
+      onConfirm: function (candidate) {
+        postToParent({ type: 'photonmap:confirm-pending', candidate: candidate });
+      }
+    });
+  }
+
+  /* 恢复父页面可能已缓存的地理文件 */
+  window.addEventListener('message', function (event) {
+    if (event.origin !== PARENT_ORIGIN && PARENT_ORIGIN !== '*') return;
+    const data = event.data;
+    if (data && data.type === 'photonmap:restore-geofiles' && data.geofiles) {
+      data.geofiles.forEach(function (gf) { geo.addGeoFile(gf); });
+    }
+  });
+
+  /* 刷新缓冲区：SDK 就绪后把之前收到的消息回放给父页面 */
+  _pmFlushBuffer();
+};
 
 /* 高德官方的控件：工具条（左下）、比例尺（右下）、路网/卫星切换（右上） */
 map.plugin(['AMap.ToolBar', 'AMap.MapType', 'AMap.Scale'], function () {
@@ -383,10 +798,10 @@ const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
     strip.open(group);
   },
   onDrag: LIVE ? function (photoIndex, point) {
-    onPhotoDragged(photoIndex, point);
+    onPhotoDragged(PHOTOS.indexOf(activePhotos[photoIndex]), point);
   } : null,
   onMarkerContext: LIVE ? function (index, cx, cy) {
-    photoMenu(cx, cy, PHOTOS[index], false);
+    photoMenu(cx, cy, activePhotos[index], false);
   } : null
 });
 

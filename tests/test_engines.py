@@ -423,3 +423,104 @@ def test_shell_has_amap_js_key_inputs(photo_dir, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _map_page(base, route):
+    with urllib.request.urlopen(base + route) as res:
+        return res.read().decode("utf-8")
+
+
+def test_amap_js_uses_async_sdk_loading(photo_dir, tmp_path):
+    """高德官方页面的 SDK 必须异步加载。
+
+    原先是一个同步 <script src="https://webapi.amap.com/maps?...">，挡在本地脚本
+    之前：浏览器得等这份外网脚本下载执行完才继续解析页面，国内网络下整页白屏
+    好几秒。现在改成动态插入 + 官方 callback 异步加载。
+    """
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0,
+                          amap_js_key="KEY123", amap_js_code="CODE456")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        page = _map_page(base, "/map/amap-js")
+
+        # 不能还有同步的 SDK script 标签
+        assert 'script src="https://webapi.amap.com' not in page
+        assert '<script src="https://webapi.amap.com' not in page
+
+        # 异步加载契约
+        assert "callback=initAMap" in page
+        assert "window.initAMap = function" in page
+        assert "document.createElement('script')" in page
+        assert "document.head.appendChild(script)" in page
+
+        # 预建连、加载占位、失败兜底
+        assert 'rel="preconnect" href="https://webapi.amap.com"' in page
+        assert 'rel="dns-prefetch" href="https://webapi.amap.com"' in page
+        assert 'id="pm-loading"' in page
+        assert "正在加载高德地图" in page
+        assert "LOAD_TIMEOUT_MS" in page
+
+        # 主逻辑包在就绪回调里，且回调在最外层定义（异步脚本可能先于它返回）
+        assert "window._pmOnAMapReady = function" in page
+        assert "const map = new AMap.Map(" in page
+        # 安全密钥仍要先于 SDK 生效
+        assert page.index("_AMapSecurityConfig") < page.index("callback=initAMap")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_baidu_uses_async_sdk_loading(photo_dir, tmp_path):
+    """百度页面的 SDK 同样改成异步加载。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0,
+                          baidu_ak="BAIDUAK")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        page = _map_page(base, "/map/baidu")
+
+        assert 'script src="https://api.map.baidu.com' not in page
+        assert '<script type="text/javascript" src="https://api.map.baidu.com' not in page
+
+        assert "callback=initBaidu" in page
+        assert "window.initBaidu = function" in page
+        assert "document.createElement('script')" in page
+        assert "document.head.appendChild(script)" in page
+
+        assert 'rel="preconnect" href="https://api.map.baidu.com"' in page
+        assert 'rel="dns-prefetch" href="https://api.map.baidu.com"' in page
+        assert 'id="pm-loading"' in page
+        assert "正在加载百度地图" in page
+        assert "LOAD_TIMEOUT_MS" in page
+
+        assert "window._pmOnBaiduReady = function" in page
+        assert 'const map = new BMap.Map("map")' in page
+        assert "BAIDUAK" in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_map_pages_buffer_messages_until_sdk_ready(photo_dir, tmp_path):
+    """SDK 异步后，父页面可能在 iframe load 后立刻发消息，此时订阅还没建好。
+    两个页面都要把就绪前要发给父页面的消息先缓冲，就绪后再回放。"""
+    server = build_server(photo_dir, TILES, workdir=tmp_path / "work", port=0,
+                          amap_js_key="K", amap_js_code="C", baidu_ak="A")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        for route in ("/map/amap-js", "/map/baidu"):
+            page = _map_page(base, route)
+            assert "_pmMsgBuffer" in page, route
+            assert "_pmMsgFlushed" in page, route
+            assert "_pmFlushBuffer()" in page, route
+            # 回放必须在就绪回调内调用（SDK 那时才可用）
+            ready = ("_pmOnAMapReady" if "amap" in route else "_pmOnBaiduReady")
+            assert page.index(ready + " = function") < page.index("_pmFlushBuffer();")
+    finally:
+        server.shutdown()
+        server.server_close()

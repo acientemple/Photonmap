@@ -4,10 +4,14 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>照片地图 · 百度地图</title>
+<!-- 预建连：在解析阶段就建立 DNS/TCP/TLS -->
+<link rel="preconnect" href="https://api.map.baidu.com" crossorigin>
+<link rel="dns-prefetch" href="https://api.map.baidu.com">
 {% if not options.ak %}
 <style>
   #warn { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 5;
           background: #fff3cd; color: #664d03; padding: 10px 16px; border-radius: 6px; font-size: 13px; }
+  #pm-loading { display: none; }
 </style>
 {% endif %}
 <link rel="stylesheet" href="{{ asset_prefix }}/photo_map.css" />
@@ -21,6 +25,18 @@
   #side h1 { font-size: 15px; padding: 14px 16px; margin: 0; font-weight: 600; }
   #side p.count { font-size: 12px; color: #9aa0a6; padding: 0 16px 12px; margin: 0; }
   {% endif %}
+  /* SDK 加载中占位层 */
+  #pm-loading {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #fafafa; color: #555; font-size: 14px; z-index: 10;
+    transition: opacity 0.2s, visibility 0.2s;
+  }
+  #pm-loading.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+  #pm-loading .spinner {
+    width: 28px; height: 28px; border: 3px solid #ddd; border-top-color: #1a73e8;
+    border-radius: 50%; animation: pm-spin 0.8s linear infinite; margin-right: 10px;
+  }
+  @keyframes pm-spin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -41,234 +57,298 @@
   <button type="button" class="pm-drag-cancel">取消</button>
 </div>
 
-<script type="text/javascript" src="https://api.map.baidu.com/api?v=3.0&ak={{ options.ak }}"></script>
+<!-- SDK 加载中提示：就绪回调里移 .hidden -->
+<div id="pm-loading" role="status" aria-live="polite">
+  <div class="spinner" aria-hidden="true"></div>
+  <span>正在加载百度地图…</span>
+</div>
+
 <script src="{{ asset_prefix }}/photo_map.js"></script>
 <script src="{{ asset_prefix }}/geo_import.js"></script>
 <script>
-const LIVE = {{ options.live|tojson }};
-/* 发给父页面的目标 origin：静态导出走 file:// 时只能 '*' */
-const PARENT_ORIGIN = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
-  ? window.location.origin : '*';
-/* 只向同源父页面发消息：静态导出是 file://（origin 不透明），
-   这时把坐标/照片 key 发给任意嵌入者会泄漏数据 */
+/* ---- SDK 异步加载器（就绪后自动调用 window._pmOnBaiduReady） ---- */
+(function () {
+  var ak = "{{ options.ak }}";
+  if (!ak) return; // 无 AK 时不加载，页面会显示 warn 提示
+
+  var LOAD_TIMEOUT_MS = 15000;
+  var script = document.createElement('script');
+  var timer = null;
+  var done = false;
+
+  function finish(err) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    var loading = document.getElementById('pm-loading');
+    if (loading) loading.classList.add('hidden');
+
+    if (err) {
+      var msg = err.message || String(err);
+      var warn = document.getElementById('warn');
+      if (!warn) {
+        warn = document.createElement('div');
+        warn.id = 'warn';
+        warn.style.cssText = 'position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:5;background:#f8d7da;color:#721c24;padding:10px 16px;border-radius:6px;font-size:13px;';
+        document.body.insertBefore(warn, document.body.firstChild);
+      }
+      warn.textContent = '百度地图加载失败：' + msg + '（请检查网络或 AK 配置）';
+      return;
+    }
+    // 成功：触发主逻辑就绪回调
+    if (typeof window._pmOnBaiduReady === 'function') {
+      window._pmOnBaiduReady();
+    }
+  }
+
+  script.onload = function () { finish(); };
+  script.onerror = function () { finish(new Error('脚本下载失败')); };
+  timer = setTimeout(function () { finish(new Error('加载超时 ' + LOAD_TIMEOUT_MS + 'ms')); }, LOAD_TIMEOUT_MS);
+
+  // 百度 v3.0 官方异步加载契约：callback=initBaidu -> 全局 initBaidu() 被调用
+  window.initBaidu = function () { finish(); };
+  script.src = 'https://api.map.baidu.com/api?v=3.0&ak=' + encodeURIComponent(ak) + '&callback=initBaidu';
+  document.head.appendChild(script);
+})();
+</script>
+<script>
+/* ---- 消息缓冲：SDK 就绪前收到的 postMessage 先存队列，就绪后回放 ---- */
+var _pmMsgBuffer = [];
+var _pmMsgFlushed = false;
 function postToParent(message) {
   if (window.parent === window) return;
   if (PARENT_ORIGIN === '*') return;
+  if (!_pmMsgFlushed) {
+    _pmMsgBuffer.push(message);
+    return;
+  }
   window.parent.postMessage(message, PARENT_ORIGIN);
 }
-
-let PHOTOS = {{ photos|tojson }};
-let PENDING = {{ (pending or [])|tojson }};
-const COORD_LABEL = {{ coord_label|tojson }};
-const COORD_SYSTEM = {{ coord_system|tojson }};
-const POLL_MS = {{ poll_ms|tojson }};
-
-const map = new BMap.Map("map");
-map.enableScrollWheelZoom(true);
-map.addControl(new BMap.NavigationControl());
-map.addControl(new BMap.ScaleControl());
-
-/* 底图类型：普通 / 卫星 / 混合。
-   MapTypeControl 需要先 setCurrentCity 才会出现。 */
-try {
-  map.setCurrentCity("北京");
-  map.addControl(new BMap.MapTypeControl({
-    type: BMAP_MAPTYPE_CONTROL_DROPDOWN,
-    mapTypeIds: [BMAP_NORMAL_MAP, BMAP_SATELLITE_MAP, BMAP_HYBRID_MAP]
-  }));
-} catch (err) {
-  /* 控件不可用时不影响其它功能 */
+function _pmFlushBuffer() {
+  _pmMsgFlushed = true;
+  _pmMsgBuffer.forEach(function (m) { window.parent.postMessage(m, PARENT_ORIGIN); });
+  _pmMsgBuffer = [];
 }
 
-const list = document.getElementById('list');
-const lightbox = new PhotoMap.Lightbox(PHOTOS, { coordLabel: COORD_LABEL, mapLabel: COORD_LABEL });
+/* ---- 主逻辑：SDK 就绪回调里执行 ---- */
+window._pmOnBaiduReady = function () {
+  const LIVE = {{ options.live|tojson }};
+  /* 发给父页面的目标 origin：静态导出走 file:// 时只能 '*' */
+  const PARENT_ORIGIN = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
+    ? window.location.origin : '*';
 
-/* 导入的地理要素：记着才能整层显隐 */
-const geoHandles = [];
+  let PHOTOS = {{ photos|tojson }};
+  let PENDING = {{ (pending or [])|tojson }};
+  const COORD_LABEL = {{ coord_label|tojson }};
+  const COORD_SYSTEM = {{ coord_system|tojson }};
+  const POLL_MS = {{ poll_ms|tojson }};
 
-/* 百度的图标只认图片 URL，SVG 不行 —— 用 canvas 画一个圆点转成 PNG */
-function geoDotIcon(color) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 12;
-  canvas.height = 12;
-  const ctx = canvas.getContext('2d');
-  ctx.beginPath();
-  ctx.arc(6, 6, 4, 0, Math.PI * 2);
-  ctx.fillStyle = color || '#ff5533';
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = '#ffffff';
-  ctx.stroke();
-  return new BMap.Icon(canvas.toDataURL('image/png'), new BMap.Size(12, 12),
-    { anchor: new BMap.Size(6, 6) });
-}
+  const map = new BMap.Map("map");
+  map.enableScrollWheelZoom(true);
+  map.addControl(new BMap.NavigationControl());
+  map.addControl(new BMap.ScaleControl());
 
-/* 地图适配器：把三套地图各自的坐标/像素 API 抹平成同一套接口 */
-const adapter = {
-  container: document.getElementById('map'),
-  getZoom: function () { return map.getZoom(); },
-  toPixel: function (lat, lon) {
-    const px = map.pointToOverlayPixel(new BMap.Point(lon, lat));
-    return px ? { x: px.x, y: px.y } : null;
-  },
-  fromPixel: function (x, y) {
-    /* 当前版本的百度 API 没有导出 BMap.OverlayPixel，
-       但 overlayPixelToPoint 只读取入参的 x/y，普通对象即可。 */
-    const pt = map.overlayPixelToPoint({x: x, y: y});
-    return pt ? { lat: pt.lat, lon: pt.lng } : null;
-  },
-  createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
-    const markerSrc = photo.marker || (photo.kind === 'video' ? PhotoMap.VIDEO_PLACEHOLDER : '');
-    const icon = new BMap.Icon(markerSrc, new BMap.Size(64, 64), { anchor: new BMap.Size(32, 32) });
-    const marker = new BMap.Marker(new BMap.Point(lon, lat), { icon: icon });
-    marker.addEventListener("click", onClick);
-    /* 百度标记的右键用自家的 rightclick 事件；视口坐标优先从 domEvent 取，
-       取不到就退到 event.pixel（相对地图容器）+ 容器的位置。
-       两种触发顺序都不会出错：容器的原生监听先跑就靠抑制窗口挡掉，
-       后跑的话这里的菜单会覆盖掉地图级菜单。 */
-    if (onContextMenu) {
-      marker.addEventListener('rightclick', function (event) {
-        const dom = event && event.domEvent;
-        if (dom && typeof dom.preventDefault === 'function') dom.preventDefault();
-        const rect = adapter.container.getBoundingClientRect();
-        const pixel = event && event.pixel;
-        if (dom && typeof dom.clientX === 'number') {
-          onContextMenu(dom.clientX, dom.clientY);
-        } else if (pixel) {
-          onContextMenu(rect.left + pixel.x, rect.top + pixel.y);
-        }
-      });
-    }
-    map.addOverlay(marker);
-    /* 百度的标记没有 zIndexOffset，只能把待确认的标记压到最底 */
-    if (zIndexOffset && zIndexOffset < 0) {
-      if (typeof marker.setTop === 'function') marker.setTop(false);
-      if (typeof marker.setZIndex === 'function') marker.setZIndex(1);
-    }
-    return marker;
-  },
-  /* 视频标记用 Label 而不是 Marker：Label 是普通 DOM，能加 class 单独开关，
-     不会被「照片」按钮的 .BMap_Marker 规则一起藏掉 */
-  createVideoMarker: function (lat, lon, photo, onClick, onContextMenu) {
-    const src = photo.marker || PhotoMap.VIDEO_PLACEHOLDER;
-    const label = new BMap.Label(
-      '<img class="pm-marker-img pm-video-marker" loading="lazy" decoding="async" src="' +
-        PhotoMap.esc(src) + '" data-pm-key="' + PhotoMap.esc(photo.key || '') + '" alt="" />',
-      { position: new BMap.Point(lon, lat) }
-    );
-    label.setStyle({
-      background: 'transparent', border: 'none', padding: '0', margin: '0',
-      width: '64px', height: '64px', cursor: 'pointer'
-    });
-    if (typeof label.setOffset === 'function') label.setOffset(new BMap.Size(-32, -32));
-    label.addEventListener('click', onClick);
-    if (onContextMenu) {
-      label.addEventListener('rightclick', function (event) {
-        const dom = event && event.domEvent;
-        if (dom && typeof dom.preventDefault === 'function') dom.preventDefault();
-        if (dom && typeof dom.clientX === 'number') onContextMenu(dom.clientX, dom.clientY);
-      });
-    }
-    map.addOverlay(label);
-    return label;
-  },
-  setMarkerPosition: function (marker, lat, lon) { marker.setPosition(new BMap.Point(lon, lat)); },
-  /* 单张照片的标记可以拖：拖完回调新位置，由页面弹确认条 */
-  setMarkerDraggable: function (marker, draggable, onDrop) {
-    if (!marker) return;
-    if (draggable) {
-      marker.enableDragging();
-      marker.__pmDrop = function () {
-        const p = marker.getPosition();
-        onDrop({ lat: p.lat, lon: p.lng });
-      };
-      marker.removeEventListener('dragend', marker.__pmDrop);
-      marker.addEventListener('dragend', marker.__pmDrop);
-    } else {
-      marker.disableDragging();
-      if (marker.__pmDrop) { marker.removeEventListener('dragend', marker.__pmDrop); marker.__pmDrop = null; }
-    }
-  },
-  setMarkerVisible: function (marker, visible) {
-    if (visible) marker.show(); else marker.hide();
-  },
-  removeMarker: function (marker) { map.removeOverlay(marker); },
-  onZoomChange: function (cb) {
-    map.addEventListener("zoomend", cb);
-    return function () { map.removeEventListener("zoomend", cb); };
-  },
-  onMove: function (cb) {
-    map.addEventListener("moving", cb);
-    return function () { map.removeEventListener("moving", cb); };
-  },
-  /* ---------------- 导入的地理内容 ---------------- */
-  createGeoPoint: function (lat, lon, style, onClick) {
-    const marker = new BMap.Marker(new BMap.Point(lon, lat), { icon: geoDotIcon(style.color) });
-    if (onClick) marker.addEventListener('click', onClick);
-    map.addOverlay(marker);
-    geoHandles.push(marker);
-    return marker;
-  },
-  createGeoLine: function (coords, style) {
-    const line = new BMap.Polyline(
-      coords.map(function (c) { return new BMap.Point(c[1], c[0]); }),
-      { strokeColor: style.color, strokeWeight: style.width, strokeOpacity: 0.9 }
-    );
-    map.addOverlay(line);
-    geoHandles.push(line);
-    return line;
-  },
-  createGeoArea: function (coords, style) {
-    const area = new BMap.Polygon(
-      coords.map(function (c) { return new BMap.Point(c[1], c[0]); }),
-      {
-        strokeColor: style.color,
-        strokeWeight: style.width,
-        fillColor: style.fill,
-        fillOpacity: 0.35
-      }
-    );
-    map.addOverlay(area);
-    geoHandles.push(area);
-    return area;
-  },
-  removeGeo: function (handle) {
-    map.removeOverlay(handle);
-    const index = geoHandles.indexOf(handle);
-    if (index >= 0) geoHandles.splice(index, 1);
-  },
-  fitBounds: function (minLat, minLon, maxLat, maxLon) {
-    map.setViewport(
-      [new BMap.Point(minLon, minLat), new BMap.Point(maxLon, maxLat)],
-      { margins: [40, 40, 40, 40] }
-    );
-  },
-  setGeoVisible: function (visible) {
-    geoHandles.forEach(function (handle) {
-      if (visible) handle.show();
-      else handle.hide();
-    });
+  /* 底图类型：普通 / 卫星 / 混合。
+     MapTypeControl 需要先 setCurrentCity 才会出现。 */
+  try {
+    map.setCurrentCity("北京");
+    map.addControl(new BMap.MapTypeControl({
+      type: BMAP_MAPTYPE_CONTROL_DROPDOWN,
+      mapTypeIds: [BMAP_NORMAL_MAP, BMAP_SATELLITE_MAP, BMAP_HYBRID_MAP]
+    }));
+  } catch (err) {
+    /* 控件不可用时不影响其它功能 */
   }
-};
 
-/* 导入地理文件：解析与绘制都在 geo_import.js 里 */
-const geo = PhotoMap.Geo.mount(map.getContainer(), adapter, {
-  convert: PhotoMap.coord.convert,
-  system: COORD_SYSTEM,
-  live: LIVE,
-  /* serve 模式 PHOTOS 会被整体替换，导出时现取，不能用挂载时的引用 */
-  getPhotos: function () { return PHOTOS; },
-  /* 有服务端：导入统一入库到服务端注册表（重启后仍在），
-     文件本体由地图页递给壳页面 */
-  persist: true,
-  /* 地图左上角「导入」按钮选好的文件交给壳页面入库。
-     相对路径单独带上：postMessage 的结构化克隆不保留 webkitRelativePath。 */
-  onPickFiles: function (files) {
-    postToParent({ type: 'photonmap:geo-files-picked', files: files });
-  },
-  /* 导入的地点列表交给壳页面显示在左侧栏 */
-  onPlaces: function (places) { postToParent({ type: 'photonmap:places', places: places }); }
-});
+  const list = document.getElementById('list');
+  const lightbox = new PhotoMap.Lightbox(PHOTOS, { coordLabel: COORD_LABEL, mapLabel: COORD_LABEL });
+
+  /* 导入的地理要素：记着才能整层显隐 */
+  const geoHandles = [];
+
+  /* 百度的图标只认图片 URL，SVG 不行 —— 用 canvas 画一个圆点转成 PNG */
+  function geoDotIcon(color) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 12;
+    canvas.height = 12;
+    const ctx = canvas.getContext('2d');
+    ctx.beginPath();
+    ctx.arc(6, 6, 4, 0, Math.PI * 2);
+    ctx.fillStyle = color || '#ff5533';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    return new BMap.Icon(canvas.toDataURL('image/png'), new BMap.Size(12, 12),
+      { anchor: new BMap.Size(6, 6) });
+  }
+
+  /* 地图适配器：把三套地图各自的坐标/像素 API 抹平成同一套接口 */
+  const adapter = {
+    container: document.getElementById('map'),
+    getZoom: function () { return map.getZoom(); },
+    toPixel: function (lat, lon) {
+      const px = map.pointToOverlayPixel(new BMap.Point(lon, lat));
+      return px ? { x: px.x, y: px.y } : null;
+    },
+    fromPixel: function (x, y) {
+      /* 当前版本的百度 API 没有导出 BMap.OverlayPixel，
+         但 overlayPixelToPoint 只读取入参的 x/y，普通对象即可。 */
+      const pt = map.overlayPixelToPoint({x: x, y: y});
+      return pt ? { lat: pt.lat, lon: pt.lng } : null;
+    },
+    createMarker: function (lat, lon, photo, onClick, zIndexOffset, onContextMenu) {
+      const markerSrc = photo.marker || (photo.kind === 'video' ? PhotoMap.VIDEO_PLACEHOLDER : '');
+      const icon = new BMap.Icon(markerSrc, new BMap.Size(64, 64), { anchor: new BMap.Size(32, 32) });
+      const marker = new BMap.Marker(new BMap.Point(lon, lat), { icon: icon });
+      marker.addEventListener("click", onClick);
+      /* 百度标记的右键用自家的 rightclick 事件；视口坐标优先从 domEvent 取，
+         取不到就退到 event.pixel（相对地图容器）+ 容器的位置。
+         两种触发顺序都不会出错：容器的原生监听先跑就靠抑制窗口挡掉，
+         后跑的话这里的菜单会覆盖掉地图级菜单。 */
+      if (onContextMenu) {
+        marker.addEventListener('rightclick', function (event) {
+          const dom = event && event.domEvent;
+          if (dom && typeof dom.preventDefault === 'function') dom.preventDefault();
+          const rect = adapter.container.getBoundingClientRect();
+          const pixel = event && event.pixel;
+          if (dom && typeof dom.clientX === 'number') {
+            onContextMenu(dom.clientX, dom.clientY);
+          } else if (pixel) {
+            onContextMenu(rect.left + pixel.x, rect.top + pixel.y);
+          }
+        });
+      }
+      map.addOverlay(marker);
+      /* 百度的标记没有 zIndexOffset，只能把待确认的标记压到最底 */
+      if (zIndexOffset && zIndexOffset < 0) {
+        if (typeof marker.setTop === 'function') marker.setTop(false);
+        if (typeof marker.setZIndex === 'function') marker.setZIndex(1);
+      }
+      return marker;
+    },
+    /* 视频标记用 Label 而不是 Marker：Label 是普通 DOM，能加 class 单独开关，
+       不会被「照片」按钮的 .BMap_Marker 规则一起藏掉 */
+    createVideoMarker: function (lat, lon, photo, onClick, onContextMenu) {
+      const src = photo.marker || PhotoMap.VIDEO_PLACEHOLDER;
+      const label = new BMap.Label(
+        '<img class="pm-marker-img pm-video-marker" loading="lazy" decoding="async" src="' +
+          PhotoMap.esc(src) + '" data-pm-key="' + PhotoMap.esc(photo.key || '') + '" alt="" />',
+        { position: new BMap.Point(lon, lat) }
+      );
+      label.setStyle({
+        background: 'transparent', border: 'none', padding: '0', margin: '0',
+        width: '64px', height: '64px', cursor: 'pointer'
+      });
+      if (typeof label.setOffset === 'function') label.setOffset(new BMap.Size(-32, -32));
+      label.addEventListener('click', onClick);
+      if (onContextMenu) {
+        label.addEventListener('rightclick', function (event) {
+          const dom = event && event.domEvent;
+          if (dom && typeof dom.preventDefault === 'function') dom.preventDefault();
+          if (dom && typeof dom.clientX === 'number') onContextMenu(dom.clientX, dom.clientY);
+        });
+      }
+      map.addOverlay(label);
+      return label;
+    },
+    setMarkerPosition: function (marker, lat, lon) { marker.setPosition(new BMap.Point(lon, lat)); },
+    /* 单张照片的标记可以拖：拖完回调新位置，由页面弹确认条 */
+    setMarkerDraggable: function (marker, draggable, onDrop) {
+      if (!marker) return;
+      if (draggable) {
+        marker.enableDragging();
+        marker.__pmDrop = function () {
+          const p = marker.getPosition();
+          onDrop({ lat: p.lat, lon: p.lng });
+        };
+        marker.removeEventListener('dragend', marker.__pmDrop);
+        marker.addEventListener('dragend', marker.__pmDrop);
+      } else {
+        marker.disableDragging();
+        if (marker.__pmDrop) { marker.removeEventListener('dragend', marker.__pmDrop); marker.__pmDrop = null; }
+      }
+    },
+    setMarkerVisible: function (marker, visible) {
+      if (visible) marker.show(); else marker.hide();
+    },
+    removeMarker: function (marker) { map.removeOverlay(marker); },
+    onZoomChange: function (cb) {
+      map.addEventListener("zoomend", cb);
+      return function () { map.removeEventListener("zoomend", cb); };
+    },
+    onMove: function (cb) {
+      map.addEventListener("moving", cb);
+      return function () { map.removeEventListener("moving", cb); };
+    },
+    /* ---------------- 导入的地理内容 ---------------- */
+    createGeoPoint: function (lat, lon, style, onClick) {
+      const marker = new BMap.Marker(new BMap.Point(lon, lat), { icon: geoDotIcon(style.color) });
+      if (onClick) marker.addEventListener('click', onClick);
+      map.addOverlay(marker);
+      geoHandles.push(marker);
+      return marker;
+    },
+    createGeoLine: function (coords, style) {
+      const line = new BMap.Polyline(
+        coords.map(function (c) { return new BMap.Point(c[1], c[0]); }),
+        { strokeColor: style.color, strokeWeight: style.width, strokeOpacity: 0.9 }
+      );
+      map.addOverlay(line);
+      geoHandles.push(line);
+      return line;
+    },
+    createGeoArea: function (coords, style) {
+      const area = new BMap.Polygon(
+        coords.map(function (c) { return new BMap.Point(c[1], c[0]); }),
+        {
+          strokeColor: style.color,
+          strokeWeight: style.width,
+          fillColor: style.fill,
+          fillOpacity: 0.35
+        }
+      );
+      map.addOverlay(area);
+      geoHandles.push(area);
+      return area;
+    },
+    removeGeo: function (handle) {
+      map.removeOverlay(handle);
+      const index = geoHandles.indexOf(handle);
+      if (index >= 0) geoHandles.splice(index, 1);
+    },
+    fitBounds: function (minLat, minLon, maxLat, maxLon) {
+      map.setViewport(
+        [new BMap.Point(minLon, minLat), new BMap.Point(maxLon, maxLat)],
+        { margins: [40, 40, 40, 40] }
+      );
+    },
+    setGeoVisible: function (visible) {
+      geoHandles.forEach(function (handle) {
+        if (visible) handle.show();
+        else handle.hide();
+      });
+    }
+  };
+
+  /* 导入地理文件：解析与绘制都在 geo_import.js 里 */
+  const geo = PhotoMap.Geo.mount(map.getContainer(), adapter, {
+    convert: PhotoMap.coord.convert,
+    system: COORD_SYSTEM,
+    live: LIVE,
+    /* serve 模式 PHOTOS 会被整体替换，导出时现取，不能用挂载时的引用 */
+    getPhotos: function () { return PHOTOS; },
+    /* 有服务端：导入统一入库到服务端注册表（重启后仍在），
+       文件本体由地图页递给壳页面 */
+    persist: true,
+    /* 地图左上角「导入」按钮选好的文件交给壳页面入库。
+       相对路径单独带上：postMessage 的结构化克隆不保留 webkitRelativePath。 */
+    onPickFiles: function (files) {
+      postToParent({ type: 'photonmap:geo-files-picked', files: files });
+    },
+    /* 导入的地点列表交给壳页面显示在左侧栏 */
+    onPlaces: function (places) { postToParent({ type: 'photonmap:places', places: places }); }
+  });
 
 /* 左上角那列工具：导入工具已经建好了，照片/视频开关与 3D 按钮并进去 */
 function mapTools() {
@@ -703,7 +783,7 @@ window.addEventListener('message', function (event) {
     removeEditMarker();
     return;
   }
-/* 壳页面问「地图现在看的是哪儿」→ 回 WGS-84 中心点 */
+  /* 壳页面问「地图现在看的是哪儿」→ 回 WGS-84 中心点 */
   if (data.type === 'photonmap:get-view') {
     const center = map.getCenter();
     const wgs = PhotoMap.coord.convert(center.lat, center.lng, 'wgs84', COORD_SYSTEM);
@@ -716,6 +796,9 @@ window.addEventListener('message', function (event) {
     if (index >= 0) lightbox.open(index);
   }
 });
+
+/* 刷新缓冲区：SDK 就绪后把之前收到的消息回放给父页面 */
+_pmFlushBuffer();
 </script>
 </body>
 </html>
