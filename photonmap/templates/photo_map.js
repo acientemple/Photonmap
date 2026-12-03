@@ -370,9 +370,10 @@
       if (!cluster && c.indices.indexOf(photoIndex) !== -1) cluster = c;
     });
     if (!cluster) cluster = { indices: [photoIndex], size: 1 };
-    /* 散开的簇里点哪张就是哪张，直接开灯箱而不是弹胶卷 */
+    /* 散开的簇（放大后围成一圈）：点哪张就从哪张开始看，上一张/下一张只在这一圈里循环。
+       第三参 scoped 告诉模板：直接开灯箱、把照片集限定为本簇，不要弹胶卷。 */
     if (cluster.spidered) {
-      this.onSelect(photoIndex, [photoIndex]);
+      this.onSelect(photoIndex, cluster.indices, true);
       return;
     }
     this.onSelect(photoIndex, cluster.indices);

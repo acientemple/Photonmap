@@ -482,17 +482,24 @@ function refreshClusters() {
 
 const clusterView = new PhotoMap.ClusterView(activePhotos, adapter, {
   gap: 80,
-  onSelect: function (photoIndex, indices) {
+  onSelect: function (photoIndex, indices, scoped) {
     /* 聚类用的是可能被过滤的 activePhotos，胶片栏按 PHOTOS 下标取照片 */
     const index = PHOTOS.indexOf(activePhotos[photoIndex]);
     if (list && index >= 0) PhotoMap.highlight(list, index);
+    const mapped = indices
+      .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
+      .filter(function (i) { return i >= 0; });
+    /* 散开的圈：直接开灯箱，上一张/下一张只在这一圈的照片里循环，不弹胶卷 */
+    if (scoped) {
+      const subset = mapped.map(function (i) { return PHOTOS[i]; });
+      const at = mapped.indexOf(index);
+      lightbox.setPhotos(subset, at >= 0 ? at : 0);
+      return;
+    }
     if (indices.length < 2) {
       lightbox.open(index);
       return;
     }
-    const mapped = indices
-      .map(function (i) { return PHOTOS.indexOf(activePhotos[i]); })
-      .filter(function (i) { return i >= 0; });
     currentCluster = mapped;
     stripZoomBefore = map.getZoom();
     strip.open(mapped);

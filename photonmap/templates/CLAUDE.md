@@ -28,6 +28,7 @@
 - **点地图收起胶卷**：地图 click 事件里调 `strip.close()`（Leaflet/Google 直接连；百度忽略 `event.overlay`，点标记不算）。点代表标记打开胶卷不会被立刻关掉——Leaflet marker 默认不冒泡到 map click。
 - **胶卷支持滚轮横向滚动**：`.pm-strip-track` 的 `wheel` 监听把纵向 delta 加到 `scrollLeft`（`passive:false` + `preventDefault`），照片超出屏幕时不用拖滚动条；内容没超出时不拦截。
 - **放大后把同点位的少数几张散开（spiderfy）**：`ClusterView.update()` 里，簇内 2–16 张且 `adapter.getZoom() >= 15` 时，按圆周把成员摆开（半径 `max(72, n*76/2π)`），每张单独可点、可拖；此时点标记直接开灯箱而不是弹胶卷（`select()` 里 `cluster.spidered` 分支）。照片更多或缩放不够时仍按整体显示 + 数量角标。
+- **圈内导航只在圈里循环**：散开的圈里点一张，`select()` 传整簇下标 + 第三参 `scoped=true`；四个模板的 `onSelect` 据此把整簇子集交给 `lightbox.setPhotos(subset, at)`（`at` 是点中那张在子集里的位置），而不是 `lightbox.open()` 打开完整图集。灯箱的 `show()/step()` 按 `this.photos.length` 取模，于是上一张/下一张、键盘 ←/→ 都只在圈内循环，页码显示圈内计数。**别把 `spidered` 误当成单张**：只传 `[photoIndex]` 会让模板走 `open()`，翻页就跳到圈外。关掉灯箱后从侧栏再打开走 `open()`，恢复完整图集。
 - **照片列表可动态替换**（`serve` 模式需要）：`ClusterView.setPhotos(photos)` 内容没变只重算聚类，变了就 `destroy()` 后整体重建标记；`Lightbox.setAllPhotos(photos)` 更新完整图集（正在看某一簇子集时不动它）；`Filmstrip.setPhotos(photos)` 更新胶卷引用的照片表。比较是否变化用 `photoKey()`（标记图路径 + 坐标），不能用对象引用——服务端每次都返回新对象。
 - **待确认定位的标记**（`PhotoMap.PendingView`）：位置还没定的照片按候选位置显示，角标是虚线「?」。**不参与聚类**——位置本来就不确定，聚在一起没有意义。这些标记用 `createMarker(..., zIndexOffset=-1000)` 压在已定位照片下面（Leaflet 用 `zIndexOffset`，Google 用 `zIndex`，百度尽量 `setTop(false)`），否则候选点常常和已定位点重合，「?」会盖住真位置、把点击截走。
 - **`createMarker(lat, lon, photo, onClick)` 传的是照片对象不是下标**：`PendingView` 有自己的照片数组，用下标会跟 `ClusterView` 的下标冲突。图标 URL 从 `photo.marker` 取。

@@ -365,8 +365,15 @@ map.on('click', function () { strip.close(); });
 
 const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
   gap: 80,
-  onSelect: function (photoIndex, group) {
+  onSelect: function (photoIndex, group, scoped) {
     if (list) PhotoMap.highlight(list, photoIndex);
+    /* 散开的圈：直接开灯箱，上一张/下一张只在这一圈的照片里循环，不弹胶卷 */
+    if (scoped) {
+      const subset = group.map(function (i) { return PHOTOS[i]; }).filter(Boolean);
+      const at = group.indexOf(photoIndex);
+      lightbox.setPhotos(subset, at >= 0 ? at : 0);
+      return;
+    }
     if (group.length < 2) {
       lightbox.open(photoIndex);
       return;
