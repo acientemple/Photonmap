@@ -48,7 +48,8 @@ if %errorlevel% equ 0 (
     echo.
     echo ========================================
     echo 安装包构建完成！
-    echo 输出文件: dist\PhotonMap_Setup_0.1.0.exe
+    for /f "tokens=3 delims=^\"" %%v in ('findstr /c:"#define MyAppVersion" "packaging\photonmap.iss"') do set PMVER=%%v
+    echo 输出文件: dist\PhotonMap_Setup_%PMVER%.exe
     echo ========================================
 ) else (
     echo.

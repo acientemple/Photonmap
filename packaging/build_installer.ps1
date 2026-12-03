@@ -177,15 +177,24 @@ Write-Host "开始构建安装包..." -ForegroundColor Cyan
 # 构建 Inno Setup 安装包
 & $isccPath "packaging\photonmap.iss"
 
+# 版本号只从 .iss 里读一处，避免脚本和安装脚本各写一份、升级时对不上
+$issText = Get-Content "packaging\photonmap.iss" -Raw
+$issVersion = [regex]::Match($issText, '#define MyAppVersion "([^"]+)"').Groups[1].Value
+if (-not $issVersion) {
+    Write-Host "错误: 没能从 packaging\photonmap.iss 里读到 MyAppVersion" -ForegroundColor Red
+    Read-Host "按 Enter 键退出"
+    exit 1
+}
+$outputFile = "dist\PhotonMap_Setup_$issVersion.exe"
+
 if ($LASTEXITCODE -eq 0) {
     Write-Host ""
     Write-Host "========================================" -ForegroundColor Green
     Write-Host "安装包构建完成！" -ForegroundColor Green
-    Write-Host "输出文件: dist\PhotonMap_Setup_0.1.0.exe" -ForegroundColor Green
+    Write-Host "输出文件: $outputFile" -ForegroundColor Green
     Write-Host "========================================" -ForegroundColor Green
 
     # 显示文件大小
-    $outputFile = "dist\PhotonMap_Setup_0.1.0.exe"
     if (Test-Path $outputFile) {
         $size = (Get-Item $outputFile).Length / 1MB
         Write-Host "安装包大小: $([Math]::Round($size, 1)) MB" -ForegroundColor Cyan

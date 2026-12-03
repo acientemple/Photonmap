@@ -13,6 +13,12 @@
 - **单张照片标记可拖动**：`ClusterView` 只对「独占一个标记」的照片调用 `adapter.setMarkerDraggable(marker, true, onDrop)`（聚类代表标记拖走哪张说不清，保持不可拖）。拖完先弹 `.pm-drag-bar` 确认条，点「保存」才发 `photonmap:drag-move` 给壳页面；取消或写入失败时按记录的原始经纬度把标记放回去。
 - **灯箱点图即关**：点图片本身、图片外空白或背景都关闭灯箱（不用去找 ×）；放大后拖动平移结束那一下不会被当成点击关闭（`movedPx > 3` 判定）。图片默认 `cursor: pointer`，放大后变 `grab`。
 - Esc 只关闭最上层 UI：先关灯箱、再关胶卷（胶卷处于多选态时，Esc 先退出选择态）。归属在 `document` 的 **capture 阶段**判定（`event.__pmEscOwner` = `lightbox` / `strip`），灯箱与胶卷各自的 keydown 监听器据此决定是否响应——否则灯箱先关掉 DOM class 后，胶卷会误以为可以关闭，同一次 Esc 把两层一起关掉。
+- **只有「高德官方」和「百度」两个引擎要联网加载外部 JS SDK**，其余三个（Leaflet / Google 瓦片 / 高德瓦片）用的都是本地 `leaflet.js`。这两家的 SDK **必须异步加载**，不能写成 `<script src="https://...">`：同步标签挡在所有本地脚本之前，浏览器得等外网脚本下载执行完才继续解析页面，国内网络下整页白屏好几秒；百度 v3.0 的同步加载还会用 `document.write` 串行注入子脚本，更慢。现在的形态：
+  - 动态 `document.createElement('script')` + `appendChild`，带官方 `callback` 参数（高德 `callback=initAMap`、百度 `callback=initBaidu`），SDK 加载完会调用这个全局函数
+  - `<link rel="preconnect">` + `dns-prefetch` 写在 `<head>` 最前，解析阶段就建好 DNS/TCP/TLS
+  - 页面里有一个 `#pm-loading` 占位层，就绪后加 `.hidden` 淡出；失败或 15 秒超时把错误写进 `#warn`，不留白屏
+  - 主逻辑整体包进 `window._pmOnAMapReady` / `window._pmOnBaiduReady`，SDK 就绪后才建图。**回调要在最外层定义**——异步脚本可能先于主脚本块返回
+  - `postToParent()` 带消息缓冲：SDK 就绪前要发给壳页面的消息先入 `_pmMsgBuffer`，就绪时 `_pmFlushBuffer()` 回放。壳页面在 iframe `load` 后就发消息，异步化后订阅还没建好，不缓冲会丢
 - 四个模板各自实现一份 `adapter`，把四套地图的 API 抹平。契约共 16 项：`container` / `getZoom` / `toPixel` / `fromPixel` / `createMarker` / `createVideoMarker` / `setMarkerPosition` / `setMarkerVisible` / `setMarkerDraggable` / `removeMarker` / `onZoomChange` / `onMove` / `createGeoPoint` / `createGeoLine` / `createGeoArea` / `removeGeo` / `fitBounds` / `setGeoVisible`：
   - Leaflet：`map.latLngToContainerPoint()` / `map.containerPointToLatLng()`，事件 `zoomend` / `move`
   - Google：**不要用 `MapProjection`**。它的方法名在版本间反复变动（`fromLatLngToDivPixel` / `fromLatLngToContainerPixel` / `fromLatLngToPoint` 轮流缺），当前版本原型上只有 `fromLatLngToPoint` / `fromPointToLatLng`，且无效 key 下还是 stub。改成自己按 Web Mercator 换算容器像素（`mercatorWorld()` / `mercatorLatLon()`），只依赖 `getCenter()` / `getZoom()` / `getDiv()`；实测与 Google 渲染出的标记位置误差 < 1px。事件 `idle`（缩放过程中投影还没更新，只能等 `idle`） / `bounds_changed`

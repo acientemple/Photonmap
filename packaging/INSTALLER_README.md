@@ -74,7 +74,7 @@
   - 可直接分发给用户
 
 ### Inno Setup 安装包
-- `dist\PhotonMap_Setup_0.1.0.exe` - 标准 Inno Setup 安装包（45-50 MB）
+- `dist\PhotonMap_Setup_<版本号>.exe` - 标准 Inno Setup 安装包（45-50 MB；版本号取自 `packaging/photonmap.iss` 的 `MyAppVersion`）
   - 需要系统有 Inno Setup 支持
   - 体积较小，但需要依赖
 

@@ -13,6 +13,8 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   命令行程序没有子命令时会直接退出，双击就是「一闪而过」，所以打包入口检测到无参数就转菜单）
 - 云相册（一刻相册）：`... -m photonmap.cli yike --list-albums --cookie-file cookie.txt`
 - Build: `.\build_exe.ps1` → `dist/PhotonMap/`（onedir，含 ffmpeg）
+- 安装包: `packaging\build_installer.ps1`（需 Inno Setup 6；版本号只认 `packaging/photonmap.iss`
+  的 `MyAppVersion`，脚本从那里读，别在别处再写一份）
 - Test: `.venv/Scripts/python.exe -m pytest -q`
 - JS 测试: `node --test tests/js/geo_import.test.mjs`
 - **没有 lint / format 配置，也没有 CI** —— 不要臆造 `ruff` / `black` 命令。
@@ -39,6 +41,12 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **改 EXIF 按文件内容判断格式**：iPhone 的 `.heic` 其实是 MPO。
 - **前端四个引擎的 `adapter` 契约要一致**（清单见 `photonmap/templates/CLAUDE.md`）；
   `onZoomChange` / `onMove` 必须返回解绑函数，否则每次重建视图都会多挂一组监听。
+- **外部地图 SDK 必须异步加载**：「高德官方」与「百度」是仅有的两个要联网拉 SDK 的引擎，
+  绝不能写成同步 `<script src="https://...">` —— 它挡在所有本地脚本前，国内网络下整页白屏
+  好几秒。用动态 `createElement` + 官方 `callback`（`initAMap` / `initBaidu`），
+  主逻辑包进 `_pmOnAMapReady` / `_pmOnBaiduReady`，配 `preconnect`、`#pm-loading` 占位、
+  失败/超时兜底，以及 `_pmMsgBuffer` 消息缓冲（壳页面在 iframe `load` 后就发消息，
+  SDK 没就绪时订阅还没建好）。
 - **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一常量，
   加新前端资源只改这一处，否则 serve 模式会 404。
 - **ffmpeg 不可用时整体降级**：不抽帧、不转码，照片功能不受影响。查找顺序是 imageio-ffmpeg 自带二进制 → PATH 里的系统 ffmpeg。
