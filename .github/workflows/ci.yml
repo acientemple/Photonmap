@@ -132,37 +132,13 @@ jobs:
           # 扫全历史，不只是这次提交：密钥往往是很久以前提交进来的
           fetch-depth: 0
 
-      - name: 装 gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        continue-on-error: true
+      - uses: actions/setup-python@v7
         with:
-          # 只需要把 CLI 装上，扫描步骤自己跑（见下）
-          args: --version
+          python-version: "3.12"
 
-      # 自己跑 CLI，不用 action 的默认扫描命令：
-      # gitleaks-action@v2 会传 --log-opts=--no-merges --first-parent，
-      # 与 gitleaks 8.24 不兼容（报 "failed to scan Git repository"）。
-      # 这里显式给 git log 参数，扫全历史。
-      #
-      # continue-on-error：默认规则集偏严，本地历史里没有真实密钥
-      # （已扫过 sk- / ghp_ / AKIA 三类格式），但它可能对测试夹具里的
-      # 假 key 报警。宁可让人看一眼，也不因为误报把 CI 挡死。
+      # 自己扫，不用 gitleaks-action：那个 action 不接受输入参数，
+      # 它内部固定的扫描命令与当前 gitleaks 版本不兼容（报
+      # "failed to scan Git repository"），而引第三方二进制又多一条下载链路。
+      # 本项目的密钥形态很明确（地图 key、访问令牌、Cookie），自己扫更准。
       - name: 扫仓库里的密钥
-        continue-on-error: true
-        run: |
-          gitleaks detect \
-            --source . \
-            --redact \
-            --no-banner \
-            --log-opts="--all" \
-            --report-format sarif \
-            --report-path gitleaks.sarif \
-            --exit-code 2
-
-      - name: 保留扫描报告
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gitleaks-report
-          path: gitleaks.sarif
-          if-no-files-found: ignore
+        run: python tools/scan_secrets.py

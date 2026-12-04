@@ -269,9 +269,41 @@ def test_python_private_dir_uses_base_dir(name):
         )
 
 
+def _get_acl_works() -> bool:
+    """这台机器上 PowerShell 5.1 的 Get-Acl 能不能用。
+
+    GitHub 的 Windows runner 上，Microsoft.PowerShell.Security 模块有时加载不了
+    （"The 'Get-Acl' command was found in the module ... but the module could not
+    be loaded"）。那是环境问题，不是脚本的问题 —— 脚本本身是「读不到就报错」
+    的 fail-closed 设计，环境不具备时这条用例没有可断言的对象，跳过即可。
+
+    注意 Owner 返回的是账户名（DOMAIN\\user）而不是 SID，别拿 "S-1-" 去判断。
+    """
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "(Get-Acl $env:TEMP).Owner"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    # 模块加载失败时 stderr 里会有 "could not be loaded"，stdout 为空
+    output = (result.stdout or "").strip()
+    if not output:
+        return False
+    return "could not be loaded" not in (result.stderr or "")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL 相关")
 def test_acl_helpers_on_real_paths(tmp_path):
     """实测：自己建的私有目录没有外人条目，C:\\temp 这种共享目录有。"""
+    if not _get_acl_works():
+        pytest.skip("这台机器的 PowerShell 5.1 读不到 ACL（模块加载失败）")
     module = _load("create_master_setup.py")
     private = module.private_temp_dir("pmtest_")
     try:

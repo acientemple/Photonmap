@@ -27,8 +27,10 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
     `LOCALAPPDATA`。跨平台的部分由 `frontend` / `package` 两个 job 覆盖。
   - 模板校验用 `tools/check_templates.py` —— 它**真渲染**每个模板，不能只 `parse()`：
     `parse()` 只认标签拼写错误，`{% if %}` 忘了 `{% endif %}` 照样通过。
-  - gitleaks 自己调 CLI 跑（`--log-opts="--all"`），不用 `gitleaks-action@v2` 的默认扫描命令：
-    那个 action 会传 `--log-opts=--no-merges --first-parent`，与 gitleaks 8.24 不兼容。
+  - 密钥扫描用 `tools/scan_secrets.py`（自写，不用 gitleaks-action：那个 action 不接受
+    输入参数，内部固定的扫描命令与当前 gitleaks 版本不兼容）。它扫工作树 + Git 历史，
+    规则针对本项目形态（地图 key、访问令牌、Cookie），并会放过 `TESTKEY` 这类占位符。
+    改动它的规则要同步更新 `tests/test_scan_secrets.py`（16 项，含误报检查）。
 
 ## Project layout
 
