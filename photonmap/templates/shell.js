@@ -851,6 +851,45 @@ function setGroupsOpen(open) {
   }
 }
 
+/* ------------------------------------------------------------------
+ * 轨迹播放
+ *
+ * 按拍摄时间依次走过每一张照片。地图 iframe 那边负责移动地图与显示照片，
+ * 这边只负责发起与停止 —— 两边用 postMessage 通信。
+ * ------------------------------------------------------------------ */
+
+/* 能参与播放的照片：既有坐标又有拍摄时间。 */
+function tourablePhotos() {
+  return PHOTOS.filter(function (p) {
+    return typeof p.lat === 'number' && typeof p.lon === 'number'
+      && isFinite(p.lat) && isFinite(p.lon)
+      && !!p.taken_at;
+  });
+}
+
+let tourActive = false;
+
+function startTour() {
+  const photos = tourablePhotos();
+  if (!photos.length) {
+    PhotoMap.toast('没有可播放的照片（需要坐标与拍摄时间）');
+    return;
+  }
+  tourActive = true;
+  /* 照片列表变了就停掉：正在放的照片可能已经不存在了 */
+  postToFrame({ type: 'photonmap:tour-start', photos: photos });
+}
+
+function stopTour() {
+  tourActive = false;
+  postToFrame({ type: 'photonmap:tour-stop' });
+}
+
+document.getElementById('tour-start').addEventListener('click', function () {
+  if (tourActive) stopTour();
+  else startTour();
+});
+
 function renderLists() {
   const list = document.getElementById('list');
   const pendingList = document.getElementById('pending-list');
@@ -866,6 +905,9 @@ function renderLists() {
   document.getElementById('pending-pick-all').textContent = '全选';
   document.getElementById('located-head').hidden = PHOTOS.length === 0;
   document.getElementById('located-count').textContent = String(PHOTOS.length);
+  /* 播放按钮只在「有照片既有坐标又有拍摄时间」时才出现：
+     没有时间的排不出先后，没坐标的走不过去。 */
+  document.getElementById('tour-start').hidden = !tourablePhotos().length;
 
   pendingList.innerHTML = '';
   /* 攒进文档片段最后一次性挂上：逐条 appendChild 会让浏览器反复重排 */
@@ -3383,6 +3425,14 @@ window.__photonmap = {
   get version() { return version; },
   get photoSystem() { return PHOTO_SYSTEM; },
   get serverKeys() { return SERVER_KEYS; },
+  /* 供测试注入照片后重画 */
+  setPhotos: function (photos) {
+    PHOTOS = photos;
+    renderLists();
+  },
+  tourablePhotos: tourablePhotos,
+  startTour: startTour,
+  stopTour: stopTour,
   refreshNow: refreshNow,
   applyChanged: applyChanged,
 };

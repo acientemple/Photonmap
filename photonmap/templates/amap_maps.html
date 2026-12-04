@@ -178,6 +178,11 @@ window._pmOnAMapReady = function () {
   const adapter = {
     container: document.getElementById('map'),
     getZoom: function () { return map.getZoom(); },
+    /* 把地图移到某个点（播放轨迹时用）。zoom 不给就保持当前级别。 */
+    panTo: function (lat, lon, zoom) {
+      if (typeof zoom === 'number') map.setZoomAndCenter(zoom, [lon, lat]);
+      else map.setCenter([lon, lat]);
+    },
     toPixel: function (lat, lon) {
       const pixel = map.lngLatToContainer(new AMap.LngLat(lat, lon));
       return { x: pixel.x, y: pixel.y };
@@ -404,7 +409,17 @@ window._pmOnAMapReady = function () {
   });
 
   /* 聚类视图：把同一坐标的多张照片合并显示，放大到一定级别自动散开 */
-  const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
+  /* 轨迹播放：按拍摄时间依次走过每一张照片。
+   公共逻辑在 photo_map.js 的 createTour 里，这里只给适配器与「打开大图」的回调。 */
+const tour = PhotoMap.createTour({
+  adapter: adapter,
+  onOpenPhoto: function (photo) {
+    const index = PHOTOS.findIndex(function (p) { return p.key === photo.key; });
+    if (index >= 0) lightbox.open(index);
+  }
+});
+
+const clusterView = new PhotoMap.ClusterView(PHOTOS, adapter, {
     onSelect: function (photoIndex, indices, scoped) {
       /* 聚类用的是可能被过滤的 activePhotos，胶片栏按 PHOTOS 下标取照片 */
       const index = PHOTOS.indexOf(activePhotos[photoIndex]);

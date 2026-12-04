@@ -30,7 +30,8 @@
   - `lazy: false` 可以退回「标记常驻」的旧行为（测试用）。
   - 改这块前先看 `tests/js/lazy_markers.test.mjs`（单测）与
     `tools/e2e_lazy_markers.mjs`（真实浏览器数 DOM 里的标记节点）。
-- 四个模板各自实现一份 `adapter`，把四套地图的 API 抹平。契约共 16 项：`container` / `getZoom` / `toPixel` / `fromPixel` / `createMarker` / `createVideoMarker` / `setMarkerPosition` / `setMarkerVisible` / `setMarkerDraggable` / `removeMarker` / `onZoomChange` / `onMove` / `createGeoPoint` / `createGeoLine` / `createGeoArea` / `removeGeo` / `fitBounds` / `setGeoVisible`：
+- 四个模板各自实现一份 `adapter`，把四套地图的 API 抹平。契约共 17 项：`container` / `getZoom` / `panTo` / `toPixel` / `fromPixel` / `createMarker` / `createVideoMarker` / `setMarkerPosition` / `setMarkerVisible` / `setMarkerDraggable` / `removeMarker` / `onZoomChange` / `onMove` / `createGeoPoint` / `createGeoLine` / `createGeoArea` / `removeGeo` / `fitBounds` / `setGeoVisible`：
+  - `panTo(lat, lon, zoom)`：把地图移到某个点，zoom 不给就保持当前级别（轨迹播放用）。注意各家的坐标顺序不一样：Leaflet 是 `[lat, lon]`，Google 是 `{lat, lng}`，百度与高德是 `(lon, lat)`
   - Leaflet：`map.latLngToContainerPoint()` / `map.containerPointToLatLng()`，事件 `zoomend` / `move`
   - Google：**不要用 `MapProjection`**。它的方法名在版本间反复变动（`fromLatLngToDivPixel` / `fromLatLngToContainerPixel` / `fromLatLngToPoint` 轮流缺），当前版本原型上只有 `fromLatLngToPoint` / `fromPointToLatLng`，且无效 key 下还是 stub。改成自己按 Web Mercator 换算容器像素（`mercatorWorld()` / `mercatorLatLon()`），只依赖 `getCenter()` / `getZoom()` / `getDiv()`；实测与 Google 渲染出的标记位置误差 < 1px。事件 `idle`（缩放过程中投影还没更新，只能等 `idle`） / `bounds_changed`
   - 百度：`map.pointToOverlayPixel()` / `map.overlayPixelToPoint()`（`BMap.Point` 是 (lng, lat) 顺序），事件 `zoomend` / `moving`。注意当前 API **没有导出 `BMap.OverlayPixel`**，但 `overlayPixelToPoint` 只读入参的 `x`/`y`，传普通对象 `{x, y}` 即可
@@ -127,3 +128,12 @@
   - 语法体检在 `tests/test_shell_html.py`（`node --check` 过 `shell.js`）；
     `tests/js/photo_groups.test.mjs` 与 `tests/js/sidebar.test.mjs` 从 `shell.js` 抠代码段。
   - 端到端验证：`tools/e2e_shell_split.mjs`（真实浏览器查配置读到了、页面没报错、iframe 正常）。
+
+- **轨迹播放**（`PhotoMap.TourPlayer` / `TourBar` / `createTour`，2026-12-04 加）：
+  按拍摄时间依次走过每一张照片。壳页面侧栏的「▶ 播放轨迹」按钮发
+  `photonmap:tour-start`，地图 iframe 那边用 `PhotoMap.createTour({adapter, onOpenPhoto})` 接。
+  - **只收既有坐标又有拍摄时间的照片** —— 缺一个都排不出先后。
+  - 播放顺序按 `taken_at` 排（ISO 字符串，字典序即时间序），**不按数组顺序**。
+  - 四个模板共用 `photo_map.js` 里的实现，各模板只给适配器与「打开大图」的回调。
+  - `window.__photonmap` 暴露了壳页面的内部状态（photos / knownDigests / setPhotos 等），
+    端到端测试靠它注入数据 —— IIFE 把内部挡住了，只能这样给。

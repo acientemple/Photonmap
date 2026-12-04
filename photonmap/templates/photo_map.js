@@ -1052,6 +1052,326 @@
 
   VideoMarkers.prototype.destroy = function () { this.clear(); };
 
+  /* ------------------------------------------------------------------
+   * 轨迹播放：按拍摄时间依次走过每一张照片
+   *
+   * 照片地图现在能看「有哪些照片在哪」，但看不出「这一趟是怎么走的」。
+   * 播放模式把地图变成一个放映机：按时间顺序一张张推进，
+   * 每张弹出来看一眼。
+   *
+   * 只用照片自带的数据（taken_at / lat / lon），不依赖服务端额外接口。
+   */
+  function TourPlayer(photos, adapter, options) {
+    options = options || {};
+    this.adapter = adapter;
+    this.onShow = options.onShow || function () {};
+    this.onStateChange = options.onStateChange || function () {};
+    this.onFinish = options.onFinish || function () {};
+    /* 每张停留多少毫秒 */
+    this.interval = options.interval || 2200;
+    this.zoom = options.zoom;
+    this.photos = [];
+    this.index = -1;
+    this.timer = null;
+    this.playing = false;
+    this.setPhotos(photos || []);
+  }
+
+  /* 只收有坐标与拍摄时间的照片：没时间的排不出先后，没坐标的走不过去。 */
+  TourPlayer.prototype.setPhotos = function (photos) {
+    var self = this;
+    this.photos = (photos || []).filter(function (p) {
+      if (!validLatLng(p.lat, p.lon)) return false;
+      if (!p.taken_at) return false;
+      return true;
+    }).sort(function (a, b) {
+      /* taken_at 是 ISO 字符串，字典序就是时间序 */
+      var ta = String(a.taken_at || '');
+      var tb = String(b.taken_at || '');
+      if (ta === tb) return 0;
+      return ta < tb ? -1 : 1;
+    });
+    this.index = -1;
+    this.emitState();
+  };
+
+  TourPlayer.prototype.count = function () { return this.photos.length; };
+
+  TourPlayer.prototype.current = function () {
+    if (this.index < 0 || this.index >= this.photos.length) return null;
+    return this.photos[this.index];
+  };
+
+  TourPlayer.prototype.emitState = function () {
+    this.onStateChange({
+      playing: this.playing,
+      index: this.index,
+      count: this.photos.length,
+      photo: this.current()
+    });
+  };
+
+  TourPlayer.prototype.goto = function (index) {
+    if (!this.photos.length) return null;
+    var i = Math.max(0, Math.min(index, this.photos.length - 1));
+    this.index = i;
+    var photo = this.photos[i];
+    if (this.adapter.panTo) {
+      this.adapter.panTo(photo.lat, photo.lon, this.zoom);
+    }
+    this.onShow(photo, i, this.photos.length);
+    this.emitState();
+    return photo;
+  };
+
+  TourPlayer.prototype.next = function () {
+    if (!this.photos.length) return null;
+    if (this.index >= this.photos.length - 1) {
+      this.pause();
+      this.onFinish();
+      return null;
+    }
+    return this.goto(this.index + 1);
+  };
+
+  TourPlayer.prototype.prev = function () {
+    if (!this.photos.length) return null;
+    return this.goto(Math.max(0, this.index - 1));
+  };
+
+  TourPlayer.prototype.play = function () {
+    var self = this;
+    if (!this.photos.length || this.playing) return;
+    this.playing = true;
+    /* 从头开始还是接着上次？已经在中间了就接着走 */
+    if (this.index < 0 || this.index >= this.photos.length - 1) {
+      this.goto(0);
+    } else {
+      this.goto(this.index + 1);
+    }
+    this.emitState();
+    this.schedule();
+  };
+
+  TourPlayer.prototype.schedule = function () {
+    var self = this;
+    if (!this.playing) return;
+    this.timer = setTimeout(function () {
+      self.timer = null;
+      self.next();
+      self.schedule();
+    }, this.interval);
+  };
+
+  TourPlayer.prototype.pause = function () {
+    this.playing = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.emitState();
+  };
+
+  TourPlayer.prototype.toggle = function () {
+    if (this.playing) this.pause();
+    else this.play();
+  };
+
+  TourPlayer.prototype.destroy = function () {
+    this.pause();
+    this.photos = [];
+    this.index = -1;
+  };
+
+  /* ------------------------------------------------------------------
+   * 播放条：轨迹播放时的控制界面
+   *
+   * 与 TourPlayer 分开：播放器管「走到第几张」，播放条管「显示什么、
+   * 用户按了哪个键」。两者通过回调连接。
+   */
+  function TourBar(player, options) {
+    options = options || {};
+    this.player = player;
+    this.onOpenPhoto = options.onOpenPhoto || function () {};
+    this.root = document.createElement('div');
+    this.root.className = 'pm-tour';
+
+    this.btnPrev = this.makeButton('‹', '上一张');
+    this.btnPlay = this.makeButton('▶', '播放 / 暂停');
+    this.btnNext = this.makeButton('›', '下一张');
+    this.btnClose = this.makeButton('✕', '退出播放');
+
+    this.photo = document.createElement('img');
+    this.photo.className = 'pm-tour-photo';
+    this.photo.alt = '';
+    this.photo.loading = 'lazy';
+
+    this.title = document.createElement('div');
+    this.title.className = 'pm-tour-title';
+    this.time = document.createElement('div');
+    this.time.className = 'pm-tour-time';
+
+    const info = document.createElement('div');
+    info.className = 'pm-tour-info';
+    info.appendChild(this.title);
+    info.appendChild(this.time);
+
+    this.count = document.createElement('div');
+    this.count.className = 'pm-tour-count';
+
+    this.progress = document.createElement('div');
+    this.progress.className = 'pm-tour-progress';
+    this.progressBar = document.createElement('div');
+    this.progressBar.className = 'pm-tour-progress-bar';
+    this.progress.appendChild(this.progressBar);
+
+    this.root.appendChild(this.btnPrev);
+    this.root.appendChild(this.btnPlay);
+    this.root.appendChild(this.btnNext);
+    this.root.appendChild(this.photo);
+    this.root.appendChild(info);
+    this.root.appendChild(this.progress);
+    this.root.appendChild(this.count);
+    this.root.appendChild(this.btnClose);
+
+    document.body.appendChild(this.root);
+    this.bind();
+  }
+
+  TourBar.prototype.makeButton = function (text, title) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'pm-tour-btn';
+    button.textContent = text;
+    button.title = title;
+    return button;
+  };
+
+  TourBar.prototype.bind = function () {
+    const self = this;
+    this.btnPrev.addEventListener('click', function () { self.player.prev(); });
+    this.btnNext.addEventListener('click', function () { self.player.next(); });
+    this.btnPlay.addEventListener('click', function () { self.player.toggle(); });
+    this.btnClose.addEventListener('click', function () { self.close(); });
+    /* 点照片本身：打开大图 */
+    this.photo.addEventListener('click', function () {
+      const photo = self.player.current();
+      if (photo) self.onOpenPhoto(photo);
+    });
+  };
+
+  TourBar.prototype.open = function () {
+    this.root.classList.add('pm-open');
+  };
+
+  TourBar.prototype.close = function () {
+    this.root.classList.remove('pm-open');
+  };
+
+  /* 按播放器的状态刷新界面。 */
+  TourBar.prototype.update = function (state) {
+    const photo = state.photo;
+    this.btnPlay.textContent = state.playing ? '❚❚' : '▶';
+    this.btnPrev.disabled = !photo;
+    this.btnNext.disabled = !photo;
+    if (!photo) {
+      this.title.textContent = '没有可播放的照片';
+      this.time.textContent = '需要拍摄时间与坐标';
+      this.count.textContent = '0 / 0';
+      this.progressBar.style.width = '0%';
+      this.photo.removeAttribute('src');
+      return;
+    }
+    this.title.textContent = photo.title || photo.name || '';
+    this.time.textContent = String(photo.taken_at || '').replace('T', ' ').slice(0, 19);
+    this.count.textContent = (state.index + 1) + ' / ' + state.count;
+    const ratio = state.count > 1 ? state.index / (state.count - 1) : 0;
+    this.progressBar.style.width = Math.round(ratio * 100) + '%';
+    const src = photo.thumb || photo.marker || '';
+    if (src && this.photo.getAttribute('src') !== src) this.photo.setAttribute('src', src);
+  };
+
+  TourBar.prototype.destroy = function () {
+    if (this.root && this.root.parentNode) this.root.parentNode.removeChild(this.root);
+  };
+
+  /* ------------------------------------------------------------------
+   * 轨迹播放的公共接线
+   *
+   * 四个地图模板都要能播轨迹，逻辑却不该抄四遍。
+   * 这里做成一个工厂：模板给适配器与打开大图的回调，
+   * 拿回去一个「开始 / 停止」的控制对象，剩下的消息处理也一并接上。
+   * ------------------------------------------------------------------ */
+  function createTour(options) {
+    options = options || {};
+    const adapter = options.adapter;
+    const onOpenPhoto = options.onOpenPhoto || function () {};
+
+    let player = null;
+    let bar = null;
+
+    function ensure() {
+      if (player) return player;
+      player = new TourPlayer([], adapter, {
+        zoom: options.zoom,
+        interval: options.interval,
+        onShow: function (photo, index, count) {
+          if (bar) bar.update({ playing: player.playing, index: index, count: count, photo: photo });
+        },
+        onStateChange: function (state) {
+          if (bar) bar.update(state);
+        },
+        onFinish: function () {
+          /* 放完了就把条收起来，但保留最后一张的画面 */
+          if (bar) bar.update({ playing: false, index: state_index(), count: player.count(), photo: player.current() });
+        }
+      });
+      return player;
+    }
+
+    function state_index() {
+      return player ? player.index : -1;
+    }
+
+    function start(photos) {
+      const p = ensure();
+      p.setPhotos(photos || []);
+      if (!p.count()) return false;
+      if (!bar) {
+        bar = new TourBar(p, { onOpenPhoto: onOpenPhoto });
+      }
+      bar.open();
+      p.play();
+      return true;
+    }
+
+    function stop() {
+      if (player) player.pause();
+      if (bar) bar.close();
+    }
+
+    function destroy() {
+      if (player) player.destroy();
+      if (bar) bar.destroy();
+      player = null;
+      bar = null;
+    }
+
+    /* 接上壳页面发来的指令 */
+    window.addEventListener('message', function (event) {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || !data.type) return;
+      if (data.type === 'photonmap:tour-start') {
+        start(data.photos || []);
+      } else if (data.type === 'photonmap:tour-stop') {
+        stop();
+      }
+    });
+
+    return { start: start, stop: stop, destroy: destroy, player: ensure, bar: function () { return bar; } };
+  }
+
   function VideoThumb(photos, options) {
     options = options || {};
     this.session = options.session || '';
@@ -1675,6 +1995,9 @@
     toast: toast,
     Lightbox: Lightbox,
     VideoThumb: VideoThumb,
+    TourPlayer: TourPlayer,
+    TourBar: TourBar,
+    createTour: createTour,
     VIDEO_PLACEHOLDER: VIDEO_PLACEHOLDER,
     VideoMarkers: VideoMarkers,
     renderList: renderList,
