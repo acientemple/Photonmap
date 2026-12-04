@@ -92,8 +92,15 @@ build_exe.ps1       Windows 一键打包脚本
 ## 测试
 
 ```bash
-python -m pytest -q
+python -m pytest -q              # Python 测试
+node --test tests/js/*.test.mjs   # 前端测试（需要 node）
+python tools/check_templates.py   # 模板渲染体检
 ```
+
+改完 `photonmap/templates/*.html` 记得跑一下模板检查 —— 模板是嵌在 HTML 里的
+Jinja2，改坏了平时没感觉，只有打开那个引擎的页面时才炸。
+
+推送到 GitHub 会自动跑 CI（pytest 多 Python 版本、前端测试、打包校验、密钥扫描）。
 
 ## 说明
 

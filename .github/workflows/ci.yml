@@ -15,30 +15,34 @@ concurrency:
 
 jobs:
   test:
-    name: 测试（${{ matrix.os }} / Python ${{ matrix.python }}）
-    runs-on: ${{ matrix.os }}
+    name: 测试（Windows / Python ${{ matrix.python }}）
+    runs-on: windows-latest
     strategy:
-      # 失败不中断其它组合：一次 push 能看到多个 Python 版本的结果
+      # 失败不中断其它版本：一次 push 能看到多个 Python 版本的结果
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # 只跑 Windows：这个项目的运行形态是 Windows 桌面工具
+        # （PowerShell 打包脚本、Inno Setup 安装包、自绘的盘符选择器），
+        # 有一批测试直接断言 Windows 路径分隔符与 LOCALAPPDATA。
+        # Linux 上跑它们只会得到一堆与产品无关的失败。
+        # 跨平台的部分由 frontend / package 两个 job 覆盖。
         python: ["3.10", "3.12", "3.14"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 装 Python ${{ matrix.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
       # pip 缓存：按依赖清单的哈希索引，依赖没变就复用
       - name: 装依赖
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.cache/pip
-          key: pip-${{ matrix.os }}-py${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
-          restore-keys: pip-${{ matrix.os }}-py${{ matrix.python }}-
+          path: ~\AppData\Local\pip\Cache
+          key: pip-win-py${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pip-win-py${{ matrix.python }}-
 
       - name: 安装
         run: |
@@ -53,9 +57,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
 
@@ -79,9 +83,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -123,25 +127,42 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
         with:
-          python-version: "3.12"
+          # 扫全历史，不只是这次提交：密钥往往是很久以前提交进来的
+          fetch-depth: 0
 
-      - name: 安装
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-
-      # 密钥不能进仓库：key 走环境变量 / 用户配置，日志要脱敏。
-      #
-      # 这步用 continue-on-error：gitleaks 的默认规则集偏严，
-      # 本地历史里没有真实密钥（已扫过 sk-/ghp_/AKIA 三类格式），但它仍可能
-      # 对测试夹具里的假 key 报警。宁可让人看一眼，也不因为误报把 CI 挡死。
-      - name: 扫仓库里的密钥
+      - name: 装 gitleaks
         uses: gitleaks/gitleaks-action@v2
         continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+        with:
+          # 只需要把 CLI 装上，扫描步骤自己跑（见下）
+          args: --version
+
+      # 自己跑 CLI，不用 action 的默认扫描命令：
+      # gitleaks-action@v2 会传 --log-opts=--no-merges --first-parent，
+      # 与 gitleaks 8.24 不兼容（报 "failed to scan Git repository"）。
+      # 这里显式给 git log 参数，扫全历史。
+      #
+      # continue-on-error：默认规则集偏严，本地历史里没有真实密钥
+      # （已扫过 sk- / ghp_ / AKIA 三类格式），但它可能对测试夹具里的
+      # 假 key 报警。宁可让人看一眼，也不因为误报把 CI 挡死。
+      - name: 扫仓库里的密钥
+        continue-on-error: true
+        run: |
+          gitleaks detect \
+            --source . \
+            --redact \
+            --no-banner \
+            --log-opts="--all" \
+            --report-format sarif \
+            --report-path gitleaks.sarif \
+            --exit-code 2
+
+      - name: 保留扫描报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: ignore

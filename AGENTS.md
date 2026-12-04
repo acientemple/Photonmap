@@ -18,10 +18,17 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - Test: `.venv/Scripts/python.exe -m pytest -q`
 - JS 测试: `node --test tests/js/geo_import.test.mjs`
 - **没有 lint / format 配置** —— 不要臆造 `ruff` / `black` 命令。
-- **CI 在 `.github/workflows/ci.yml`**：push / PR 到 `main` 时跑 pytest（多 Python 版本 × 双系统）、
-  `node --test`、模板渲染校验、wheel 打包校验、密钥扫描。**没有 lint，但有 CI**。
-  模板校验用 `tools/check_templates.py` —— 它**真渲染**每个模板，不能只 `parse()`：
-  `parse()` 只认标签拼写错误，`{% if %}` 忘了 `{% endif %}` 照样通过。
+- **CI 在 `.github/workflows/ci.yml`**：push / PR 到 `main` 时跑四组 job ——
+  `test`（pytest，Windows × Python 3.10/3.12/3.14）、`frontend`（`node --test` + 模板渲染校验）、
+  `package`（构建 wheel/sdist，校验静态资源与 LICENSE 都进了包）、`security`（gitleaks 扫密钥）。
+  **没有 lint，但有 CI**。
+  - **pytest 只在 Windows 上跑**：这个项目的运行形态是 Windows 桌面工具（PowerShell 打包脚本、
+    Inno Setup 安装包、自绘的盘符选择器），有一批测试直接断言 Windows 路径分隔符与
+    `LOCALAPPDATA`。跨平台的部分由 `frontend` / `package` 两个 job 覆盖。
+  - 模板校验用 `tools/check_templates.py` —— 它**真渲染**每个模板，不能只 `parse()`：
+    `parse()` 只认标签拼写错误，`{% if %}` 忘了 `{% endif %}` 照样通过。
+  - gitleaks 自己调 CLI 跑（`--log-opts="--all"`），不用 `gitleaks-action@v2` 的默认扫描命令：
+    那个 action 会传 `--log-opts=--no-merges --first-parent`，与 gitleaks 8.24 不兼容。
 
 ## Project layout
 

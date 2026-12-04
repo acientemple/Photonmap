@@ -1,3 +1,4 @@
+import os
 import socket
 import threading
 import urllib.request
@@ -121,6 +122,7 @@ def test_boot_reports_error(tmp_path):
     assert state["server"] is None
 
 
+@pytest.mark.skipif(os.name != "nt", reason="日志目录走 LOCALAPPDATA，Windows 专有")
 def test_log_exception_writes_log(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     try:
@@ -147,6 +149,7 @@ def test_falls_back_to_next_port_before_random():
         busy.close()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="日志目录走 LOCALAPPDATA，Windows 专有")
 def test_setup_logging_writes_server_log(tmp_path, monkeypatch):
     import logging
 

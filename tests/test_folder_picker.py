@@ -13,6 +13,7 @@ import pytest
 from photonmap import folder_picker
 
 
+@pytest.mark.skipif(os.name != "nt", reason="列盘符是 Windows 特有的")
 def test_list_drives_returns_existing_letters():
     drives = folder_picker.list_drives()
     assert drives, "至少要能看到系统盘"
@@ -21,6 +22,7 @@ def test_list_drives_returns_existing_letters():
         assert os.path.isdir(drive)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="列盘符是 Windows 特有的")
 def test_list_drives_includes_current_drive():
     """当前工作目录所在的盘一定要在列表里（不然连自己都看不到）。"""
     here = Path.cwd().drive
