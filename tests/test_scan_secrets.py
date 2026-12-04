@@ -124,3 +124,48 @@ def test_worktree_has_no_hardcoded_local_paths():
     problems = scan_worktree()
     paths = [text for severity, text in problems if severity == "path"]
     assert paths == [], "工作树里有本机路径：" + "; ".join(paths[:5])
+
+
+def test_git_output_is_decoded_as_utf8(monkeypatch):
+    """读 Git 历史必须显式按 UTF-8 解码，不能依赖系统默认编码。
+
+    2026-12-04 的 CI 曾因此挂掉：Windows runner 用 cp936 解 Git 输出，
+    提交信息里的省略号（U+2026，UTF-8 是 E2 80 A6）被解成乱码甚至直接
+    抛 UnicodeDecodeError，泛指路径的判断随之失效、误报本机路径。
+    """
+    import types
+
+    import scan_secrets
+
+    captured: dict[str, object] = {}
+
+    def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(scan_secrets.subprocess, "run", fake_run)
+    scan_secrets.scan_history()
+    scan_secrets.scan_commit_messages()
+    assert captured.get("encoding") == "utf-8"
+    assert captured.get("errors") == "replace"
+
+
+def test_scan_history_error_returns_severity_pairs(monkeypatch):
+    """Git 读失败时也得返回 (级别, 说明) 二元组，不能返回裸字符串。
+
+    main() 会把每条问题解成两个字段；异常路径若返回字符串，就会在
+    「本来已经出错」的当口再抛一次 ValueError，把真正的错误吞掉。
+    """
+
+    import scan_secrets
+
+    def fake_run(*args, **kwargs):
+        raise OSError("git 不存在")
+
+    monkeypatch.setattr(scan_secrets.subprocess, "run", fake_run)
+    problems = scan_secrets.scan_history()
+    assert problems, "Git 读失败应该记录成问题，不该假装没事"
+    for problem in problems:
+        severity, message = problem
+        assert severity in ("secret", "path")
+        assert message

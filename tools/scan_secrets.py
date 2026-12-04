@@ -121,9 +121,9 @@ def scan_text(text: str) -> list[tuple[str, str]]:
     return hits
 
 
-def scan_worktree() -> list[str]:
+def scan_worktree() -> list[tuple[str, str]]:
     """扫工作树里的文本文件。"""
-    problems: list[str] = []
+    problems: list[tuple[str, str]] = []
     for path in sorted(ROOT.rglob("*")):
         if not path.is_file():
             continue
@@ -143,7 +143,7 @@ def scan_worktree() -> list[str]:
     return problems
 
 
-def scan_history() -> list[str]:
+def scan_history() -> list[tuple[str, str]]:
     """扫 Git 历史里的每一版内容。
 
     密钥常常是很久以前提交进来的，只扫当前工作树会漏掉。
@@ -153,20 +153,23 @@ def scan_history() -> list[str]:
     （写 commit message 时顺手提了一句 ``C:\\Users\\…\\Temp``）——
     ``git log -p` 只给 diff，看不到 message。
     """
-    problems: list[str] = []
+    problems: list[tuple[str, str]] = []
     try:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "log", "-p", "--all", "--no-color"],
             capture_output=True,
-            text=True,
-            timeout=300,
+            # 提交对象里存的是 UTF-8，不能用系统编码解 ——
+            # Windows CI 的 cp936 解不了「…」（U+2026）这类字符，
+            # 会直接抛 UnicodeDecodeError。
+            encoding="utf-8",
             errors="replace",
+            timeout=300,
         )
     except (OSError, subprocess.SubprocessError) as err:
-        return [f"读不了 Git 历史：{err}"]
+        return [("path", f"读不了 Git 历史：{err}")]
 
     if result.returncode != 0:
-        return [f"git log 失败：{result.stderr[:200]}"]
+        return [("path", f"git log 失败：{result.stderr[:200]}")]
 
     current_file = ""
     for line in result.stdout.splitlines():
@@ -197,9 +200,9 @@ def scan_commit_messages() -> list[tuple[str, str]]:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "log", "--all", "--no-color", "--format=%H%x00%B%x00"],
             capture_output=True,
-            text=True,
-            timeout=300,
+            encoding="utf-8",
             errors="replace",
+            timeout=300,
         )
     except (OSError, subprocess.SubprocessError) as err:
         return [("path", f"读不了提交信息：{err}")]
