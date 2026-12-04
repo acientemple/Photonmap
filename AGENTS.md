@@ -35,6 +35,11 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 ## Project layout
 
 - `photonmap/` — 核心包（scanner / exif_reader / coords / locate / live / server）
+- `photonmap/api/` — HTTP 层按资源域拆开的处理器（2026-12-04 从 `LiveHandler` 里拆出）：
+  `photos.py` / `locate.py` / `geofiles.py` / `trash.py` / `geocode.py` / `common.py`。
+  它们是 mixin，`LiveHandler` 继承它们；共用常量（`ENGINES` / `MIME_TYPES` / 瓦片配置）
+  住在 `common.py` —— 留在 `live.py` 会让 api 反向依赖 live，成环。
+  路由分发（`do_GET` / `do_POST`）与响应发送（`_send_*`）仍在 `live.py`。
 - `photonmap/exporters/` — KML、GeoJSON、Leaflet/Google/百度/高德 HTML 导出器
 - `photonmap/templates/` — 前端页面与 `photo_map.js`（与 Python 无关的静态资源）
 - `photonmap/cloud/` — 网络相册接入（`yike.py`：一刻相册只读客户端）

@@ -22,13 +22,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from check_templates import FAKE_OPTIONS, FAKE_PENDING, FAKE_PHOTOS  # noqa: E402
 
-from photonmap.live import (  # noqa: E402
+from photonmap.api.common import (  # noqa: E402
     AMAP_TILES,
-    ASSET_PREFIX,
     ENGINES,
     GOOGLE_TILES,
-    make_env,
 )
+from photonmap.library import ASSET_PREFIX  # noqa: E402
+from photonmap.live import make_env  # noqa: E402
 
 
 def _context() -> dict:

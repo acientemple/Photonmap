@@ -20,13 +20,13 @@ sys.path.insert(0, str(ROOT))
 
 from jinja2 import TemplateError  # noqa: E402
 
-from photonmap.live import (  # noqa: E402
+from photonmap.api.common import (  # noqa: E402
     AMAP_TILES,
-    ASSET_PREFIX,
     ENGINES,
     GOOGLE_TILES,
-    make_env,
 )
+from photonmap.library import ASSET_PREFIX  # noqa: E402
+from photonmap.live import make_env  # noqa: E402
 
 # 渲染每个模板要用的假上下文。
 # 故意给空列表 / 空字典：模板里的循环与条件分支都要真的走到，

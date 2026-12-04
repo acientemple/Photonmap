@@ -24,16 +24,21 @@ from .library import (
 )
 
 # HTTP 服务层
-from .live import (
+# 搬去 photonmap/api/ 的常量与函数（2026-12-04 拆分 LiveHandler 时动的）：
+# 它们原先在 live.py 里，现在住在 api.common，live 又从那儿转出来。
+from .api.common import (
     AMAP_TILES,
     ENGINES,
-    FULL_CACHE_BYTES,
-    FULL_CACHE_SIZE,
     FULL_MAX_SIZE,
     GOOGLE_TILES,
+    MIME_TYPES,
+    encode_full_image,
+)
+from .live import (
+    FULL_CACHE_BYTES,
+    FULL_CACHE_SIZE,
     GZIP_MIN_SIZE,
     LOOPBACK_HOSTS,
-    MIME_TYPES,
     TRANSCODE_CACHE_BYTES,
     LiveHandler,
     LiveServer,
@@ -50,7 +55,6 @@ from .live import (
     build_server,
     default_tile_system,
     default_workdir,
-    encode_full_image,
     install_static_files,
     make_env,
     render_engine_page,

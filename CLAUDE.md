@@ -84,7 +84,9 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 | `geo.py` / `groups.py` | 候选推断、时间簇推断（视频不参与） |
 | `locate.py` | 旁车、写 EXIF、备份 |
 | `importer.py` / `trash.py` | 导入、回收站 |
-| `server.py` | `PhotoLibrary` + HTTP 服务 + 各种端点 |
+| `server.py` | `PhotoLibrary` + HTTP 服务 + 各种端点（兼容层：把 `library` / `live` 的公共名再导出一次） |
+| `live.py` | HTTP 服务本体：路由分发（`do_GET` / `do_POST`）、响应发送（`_send_*`）、安全校验（`_request_allowed`）。各资源域的处理在 `api/` 下，以 mixin 继承 |
+| `api/` | 按资源域拆开的处理器：`photos.py` / `locate.py` / `geofiles.py` / `trash.py` / `geocode.py`；`common.py` 放共用常量（`ENGINES` / `MIME_TYPES` / 瓦片配置）与 `encode_full_image`。**别把常量放回 live.py** —— api 会反过来依赖 live，成环 |
 | `geocode.py` | 地址搜索与坐标反查地名（源跟随引擎，反查接口 `/api/geocode/reverse`） |
 | `geofiles.py` | 地理文件注册表：持久化路径与分组到 `geofiles.json`；导入的内容落成副本存 `<workdir>/geofiles/`（**保留导入时的目录层级与文件名**），移除时副本移进 `<workdir>/geofiles-trash/`（**可撤销**，7 天后清理），磁盘原文件一概不动 |
 | `ai.py` | 可选 AI 地名识别 |
