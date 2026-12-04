@@ -34,12 +34,11 @@ log = logging.getLogger("photonmap.server")
 def _server_dep(name: str):
     """取入口模块 ``photonmap.server`` 里的同名协作者。
 
-    ``server`` 继续 re-export 这些函数，测试会 monkeypatch
-    ``photonmap.server.<name>``；拆分类之后沿用它，行为与拆分前一致。
+    实现统一在 :mod:`photonmap._deps`，这里保留这个名字给本模块内部用。
     """
-    from . import server
+    from ._deps import server_dep
 
-    return getattr(server, name)
+    return server_dep(name)
 
 
 # 页面里引用静态资源时用的前缀（页面在 /map/xxx 下，相对路径会解析错）

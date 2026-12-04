@@ -61,9 +61,9 @@ log = logging.getLogger("photonmap.server")
 
 def _server_dep(name: str):
     """取入口模块 ``photonmap.server`` 里的同名协作者（测试会 monkeypatch 它）。"""
-    from . import server
+    from ._deps import server_dep
 
-    return getattr(server, name)
+    return server_dep(name)
 
 
 FULL_CACHE_SIZE = 32

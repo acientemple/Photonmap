@@ -375,7 +375,7 @@ def test_photos_payload_is_gzipped_when_client_accepts(photo_dir, tmp_path):
 
 
 def test_full_cache_evicts_by_total_bytes():
-    from photonmap.server import _FullCache
+    from photonmap.live import _FullCache
 
     cache = _FullCache(maxsize=10, max_bytes=25)
     cache.put("a", b"x" * 10)
@@ -668,7 +668,7 @@ def test_geofiles_upload_skips_unsupported_and_keeps_session_guard(photo_dir, tm
 
 def test_photos_payload_is_reused_when_nothing_changed(photo_dir, tmp_path):
     """库没变时两次轮询应当给同一份字节，不用每次都重新序列化。"""
-    from photonmap.server import _PhotosCache
+    from photonmap.live import _PhotosCache
 
     cache = _PhotosCache()
     cache.put("wgs84", 3, b"payload")
@@ -678,7 +678,7 @@ def test_photos_payload_is_reused_when_nothing_changed(photo_dir, tmp_path):
 
 
 def test_photos_cache_evicts_when_over_budget():
-    from photonmap.server import _PhotosCache
+    from photonmap.live import _PhotosCache
 
     cache = _PhotosCache(max_bytes=20)
     cache.put("a", 1, b"x" * 15)

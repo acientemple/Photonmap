@@ -3,6 +3,13 @@
 实现拆在 :mod:`photonmap.library`（照片库）与 :mod:`photonmap.live`
 （HTTP 服务）里；这里继续导出原有的公共名字，保持
 ``from photonmap.server import ...`` 可用。
+
+**只导出公开名。** 下划线开头的名字表示「模块内部」，从兼容层再导出
+等于取消了这个约定（2026-12-04 收敛）。要那些私有名就从真实模块导入：
+
+- ``photonmap.library``：``_entry_from_json`` / ``_record_to_json`` /
+  ``_file_stamp`` / ``_shift_row`` 等
+- ``photonmap.live``：``_FullCache`` / ``_PhotosCache`` / ``_prune_cache`` 等
 """
 
 from __future__ import annotations
@@ -11,15 +18,6 @@ from __future__ import annotations
 from .library import (
     ASSET_PREFIX,
     PhotoLibrary,
-    _INDEX_VERSION,
-    _entry_from_json,
-    _entry_to_json,
-    _file_stamp,
-    _record_to_json,
-    _shift_candidate,
-    _shift_pending,
-    _shift_row,
-    _sort_key,
     asset_key,
 )
 
@@ -44,14 +42,6 @@ from .live import (
     LiveServer,
     TokenStore,
     Watcher,
-    _FullCache,
-    _PhotosCache,
-    _VIDEO_MIME,
-    _ai_available,
-    _engine_list,
-    _is_ip_literal,
-    _prune_cache,
-    _video_mime,
     build_server,
     default_tile_system,
     default_workdir,

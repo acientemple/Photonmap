@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import threading
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +36,13 @@ PROMPT = """这是一张旅行照片。请根据画面里能看出来的线索�
 _client = None
 _client_checked = False
 
+# 客户端是惰性建的：第一次调用 available() 时才 import anthropic 并建连接。
+#
+# 「检查-赋值」不是原子的：两个线程同时首次进来会各建一个客户端，
+# 白费一次连接（而且 anthropic.Anthropic() 内部要读环境变量、开连接池）。
+# 用锁把这段临界区圈住，后来的线程直接用已建好的那个。
+_client_lock = threading.Lock()
+
 
 class AIUnavailable(Exception):
     """没装 SDK 或没有凭据。"""
@@ -43,19 +51,20 @@ class AIUnavailable(Exception):
 def available() -> tuple[bool, str]:
     """能不能用 AI 识别。返回 (可用, 不可用的原因)。"""
     global _client, _client_checked
-    if _client_checked and _client is not None:
+    with _client_lock:
+        if _client_checked and _client is not None:
+            return True, ""
+        try:
+            import anthropic  # noqa: F401
+        except ImportError:
+            return False, "没装 anthropic 库（pip install 'photonmap[ai]'）"
+        try:
+            _client = anthropic.Anthropic()
+        except Exception as exc:  # 没配 ANTHROPIC_API_KEY 等
+            _client = None
+            return False, f"没有可用的 Anthropic 凭据：{exc}"
+        _client_checked = True
         return True, ""
-    try:
-        import anthropic  # noqa: F401
-    except ImportError:
-        return False, "没装 anthropic 库（pip install 'photonmap[ai]'）"
-    try:
-        _client = anthropic.Anthropic()
-    except Exception as exc:  # 没配 ANTHROPIC_API_KEY 等
-        _client = None
-        return False, f"没有可用的 Anthropic 凭据：{exc}"
-    _client_checked = True
-    return True, ""
 
 
 def _text_of(message) -> str:

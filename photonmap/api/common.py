@@ -175,9 +175,9 @@ def encode_full_image(path: Path, max_size: int = FULL_MAX_SIZE) -> bytes:
 def _server_dep(name: str):
     """取入口模块 ``photonmap.server`` 里的同名协作者（测试会 monkeypatch 它）。
 
-    放在 common 里：几个 API 模块都要用，而 server 又依赖 live（live 依赖 api），
-    直接 import 会成环，所以这里用函数内 import。
+    实现统一在 :mod:`photonmap._deps`：api 包依赖 live、live 依赖 server，
+    直接 import 会成环，所以走运行时取。
     """
-    from .. import server
+    from .._deps import server_dep
 
-    return getattr(server, name)
+    return server_dep(name)

@@ -183,7 +183,7 @@ def test_videos_excluded_from_groups(tmp_path):
 
 def test_record_json_roundtrip_keeps_kind(tmp_path):
     from photonmap.models import PhotoRecord
-    from photonmap.server import _entry_from_json, _record_to_json
+    from photonmap.library import _entry_from_json, _record_to_json
 
     record = PhotoRecord(path=tmp_path / "clip.mov", lat=1.0, lon=2.0, kind="video")
     raw = {
@@ -345,7 +345,7 @@ def test_transcode_route_transcodes_large_avc1(tmp_path, monkeypatch):
 def test_prune_cache_removes_oldest(tmp_path):
     import os
 
-    from photonmap.server import _prune_cache
+    from photonmap.live import _prune_cache
 
     cache = tmp_path / "cache"
     cache.mkdir()

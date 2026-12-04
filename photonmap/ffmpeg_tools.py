@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from .fsutil import replace_with_retry
@@ -27,6 +28,11 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # False 表示还没探测过；None 表示探测过但不可用
 _ffmpeg_path: str | None | bool = False
+
+# 探测 ffmpeg 的过程不是原子的：两个线程同时首次进来会各探一遍
+# （每遍都要 import imageio_ffmpeg、翻目录、查 PATH）。用锁圈住，
+# 后来的线程直接用已探好的结果。
+_ffmpeg_lock = threading.Lock()
 
 
 def _find_bundled_ffmpeg(pkg_dir: Path) -> str | None:
@@ -49,28 +55,29 @@ def _find_bundled_ffmpeg(pkg_dir: Path) -> str | None:
 def get_ffmpeg() -> str | None:
     """返回 ffmpeg 可执行文件路径；不可用返回 None。结果进程内缓存。"""
     global _ffmpeg_path
-    if _ffmpeg_path is not False:
-        return _ffmpeg_path  # type: ignore[return-value]
-    candidate = None
-    try:
-        import imageio_ffmpeg
-
-        candidate = _find_bundled_ffmpeg(Path(imageio_ffmpeg.__file__).parent)
-    except Exception:  # 依赖缺失或平台不支持都算不可用
+    with _ffmpeg_lock:
+        if _ffmpeg_path is not False:
+            return _ffmpeg_path  # type: ignore[return-value]
         candidate = None
-    if not (candidate and Path(candidate).exists()):
         try:
             import imageio_ffmpeg
 
-            candidate = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception:
+            candidate = _find_bundled_ffmpeg(Path(imageio_ffmpeg.__file__).parent)
+        except Exception:  # 依赖缺失或平台不支持都算不可用
             candidate = None
-    if not (candidate and Path(candidate).exists()):
-        # 都没有：退而找 PATH 里的系统 ffmpeg，用户自己装了就用得上
-        found = shutil.which("ffmpeg")
-        candidate = found if found and Path(found).exists() else None
-    _ffmpeg_path = candidate or None
-    return _ffmpeg_path
+        if not (candidate and Path(candidate).exists()):
+            try:
+                import imageio_ffmpeg
+
+                candidate = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:
+                candidate = None
+        if not (candidate and Path(candidate).exists()):
+            # 都没有：退而找 PATH 里的系统 ffmpeg，用户自己装了就用得上
+            found = shutil.which("ffmpeg")
+            candidate = found if found and Path(found).exists() else None
+        _ffmpeg_path = candidate or None
+        return _ffmpeg_path
 
 
 def _cleanup(path: Path) -> None:

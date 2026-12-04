@@ -64,6 +64,11 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **地图标记是懒建的**（`ClusterView`）：几千张照片不能一次全建成标记 —— Leaflet 是几千个
   DOM 节点，高德/百度是重量级 Overlay。现在只建「簇的代表」与「散开圈的成员」，视口外的回收。
   **模板里要标记一律用 `clusterView.getMarker(i)`，别直接摸 `clusterView.markers[i]`**
+- **惰性单例要上锁**：`ai.py` 的 `_client` 与 `ffmpeg_tools.py` 的 `_ffmpeg_path` 都是
+  「检查-赋值」式的惰性初始化 —— 两个线程同时首次进来会各建一份（白费连接/重复探测）。
+  现在都用模块级 `threading.Lock` 圈住。**新增同类全局时照做**
+- **`photonmap.server` 只导出公开名**：下划线前缀表示「模块内部」，兼容层再导出等于取消约定。
+  要私有名就从 `photonmap.library` / `photonmap.live` 直接导入
   （后者可能是 null，标记已被回收）。
 - **外部地图 SDK 必须异步加载**：「高德官方」与「百度」是仅有的两个要联网拉 SDK 的引擎，
   绝不能写成同步 `<script src="https://...">` —— 它挡在所有本地脚本前，国内网络下整页白屏
@@ -136,7 +141,12 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - 没有 formatter/linter 配置，保持周边代码风格；不要顺手重排无关代码
 - 前端：`geo_import.js` 是 UMD 形态，用 `Object.assign` 合并进 `PhotoMap`（不能整体覆盖），
   加载时顶层不碰 `document`，不引用 `PhotoMap.coord`
-- 前端文本一律走 `textContent` / `PhotoMap.esc()`，不要拼 HTML 字符串
+- **前端文本两条路，别混**：
+  - 纯文本（文件名、计数、提示语）→ `textContent`，不要拼字符串
+  - 必须带 HTML 结构（要带 class、要放图标）→ 用 `innerHTML`，但**每个插值都要过
+    `PhotoMap.esc()`**（它转义 `& < > " '`，放在双引号属性里也安全）
+  - 现状：`shell.js` 里 31 处 `innerHTML` 全是静态 HTML 或已转义的插值，
+    `textContent` 92 处。`geo_import.js` 完全没有 `innerHTML`
 
 ## Testing instructions
 

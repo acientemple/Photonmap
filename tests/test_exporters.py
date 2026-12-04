@@ -201,11 +201,11 @@ def test_photo_row_drops_non_finite_altitude(tmp_path):
 
 
 def test_index_entry_drops_non_finite_altitude(tmp_path):
-    from photonmap import server as server_module
+    from photonmap.library import _entry_to_json
     from photonmap.models import PhotoRecord
 
     record = PhotoRecord(path=tmp_path / "a.jpg", lat=1.0, lon=2.0, altitude=float("inf"))
     entry = {"name": "x", "record": record, "stamp": (1.0, 2, 3.0), "pending": False}
-    payload = server_module._entry_to_json(entry)
+    payload = _entry_to_json(entry)
     json.dumps(payload, allow_nan=False)
     assert payload["record"]["altitude"] is None
