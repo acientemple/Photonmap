@@ -23,7 +23,11 @@
 | `geo.py` / `groups.py` | 候选推断、时间簇与簇级推断 |
 | `locate.py` | 旁车读写、写 EXIF（按文件内容判断 JPEG/MPO/HEIF）、备份 |
 | `importer.py` / `trash.py` | 导入照片、回收站（移入/还原/彻底删除） |
-| `server.py` | `PhotoLibrary`（扫描/缓存/行数据）、`LiveHandler`（HTTP）、`LiveServer` |
+| `library.py` | `PhotoLibrary`：扫描/缓存/行数据（`rows_snapshot()` / `rows_delta()` / 分组推断） |
+| `live.py` | HTTP 服务本体：路由分发（`do_GET` / `do_POST`）、响应发送（`_send_*`）、安全校验（`_request_allowed`） |
+| `api/` | 按资源域拆开的处理器：`photos.py` / `locate.py` / `geofiles.py` / `trash.py` / `geocode.py`；`common.py` 放共用常量与 `encode_full_image` |
+| `_deps.py` | `server_dep(name)`：运行时从 `photonmap.server` 取协作者（测试的 monkeypatch 点）。**只有这一处实现** |
+| `server.py` | 入口：把 `library` / `live` / `api.common` 的**公开名**再导出一次（私有名不导） |
 | `geocode.py` | 地址搜索，数据源跟随引擎，坐标折回 WGS-84 |
 | `ai.py` | 可选：AI 识别地名（只出地名，不出坐标） |
 | `launcher.py` | tkinter 启动器（exe 入口） |
@@ -32,7 +36,7 @@
 | `interactive.py` | 交互式菜单（双击 CLI exe 的入口）：只收集参数，干活还是 `cli.py` 的子命令 |
 | `cloud/yike.py` | 一刻相册只读客户端：列相册、拉原图到本地、EXIF GPS 体检 |
 | `exporters/` | KML / GeoJSON / Leaflet / Google / 百度导出（见该目录 CLAUDE.md） |
-| `templates/` | 壳页面 + 三套地图模板 + 共享前端 JS/CSS（见该目录 CLAUDE.md） |
+| `templates/` | 壳页面（`shell.html` + `shell.js`）+ 四套地图模板（Leaflet / Google / 百度 / 高德）+ 共享前端 JS/CSS（见该目录 CLAUDE.md） |
 
 ## 定位
 
@@ -90,10 +94,18 @@
   凭据在 iframe 的 URL 里带着，所以访问日志里要脱敏（`live._redact_secrets`）。
 - 地图页可以导入 KML/KMZ/GPX/GeoJSON，解析与绘制都在前端 `templates/geo_import.js`。
 - 百度无 AK 时置灰；齿轮里可填 AK。
+- **JS SDK 必须异步加载**：百度与高德官方原来都是同步 `<script src="https://...">`，
+  挡在所有本地脚本之前 —— 浏览器要等外网脚本下载执行完才继续解析页面，国内网络下
+  整页白屏数秒。现在改用官方 `callback` 契约动态插入，另加 `preconnect` / `dns-prefetch`、
+  加载中占位、失败与 15s 超时兜底、消息缓冲（SDK 就绪前的消息先入队）。
+  **别改回同步加载** —— 那是最容易踩回来的性能坑。
 
 ## 页面与前端
 
-- 三套 SDK iframe 隔离，postMessage 通信，只认同源消息。
+- 四套地图模板（Leaflet / Google / 百度 / 高德）各占一个 iframe 隔离，postMessage 通信，只认同源消息。
+- **壳页面的脚本在 `shell.js` 里**（不在 `shell.html` 里）：三千多行内联 JS 拆出来才测得到。
+  配置走 `<script type="application/json" id="pm-config">` 块 —— **别放 `data-*` 属性**，
+  HTML 属性会把 JSON 里的引号转义成 `&quot;`，值会被截断。
 - 消息：`pending-click`、`goto`、`move-photos`、`drag-move`、`move-result`、`thumb-ready`、`geo-files-picked`。
 - 侧栏宽度可拖（120px ~ 窗口宽-32），单击吸边、双击回默认宽度；`#mapframe` 宽度自己算（`calc(100% - var(--side-w) - var(--split-w))`）。拖动期间给 iframe 加 `pointer-events: none`，否则指针压在 iframe 上时父文档收不到 pointermove，拖拽当场就断。
 - **侧栏结构**：主区只留地图切换、搜索、待确认、照片；其余（回收站、密钥、开关、照片文件夹、已导入的地点）都在齿轮打开的设置面板里，且**新功能一律加在面板末尾**。
@@ -220,6 +232,39 @@ with open_oriented(path, max_size=320) as img:   # imaging.py
   代号在行内容有任何变化时加一。`set_video_thumb()` 只换缩略图、不动版本号，
   但必须让代号加一，否则缓存会拿旧数据糊弄前端。
 - 非库基准（百度 BD-09）的坐标换算结果按代号缓存，不再每 2 秒重算一遍。
+
+### 增量拉取（`POST /api/photos/delta`）
+
+几千张照片的全量 JSON 有好几 MB，每两秒传一遍是纯浪费。现在：
+
+- 客户端带上已有的 `{key: 摘要}`，服务端只回 `changed`（变了或新增的）与 `removed`（没了的）。
+  没有 `known` 时按全量返回（首次加载）。
+- **摘要算法只在服务端一处**（`library._row_digest`），客户端不重复实现 —— 两边算法
+  不一致就会一直判定「有变化」，增量悄悄退化成全量。摘要只算前端真正在用的字段。
+- 实测 86 张照片：增量 3.3 KB vs 全量 44 KB，省 92%。
+- key 是资源名（路径哈希），定位前后不变 —— 「待确认 → 已定位」走同 key 的内容变更路径。
+
+### 地图标记是懒建的
+
+`ClusterView` 以前给每张照片建一个标记：几千张就是几千个 DOM 节点（Leaflet）
+或重量级 Overlay（高德/百度）。现在只建「簇的代表」与「散开圈的成员」，
+视口外的回收、平移回来再重建。
+
+- **模板里要标记一律用 `clusterView.getMarker(i)`**，别直接摸 `clusterView.markers[i]`
+  —— 那里可能是 null（已回收）。
+- 视口判定走容器 `getBoundingClientRect()`，外留 160px 缓冲。
+
+### 轨迹播放与带时间的轨迹导出
+
+- `photo_map.js` 里 `TourPlayer`（走到第几张）、`TourBar`（显示什么）、`createTour`
+  （接起来 + 接壳页面的消息）。四个引擎共用，各模板只给适配器与开图回调。
+- adapter 契约有 `panTo(lat, lon, zoom)`。**各家坐标顺序不一样**：
+  Leaflet `[lat, lon]`、Google `{lat, lng}`、百度/高德 `(lon, lat)`。
+- **只收既有坐标又有拍摄时间的照片** —— 缺一个都排不出先后。播放顺序按 `taken_at`
+  （ISO 字符串，字典序即时间序），不按数组顺序。
+- 导出的 KML 带 `gx:Track`（`<when>` + `<gx:coord>`），拖时间轴就能重走一遍；
+  同时保留一条普通 `LineString` 兜底（gx 是 Google 扩展，不认它的软件会整个忽略那个 Placemark）。
+- **Python 端与前端各生成一份 KML，改一处记得改另一处。**
 
 ### 视频
 

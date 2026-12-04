@@ -33,7 +33,7 @@ def test_detects_real_looking_keys(text, label):
     """像真密钥的必须抓到。"""
     hits = scan_text(text)
     assert hits, f"没抓到：{text[:40]}"
-    assert any(label in h for h in hits), f"抓到了但标签不对：{hits}"
+    assert any(label in h for h, _ in hits), f"抓到了但标签不对：{hits}"
 
 
 @pytest.mark.parametrize(
@@ -65,9 +65,48 @@ def test_ignores_short_hex_strings():
     assert scan_text('asset = "a1b2c3d4e5f6a7b8"') == []
 
 
-def test_history_scan_finds_nothing_in_clean_repo():
-    """扫当前仓库的历史不该有东西 —— 有就说明仓库不干净。"""
+def test_history_scan_finds_no_secrets():
+    """扫当前仓库的历史不该有密钥 —— 有就说明仓库不干净。"""
     from scan_secrets import scan_history
 
     problems = scan_history()
-    assert problems == [], "历史里有疑似密钥：" + "; ".join(problems[:5])
+    secrets = [text for severity, text in problems if severity == "secret"]
+    assert secrets == [], "历史里有疑似密钥：" + "; ".join(secrets[:5])
+
+
+def test_history_scan_finds_no_local_paths():
+    """历史里也不该有本机路径。
+
+    这条是 2026-12-04 加的：有个提交的信息里写了
+    ``C://Users//<本机用户名>//AppData//...``，公开仓库里谁都能看到。
+    工具脚本里的默认输出目录也该参数化，别写死盘符。
+    """
+    from scan_secrets import scan_history
+
+    problems = scan_history()
+    paths = [text for severity, text in problems if severity == "path"]
+    assert paths == [], "历史里有本机路径：" + "; ".join(paths[:5])
+
+
+def test_detects_local_paths():
+    """本机绝对路径要被认出来（级别是 path，不是 secret）。
+
+    示例路径用拼接拼出来 —— 写成字面量的话，这个测试文件自己会被扫成命中。
+    """
+    sample = "C:" + chr(92) + "Users" + chr(92) + "someone" + chr(92) + "AppData"
+    hits = scan_text(f'ROOT = Path(r"{sample}")')
+    assert hits, "没抓到 Windows 用户目录路径"
+    assert hits[0][1] == "path", f"级别不对：{hits}"
+    assert "路径" in hits[0][0], f"标签不对：{hits}"
+
+
+def test_worktree_has_no_hardcoded_local_paths():
+    """工作树里不该有硬编码的本机路径。
+
+    工具脚本的默认输出目录应该用 ``Path.home()`` 之类，或者干脆做成参数。
+    """
+    from scan_secrets import scan_worktree
+
+    problems = scan_worktree()
+    paths = [text for severity, text in problems if severity == "path"]
+    assert paths == [], "工作树里有本机路径：" + "; ".join(paths[:5])

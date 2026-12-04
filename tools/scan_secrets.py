@@ -36,6 +36,10 @@ SKIP_SUFFIX = {
     ".woff", ".woff2", ".ttf", ".mp4", ".mov", ".livp", ".heic",
 }
 
+# 扫描器自己：规则定义里就写着「C:\Users\...」这些模式，
+# 自己扫自己会把自己当成命中。
+SKIP_FILES = {"tools/scan_secrets.py"}
+
 # 疑似密钥的规则：(正则, 说明)
 # 只收「看起来像真密钥」的：足够长的随机串、带明确前缀的令牌。
 # 短串、明显的占位符（TESTKEY / xxxxx / your-key-here）一律不算。
@@ -57,6 +61,16 @@ RULES: list[tuple[re.Pattern[str], str]] = [
     # Slack / Stripe 这类带明确前缀的
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"), "Slack token"),
     (re.compile(r"\b[pk|rk]_live_[A-Za-z0-9]{20,}"), "Stripe key"),
+    # 硬编码的本机绝对路径。
+    #
+    # 仓库是公开的，本机路径会把生成机器的用户名与目录结构暴露出去。
+    # 这类不是密钥，但同样属于不该进仓库的东西 —— 而且往往在很久以前
+    # 提交进来，只扫工作树会漏掉。
+    # 盘符后可能是一个反斜杠（Windows 路径）也可能是两个（Python 原始字符串里
+    # 写成 "C:\\Users\\…"）—— 两种都得认。
+    (re.compile(r"[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}[^\s\"']+"), "Windows 用户目录路径"),
+    (re.compile(r"/home/[^/\s\"']+"), "Linux 用户目录路径"),
+    (re.compile(r"/Users/[^/\s\"']+"), "macOS 用户目录路径"),
 ]
 
 # 明显的占位符：命中这些就放过
@@ -72,10 +86,20 @@ def _is_placeholder(text: str) -> bool:
     return bool(PLACEHOLDER.search(text))
 
 
-def scan_text(text: str) -> list[str]:
-    """在一段文本里找疑似密钥，返回命中说明列表。"""
-    hits: list[str] = []
+def scan_text(text: str) -> list[tuple[str, str]]:
+    """在一段文本里找疑似密钥，返回 (说明, 严重级别) 列表。
+
+    级别分两档：
+
+    - ``secret`` —— 疑似真密钥，必须处理
+    - ``path``   —— 硬编码的本机路径：不是密钥，但公开仓库里同样不该有
+
+    分档是因为处理方式不同：密钥要立刻清掉，路径多半是工具脚本里的
+    默认输出目录，改成参数化就行。
+    """
+    hits: list[tuple[str, str]] = []
     for pattern, label in RULES:
+        severity = "path" if "路径" in label else "secret"
         for match in pattern.finditer(text):
             # 取所在行：占位符常出现在同一行（如注释里的示例）
             line_start = text.rfind("\n", 0, match.start()) + 1
@@ -85,7 +109,10 @@ def scan_text(text: str) -> list[str]:
             line = text[line_start:line_end]
             if _is_placeholder(line):
                 continue
-            hits.append(f"{label}: {match.group(0)[:12]}…（行 {text[:match.start()].count(chr(10)) + 1}）")
+            hits.append((
+                f"{label}: {match.group(0)[:12]}…（行 {text[:match.start()].count(chr(10)) + 1}）",
+                severity,
+            ))
     return hits
 
 
@@ -99,13 +126,15 @@ def scan_worktree() -> list[str]:
             continue
         if path.suffix.lower() in SKIP_SUFFIX:
             continue
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in SKIP_FILES:
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for hit in scan_text(text):
-            rel = path.relative_to(ROOT).as_posix()
-            problems.append(f"{rel} — {hit}")
+        for hit, severity in scan_text(text):
+            problems.append((severity, f"{rel} — {hit}"))
     return problems
 
 
@@ -114,6 +143,10 @@ def scan_history() -> list[str]:
 
     密钥常常是很久以前提交进来的，只扫当前工作树会漏掉。
     用 `git log -p` 把所有补丁拿出来扫。
+
+    **提交信息也要扫**：2026-12-04 就是在提交信息里发现一处本机路径
+    （写 commit message 时顺手提了一句 ``C:\\Users\\…\\Temp``）——
+    ``git log -p` 只给 diff，看不到 message。
     """
     problems: list[str] = []
     try:
@@ -139,8 +172,43 @@ def scan_history() -> list[str]:
             continue
         if any(part in SKIP_DIRS for part in Path(current_file).parts):
             continue
-        for hit in scan_text(line[1:]):
-            problems.append(f"历史提交 {current_file} — {hit}")
+        if current_file in SKIP_FILES:
+            continue
+        for hit, severity in scan_text(line[1:]):
+            problems.append((severity, f"历史提交 {current_file} — {hit}"))
+
+    problems.extend(scan_commit_messages())
+    return problems
+
+
+def scan_commit_messages() -> list[tuple[str, str]]:
+    """扫所有提交信息。
+
+    提交信息是 ``git log -p`` 扫不到的地方 —— 而且往往最容易顺手写进
+    真实路径（一句话说清背景时会带上本机目录）。
+    """
+    problems: list[tuple[str, str]] = []
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "log", "--all", "--no-color", "--format=%H%x00%B%x00"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        return [("path", f"读不了提交信息：{err}")]
+
+    if result.returncode != 0:
+        return [("path", f"git log 失败：{result.stderr[:200]}")]
+
+    for entry in result.stdout.split("\0"):
+        if not entry.strip():
+            continue
+        sha, _, message = entry.partition("\n")
+        sha = sha.strip()
+        for hit, severity in scan_text(message):
+            problems.append((severity, f"提交信息 {sha[:8]} — {hit}"))
     return problems
 
 
@@ -151,14 +219,28 @@ def main() -> int:
     history = scan_history()
 
     problems = worktree + history
-    if problems:
-        print("发现疑似密钥：", file=sys.stderr)
-        for item in problems:
-            print(f"  - {item}", file=sys.stderr)
-        print(f"\n共 {len(problems)} 处。确认是占位符的话，把关键词加进 "
-              f"tools/scan_secrets.py 的 PLACEHOLDER。", file=sys.stderr)
-        return 1
+    secrets = [text for severity, text in problems if severity == "secret"]
+    paths = [text for severity, text in problems if severity == "path"]
 
+    if secrets:
+        print("发现疑似密钥：", file=sys.stderr)
+        for item in secrets:
+            print(f"  - {item}", file=sys.stderr)
+        print(f"\n共 {len(secrets)} 处。确认是占位符的话，把关键词加进 "
+              f"tools/scan_secrets.py 的 PLACEHOLDER。", file=sys.stderr)
+
+    if paths:
+        print("\n发现硬编码的本机路径（公开仓库里不该有）：", file=sys.stderr)
+        for item in paths:
+            print(f"  - {item}", file=sys.stderr)
+        print(f"\n共 {len(paths)} 处。工具脚本里的默认输出目录改成参数化"
+              f"（如 --out），硬编码的盘符路径就别留在仓库里。", file=sys.stderr)
+
+    if secrets:
+        return 1
+    if paths:
+        # 路径不阻塞 CI，但要让 CI 日志里看得见
+        return 0
     print("未发现硬编码的密钥")
     return 0
 

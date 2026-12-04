@@ -1,11 +1,13 @@
 """生成使用说明书截图用的演示照片目录（合成数据，不涉及真实照片）。
 
 用法：
-    python tools/make_manual_demo.py [--force]
+    python tools/make_manual_demo.py [--force] [--out DIR]
 
-默认输出到两个仓库外的目录：
-    D:\\PhotonMapDemo\\     （杭州、上海）
-    D:\\PhotonMapDemo-B\\   （北京）
+默认输出到用户目录下的两个文件夹（杭州、上海 / 北京）：
+    %USERPROFILE%\\PhotonMapDemo\\
+    %USERPROFILE%\\PhotonMapDemo-B\\
+
+也可以用 ``--out`` 指定根目录（会在底下建 Demo-A / Demo-B 两个子目录）。
 
 所有照片都是程序生成的纯色/渐变图，GPS 坐标使用公共地标附近的值，
 仅用于说明界面效果。目录里会写 DEMO-README.txt 说明这一点。
@@ -22,8 +24,9 @@ from pathlib import Path
 import piexif
 from PIL import Image, ImageDraw
 
-ROOT_A = Path(r"D:\PhotonMapDemo")
-ROOT_B = Path(r"D:\PhotonMapDemo-B")
+# 默认落在用户目录下，不写死盘符 —— 硬编码的 D:\ 路径既不可移植，
+# 又把生成机器的目录结构带进了公开仓库。
+DEFAULT_ROOT = Path.home() / "PhotonMapDemo"
 MARKER = ".photonmap-demo"
 
 # 公共地标附近（WGS-84），不是任何人的真实位置
@@ -121,23 +124,23 @@ def no_gps(folder: Path, prefix: str, times: list[datetime], color: tuple[int, i
         make_photo(folder / f"{label}.jpg", label, taken_at, color=color)
 
 
-def build(force: bool) -> None:
-    for root in (ROOT_A, ROOT_B):
+def build(force: bool, root_a: Path, root_b: Path) -> None:
+    for root in (root_a, root_b):
         if root.exists():
             if not (root / MARKER).exists() and not force:
                 raise SystemExit(f"{root} 已存在且不是本脚本生成的演示目录，加 --force 才会覆盖")
             shutil.rmtree(root)
 
-    ROOT_A.mkdir(parents=True)
-    ROOT_B.mkdir(parents=True)
-    (ROOT_A / MARKER).write_text("demo", encoding="utf-8")
-    (ROOT_B / MARKER).write_text("demo", encoding="utf-8")
-    (ROOT_A / "DEMO-README.txt").write_text(TEXT, encoding="utf-8")
-    (ROOT_B / "DEMO-README.txt").write_text(TEXT, encoding="utf-8")
+    root_a.mkdir(parents=True)
+    root_b.mkdir(parents=True)
+    (root_a / MARKER).write_text("demo", encoding="utf-8")
+    (root_b / MARKER).write_text("demo", encoding="utf-8")
+    (root_a / "DEMO-README.txt").write_text(TEXT, encoding="utf-8")
+    (root_b / "DEMO-README.txt").write_text(TEXT, encoding="utf-8")
 
-    hz = ROOT_A / "杭州"
-    sh = ROOT_A / "上海"
-    bj = ROOT_B / "北京"
+    hz = root_a / "杭州"
+    sh = root_a / "上海"
+    bj = root_b / "北京"
 
     # H1：8 张几乎同点（zoom 15 散开成圈）+ 3 张待确认
     series(hz, "H1", datetime(2024, 5, 1, 9, 0), 5, 8, HANGZHOU, 0.00005, (40, 110, 180))
@@ -166,15 +169,28 @@ def build(force: bool) -> None:
     # 一张离所有照片都超过 24 小时的无 GPS 照片：没有候选位置
     make_photo(bj / "N1_01.jpg", "N1-01", datetime(2024, 1, 1, 8, 0), color=(120, 120, 120))
 
-    total = sum(1 for _ in list(ROOT_A.rglob("*.jpg")) + list(ROOT_B.rglob("*.jpg")))
-    print(f"演示数据已生成：{ROOT_A}、{ROOT_B}，共 {total} 张")
+    total = sum(1 for _ in list(root_a.rglob("*.jpg")) + list(root_b.rglob("*.jpg")))
+    print(f"演示数据已生成：{root_a}、{root_b}，共 {total} 张")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="生成说明书演示照片")
     parser.add_argument("--force", action="store_true", help="覆盖已存在的非演示目录")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="输出根目录（底下建 Demo-A / Demo-B）。默认用用户目录",
+    )
     args = parser.parse_args(argv)
-    build(args.force)
+
+    if args.out is None:
+        root_a = DEFAULT_ROOT
+        root_b = DEFAULT_ROOT.with_name(DEFAULT_ROOT.name + "-B")
+    else:
+        root_a = args.out / "Demo-A"
+        root_b = args.out / "Demo-B"
+    build(args.force, root_a, root_b)
     return 0
 
 
