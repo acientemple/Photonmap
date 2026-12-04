@@ -1,5 +1,8 @@
 # PhotonMap
 
+[![CI](https://github.com/baidudock/Photonmap/actions/workflows/ci.yml/badge.svg)](https://github.com/baidudock/Photonmap/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 把带 GPS 信息的照片变成可以在地图上浏览的东西：一次导出成 KML / KMZ / GeoJSON / HTML，
 或者起一个本地服务实时盯着一个照片目录。没有 GPS 的照片会按同目录其它照片的拍摄时间
 推断出候选位置，人工确认后写回坐标。
