@@ -454,6 +454,8 @@ class LiveHandler(
                 self._handle_locate_clear()
             elif path == "/api/thumb":
                 self._handle_thumb()
+            elif path == "/api/photos/delta":
+                self._photos_delta()
             elif path == "/api/photos/import":
                 self._handle_import()
             elif path == "/api/photos/trash":

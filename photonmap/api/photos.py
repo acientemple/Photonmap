@@ -55,6 +55,49 @@ class PhotosApi:
         self.server.photos_cache.put(key, token, body)
         return body
 
+    def _photos_delta(self) -> None:
+        """增量拉取：只回「变了的」和「没了的」。
+
+        前端每两秒轮询一次，几千张照片的全量 JSON 有好几 MB，
+        内容没变也要来回传一遍 —— 一轮就是几 MB 的来回。
+
+        客户端把自己已有的 ``{key: 摘要}`` 传上来，服务端只回差异：
+        - ``changed``：新增的、内容变了的行
+        - ``removed``：客户端有、现在没了的 key
+
+        请求体里没有 ``known`` 时按全量返回（首次加载走这条）。
+        """
+        payload = self._read_json(max_bytes=8 * 1024**2)
+        if payload is None:
+            return
+
+        system = payload.get("system")
+        if system and system not in coords.SYSTEMS:
+            system = None
+
+        known_raw = payload.get("known")
+        known: dict[str, str] | None = None
+        if isinstance(known_raw, dict):
+            known = {str(k): str(v) for k, v in known_raw.items()}
+
+        version, token, delta = self.server.library.rows_delta(system, known)
+        body = {
+            "version": version,
+            "token": token,
+            "session": self.server.session,
+            "system": system or self.server.library.coord_system,
+            "changed": delta["changed"],
+            "removed": delta["removed"],
+            # 每行的内容摘要：客户端存下来，下次当 known 传回来。
+            # 摘要算法只在服务端一处，客户端不必重复实现（两边不一致会一直判「有变化」）。
+            "digests": delta["digests"],
+        }
+        # 全量时把完整列表也带上（客户端第一次没有 known）
+        if "photos" in delta:
+            body["photos"] = delta["photos"]
+            body["pending"] = delta["pending"]
+        self._send_json(body)
+
     def _groups_payload(self, parsed) -> dict:
         """时间簇列表；推断出的坐标按请求的基准返回。"""
         system = parse_qs(parsed.query).get("system", [None])[0]

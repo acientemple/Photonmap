@@ -49,6 +49,40 @@ ASSET_PREFIX = "/files"
 _ASSET_KEY_CACHE: dict[str, str] = {}
 
 
+def _row_digest(row: dict) -> str:
+    """一行数据的���容摘要，用来看「这一行变了没有」。
+
+    只算前端真正在用的字段：坐标、时间、缩略图路径这些。
+    服务端自己塞的字段（比如路径）变了不代表页面要重画。
+
+    用 json 排序后取 sha256 —— 比逐字段比较省事，行多了也不怕。
+    """
+    payload = {
+        "lat": row.get("lat"),
+        "lon": row.get("lon"),
+        "wgs_lat": row.get("wgs_lat"),
+        "wgs_lon": row.get("wgs_lon"),
+        "taken_at": row.get("taken_at"),
+        "thumb": row.get("thumb"),
+        "marker": row.get("marker"),
+        "full": row.get("full"),
+        "kind": row.get("kind"),
+        "status": row.get("status"),
+        "candidate": row.get("candidate"),
+        "candidates": row.get("candidates"),
+        "title": row.get("title"),
+        "name": row.get("name"),
+        "folder": row.get("folder"),
+        "size": row.get("size"),
+        "livp": row.get("livp"),
+        "livp_media": row.get("livp_media"),
+        "media": row.get("media"),
+        "original": row.get("original"),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 def asset_key(path: Path) -> str:
     """按文件绝对路径生成稳定的资源名。
 
@@ -657,10 +691,75 @@ class PhotoLibrary:
             self._shifted_cache[system] = (token, photos, pending)
             return version, token, {"photos": list(photos), "pending": list(pending)}
 
+    def rows_delta(
+        self,
+        coord_system: str | None = None,
+        known: dict[str, str] | None = None,
+    ) -> tuple[int, int, dict]:
+        """算相对客户端已有内容的增量。
+
+        几千张照片的完整 JSON 有好几 MB，前端每两秒轮询一次，
+        就算内容没变也要来回传一遍。这里让客户端带上它已经收到的
+        （key → 内容摘要），服务端只回「变了���的和「没了的」。
+
+        参数
+        ----
+        known
+            客户端手上已有的 ``{key: 摘要}``。``None`` 表示客户端什么都不知道，
+            这时按全量返回（首次加载就是这种情况）。
+
+        返回
+        ----
+        ``(version, token, payload)``，payload 里：
+
+        - ``changed``：内容变了的行（新增的也在里面）
+        - ``removed``：客户端有、现在没了的 key
+        - ``photos`` / ``pending``：仅在 ``known`` 为 ``None``（全量）时才有
+        """
+        system = coord_system or self.coord_system
+        version, token, data = self.rows_snapshot(system)
+
+        if known is None:
+            # 客户端什么都不知道：给全量，顺带把每行的摘要给出去，
+            # 客户端存下来就能用增量了
+            digests: dict[str, str] = {}
+            for rows in (data["photos"], data["pending"]):
+                for row in rows:
+                    key = str(row.get("key") or "")
+                    if key:
+                        digests[key] = _row_digest(row)
+            return version, token, {
+                "photos": data["photos"],
+                "pending": data["pending"],
+                "changed": [],
+                "removed": [],
+                "digests": digests,
+            }
+
+        current: dict[str, str] = {}
+        changed: list[dict] = []
+        for kind, rows in (("photo", data["photos"]), ("pending", data["pending"])):
+            for row in rows:
+                key = str(row.get("key") or "")
+                if not key:
+                    continue
+                digest = _row_digest(row)
+                current[key] = digest
+                if known.get(key) != digest:
+                    # 把摘要一并带上：客户端照着存，下次直接当 known 传回来。
+                    # 客户端不必自己实现摘要算法 —— 两边算法不一致就会一直判定「有变化」。
+                    changed.append(dict(row, digest=digest))
+
+        removed = [key for key in known if key not in current]
+        return version, token, {
+            "changed": changed,
+            "removed": removed,
+            "digests": current,
+        }
+
     def source_of(self, name: str) -> Path | None:
         with self._lock:
             return self._sources.get(name)
-
     def position_of(self, name: str) -> tuple[float, float] | None:
         """某张照片当前的位置（WGS-84）；没有位置时返回 None。
 

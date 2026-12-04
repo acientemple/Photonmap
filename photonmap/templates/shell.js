@@ -31,6 +31,9 @@ try { writeExif = localStorage.getItem('photonmap.writeExif') === '1'; } catch (
 /* 服务端返回的坐标基准：照片与候选位置都在这个基准上 */
 let PHOTO_SYSTEM = 'wgs84';
 let version = -1;
+/* 已经收到的行的内容摘要 {key: 摘要}：增量拉取时发给服务端，
+   服务端只回「变了的」和「没了的」。null 表示还没拿到过，走全量。 */
+let knownDigests = null;
 /* 默认打开高德（混合底图）；高德不可用时退回第一个可用引擎 */
 const PREFERRED_ENGINE = 'amap';
 let currentEngine = (function () {
@@ -3261,24 +3264,86 @@ function handleVideoThumb(key, thumb, marker) {
 }
 
 async function refreshNow() {
-  const res = await fetch('/api/photos', { cache: 'no-store' });
+  /* 增量拉取：把手上已有的 {key: 摘要} 发给服务端，只要差异。
+     几千张照片的全量 JSON 有好几 MB，每两秒传一遍就是几 MB 的来回。 */
+  const body = knownDigests
+    ? JSON.stringify({ known: knownDigests, system: PHOTO_SYSTEM })
+    : JSON.stringify({ system: PHOTO_SYSTEM });
+
+  const res = await fetch('/api/photos/delta', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: body,
+  });
   const data = await res.json();
-  if (data.version !== version) {
-    version = data.version;
+
+  if (data.digests) knownDigests = data.digests;
+
+  /* 全量：服务端第一次没收到 known，直接给了完整列表 */
+  if (data.photos) {
     PHOTOS = data.photos || [];
     PENDING = data.pending || [];
     PHOTO_SYSTEM = data.system || 'wgs84';
-    renderLists();
-    if (!videoThumb) {
-      videoThumb = new PhotoMap.VideoThumb(PHOTOS, {
-        session: SESSION,
-        onThumb: handleVideoThumb,
-      });
-    } else {
-      videoThumb.setPhotos(PHOTOS);
-    }
-    await loadGroups();
+    version = data.version;
+    await applyPhotos();
+    return;
   }
+
+  /* 增量：只有内容变了才重画 */
+  if (!data.changed || !data.changed.length) {
+    /* 没有变化，但版本可能动了（结构变了要重算分组） */
+    if (data.version !== version) {
+      version = data.version;
+      await loadGroups();
+    }
+    return;
+  }
+
+  version = data.version;
+  applyChanged(data.changed, data.removed || []);
+  await applyPhotos();
+}
+
+/* 把变更的行并进现有的照片列表。
+   changed 里既有新增的也有内容变了的，靠 key 区分。 */
+function applyChanged(changed, removed) {
+  const byKey = new Map();
+  PHOTOS.forEach(function (p) { byKey.set(p.key, p); });
+  PENDING.forEach(function (p) { byKey.set(p.key, p); });
+
+  changed.forEach(function (row) {
+    const copy = Object.assign({}, row);
+    delete copy.digest;
+    byKey.set(row.key, copy);
+  });
+
+  const removedSet = new Set(removed);
+  PHOTOS = [];
+  PENDING = [];
+  byKey.forEach(function (row) {
+    if (removedSet.has(row.key)) return;
+    /* 待确认的照片 status 是 'pending'（kind 是 photo/video，不是状态） */
+    if (row.status === 'pending') {
+      PENDING.push(row);
+    } else {
+      PHOTOS.push(row);
+    }
+  });
+}
+
+/* 照片列表变了：重画侧栏、通知视频缩略图、重算分组 */
+async function applyPhotos() {
+  renderLists();
+  if (!videoThumb) {
+    videoThumb = new PhotoMap.VideoThumb(PHOTOS, {
+      session: SESSION,
+      onThumb: handleVideoThumb,
+    });
+  } else {
+    videoThumb.setPhotos(PHOTOS);
+  }
+  await loadGroups();
 }
 
 async function poll() {
@@ -3307,5 +3372,19 @@ window.addEventListener('pagehide', function () {
     }
   } catch (e) {}
 });
+
+/* 暴露给端到端测试与调试用的接口。
+   IIFE 把内部状态挡住了，测试要看到 PHOTOS / knownDigests 这些就得从这里拿。
+   只读用的为主，_pmInternals 里是引用而不是拷贝。 */
+window.__photonmap = {
+  get photos() { return PHOTOS; },
+  get pending() { return PENDING; },
+  get knownDigests() { return knownDigests; },
+  get version() { return version; },
+  get photoSystem() { return PHOTO_SYSTEM; },
+  get serverKeys() { return SERVER_KEYS; },
+  refreshNow: refreshNow,
+  applyChanged: applyChanged,
+};
 
 })();
