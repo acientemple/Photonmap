@@ -6,10 +6,48 @@ build-backend = "setuptools.build_meta"
 name = "photonmap"
 version = "0.1.1"
 description = "把带 GPS 信息的照片在 Google Earth / Google Maps / 百度地图等平台上可视化"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [
+    { name = "BaiduDock" },
+]
+keywords = [
+    "photos",
+    "gps",
+    "exif",
+    "geo",
+    "kml",
+    "geojson",
+    "leaflet",
+    "map",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Natural Language :: Chinese (Simplified)",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Scientific/Engineering :: GIS",
+]
 dependencies = [
-    "Pillow>=10.0",
-    "pillow-heif>=0.16",
+    # Pillow 13 与 pillow-heif 1.9 都要求 Python >= 3.11。
+    # 3.10 上要把上限钉住，否则 pip 只会报「找不到满足条件的版本」，
+    # 而 requires-python 写着 >=3.10 却装不上，是最难查的那种坑。
+    "Pillow>=10.0,<13; python_version < '3.11'",
+    "Pillow>=10.0; python_version >= '3.11'",
+    "pillow-heif>=0.16,<1.9; python_version < '3.11'",
+    "pillow-heif>=0.16; python_version >= '3.11'",
     "Jinja2>=3.1",
 ]
 

@@ -52,7 +52,11 @@ photonmap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 .venv/Scripts/python.exe -m photonmap.cli interactive
 ```
 
-**没有 lint / format 配置，也没有 CI。不要臆造 `ruff` / `black` 命令。**
+**没有 lint / format 配置。不要臆造 `ruff` / `black` 命令。CI 在 `.github/workflows/ci.yml`。**
+
+改完 `photonmap/templates/*.html` 记得跑 `python tools/check_templates.py`（或
+`pytest tests/test_templates.py`）—— 模板是嵌在 HTML 里的 Jinja2，改坏了平时没感觉，
+只有打开那个引擎的页面时才炸。
 
 ## 关键约束
 

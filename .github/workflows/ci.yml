@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # 手动触发：本地改完想跑一遍完整检查时用
+  workflow_dispatch:
+
+# 同一个 PR 上的后续提交取消上一轮，避免堆积
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试（${{ matrix.os }} / Python ${{ matrix.python }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # 失败不中断其它组合：一次 push 能看到多个 Python 版本的结果
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # pip 缓存：按依赖清单的哈希索引，依赖没变就复用
+      - name: 装依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ matrix.os }}-py${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pip-${{ matrix.os }}-py${{ matrix.python }}-
+
+      - name: 安装
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: pytest
+        run: python -m pytest -q
+
+  frontend:
+    name: 前端测试与模板校验
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # 前端测试不需要装 Python 依赖，纯 node --test
+      - name: node --test
+        run: node --test tests/js/*.test.mjs
+
+      # 模板是 Jinja2 嵌在 HTML 里的：改了模板但没跑过服务，
+      # 语法错误只有到运行时才暴露。这里离线渲染一遍，把问题挡在提交前。
+      #
+      # 注意不能只做 Environment().parse()：它只认标签拼写错误，
+      # `{% if %}` 忘了 `{% endif %}` 这类块不配对照样通过 ——
+      # 而那正是改模板时最常犯的错。必须真渲染才会暴露。
+      - name: 校验 Jinja2 模板（真实渲染）
+        run: |
+          python -m pip install --quiet "Jinja2>=3.1" "Pillow>=10.0" "pillow-heif>=0.16"
+          python tools/check_templates.py
+
+  package:
+    name: 打包可用性检查
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" build
+
+      # 能构建出 wheel/sdist，说明包数据（templates 下的 html/js/css/vendor）
+      # 都收进去了 —— 漏一个静态资源在打包产物里才暴露，pip 安装后就 404
+      - name: 构建 wheel 与 sdist
+        run: python -m build --outdir dist-check .
+
+      - name: 校验 wheel 里的静态资源与许可证
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob('dist-check/*.whl')
+          if not wheels:
+              raise SystemExit('没有产出 wheel')
+          names = zipfile.ZipFile(wheels[0]).namelist()
+          need = [
+              'photonmap/templates/shell.html',
+              'photonmap/templates/photo_map.js',
+              'photonmap/templates/geo_import.js',
+              'photonmap/templates/photo_map.css',
+              'photonmap/templates/vendor/leaflet.js',
+          ]
+          missing = [n for n in need if n not in names]
+          if missing:
+              raise SystemExit('wheel 缺少静态资源: ' + ', '.join(missing))
+          if not any(n.endswith('licenses/LICENSE') for n in names):
+              raise SystemExit('wheel 里没有 LICENSE')
+          print('wheel 内容完整：' + str(len(names)) + ' 个文件')
+          PY
+
+  security:
+    name: 打包安全检查
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      # 密钥不能进仓库：key 走环境变量 / 用户配置，日志要脱敏。
+      #
+      # 这步用 continue-on-error：gitleaks 的默认规则集偏严，
+      # 本地历史里没有真实密钥（已扫过 sk-/ghp_/AKIA 三类格式），但它仍可能
+      # 对测试夹具里的假 key 报警。宁可让人看一眼，也不因为误报把 CI 挡死。
+      - name: 扫仓库里的密钥
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"

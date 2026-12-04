@@ -17,7 +17,11 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   的 `MyAppVersion`，脚本从那里读，别在别处再写一份）
 - Test: `.venv/Scripts/python.exe -m pytest -q`
 - JS 测试: `node --test tests/js/geo_import.test.mjs`
-- **没有 lint / format 配置，也没有 CI** —— 不要臆造 `ruff` / `black` 命令。
+- **没有 lint / format 配置** —— 不要臆造 `ruff` / `black` 命令。
+- **CI 在 `.github/workflows/ci.yml`**：push / PR 到 `main` 时跑 pytest（多 Python 版本 × 双系统）、
+  `node --test`、模板渲染校验、wheel 打包校验、密钥扫描。**没有 lint，但有 CI**。
+  模板校验用 `tools/check_templates.py` —— 它**真渲染**每个模板，不能只 `parse()`：
+  `parse()` 只认标签拼写错误，`{% if %}` 忘了 `{% endif %}` 照样通过。
 
 ## Project layout
 
@@ -122,7 +126,7 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - 新行为都要加测试，放在 `tests/`；测试里写 `from conftest import write_gps_photo`
   （`tests/` 不是包，相对导入会失败）
 - 写 DMS 时秒要 `round()` 取整写成有理数对，否则 1e-5 误差会让断言失败
-- 全部测试通过再开 PR（没有 CI，靠本地跑）
+- 全部测试通过再开 PR（CI 也会跑一遍，本地先跑更快）
 
 ## PR & commit conventions
 
@@ -140,7 +144,9 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   定位写操作走一次性 token
 - `.gitignore` 已排除 `.claude/`、`.remember/`、`.superpowers/`、`.playwright-mcp/`、
   本地照片目录（`iphone-photo/`、`out_photos/`）、`build/`、`dist/`、`.venv/`
-- 用户照片是隐私数据：不要外传、不要写进测试夹具；仓库暂未附带开源许可证，分发前先联系作者
+- 用户照片是隐私数据：不要外传、不要写进测试夹具
+- 仓库已采用 MIT 许可（`LICENSE`，© 2026 BaiduDock）。分发前确认 `pyproject.toml`
+  的 `license` / `authors` 与之一致
 
 ## More context
 

@@ -18,6 +18,10 @@
 
 需要 Python 3.10+（开发用的版本是 3.14）。
 
+**不想装 Python？** 前往 [Releases](https://github.com/baidudock/Photonmap/releases) 下载：
+`PhotonMap_Setup_<版本>.exe`（安装版，普通用户即可安装）或
+`PhotonMap-<版本>-win32-x64-portable.zip`（绿色版，解压即用）。
+
 ```bash
 python -m venv .venv
 .venv/Scripts/python.exe -m pip install -e ".[dev]"   # Windows
@@ -50,8 +54,9 @@ python -m photonmap.cli locate <照片目录> --clear --all --dry-run
 # 双击版入口：不给目录就弹文件夹选择框，起服务后自动打开浏览器
 python -m photonmap.launcher [照片目录]
 
-# 打包成单文件 exe（Windows，需要 PyInstaller）
-./build_exe.ps1      # 产出 dist/PhotonMap.exe
+# 打包成 Windows 可执行文件（需要 PyInstaller）
+./build_exe.ps1                  # 产出 dist/PhotonMap/（onedir 目录版）
+.\packaging\build_installer.ps1  # 再打包成安装包（需 Inno Setup 6）
 ```
 
 ## 使用小贴士
@@ -94,4 +99,7 @@ python -m pytest -q
 
 - 照片坐标一律以 **WGS-84** 存储，只在展示时按底图基准换算成 GCJ-02 / BD-09
 - 人工补录默认只写旁车文件 `<照片名>.photonmap.json`，原图不动；加 `--write-exif` 才会改写 EXIF（改前自动备份）
-- 仓库暂未附带开源许可证，如需引用或分发请先联系作者
+
+## 许可
+
+[MIT](LICENSE) © 2026 BaiduDock。照片数据归你自己 —— 工具不外传、不上传任何一张照片。

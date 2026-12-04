@@ -3,10 +3,13 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+dist-check/
 .pytest_cache/
 .venv/
 venv/
 out/
+# 本地工具与临时产物（Inno Setup、构建校验目录等）
+tmp/
 # 本地数据与个人照片（不要提交）
 iphone-photo/
 out_photos/
