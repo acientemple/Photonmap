@@ -513,7 +513,11 @@
     var out = [];
     var coords = findAll(track, 'coord');
     for (var i = 0; i < coords.length; i++) {
-      var seg = String(coords[i].text).trim().split(/\s+/);
+      /* gx:coord 是**逗号**分隔的（lon,lat,alt），
+         跟普通 LineString 的 coordinates（空格分隔）不一样。
+         早先按空白切，seg[1] 是 undefined，整条轨迹被当成空的 ——
+         导入 gx:Track 得到的线是空的。 */
+      var seg = String(coords[i].text).trim().split(/[,\s]+/);
       var lon = parseFloat(seg[0]);
       var lat = parseFloat(seg[1]);
       if (isNaN(lon) || isNaN(lat)) continue;
@@ -1147,6 +1151,62 @@
     return (base || 'photos-viewport') + (extension || '');
   }
 
+  /* 拍摄轨迹：gx:Track（带时间）+ 普通 LineString（兜底）。
+     与 Python 端的 KmlExporter 保持一致 —— 两条线都出，
+     不认 gx 扩展的软件还能看到普通那条。
+     只有既��坐标又有拍摄时间的照片能进 Track（KML 的 Track 强制要求时间）。 */
+  function kmlRouteLines(rows) {
+    var timed = [];
+    var all = [];
+    rows.forEach(function (row) {
+      var pair = wgsPair(row);
+      if (!isFinite(pair.lat) || !isFinite(pair.lon)) return;
+      var item = { row: row, lat: pair.lat, lon: pair.lon, taken: row.taken_at };
+      all.push(item);
+      if (row.taken_at) timed.push(item);
+    });
+    if (all.length < 2) return [];
+
+    /* 按拍摄时间排；没时间的排在最后（保持原有相对顺序） */
+    timed.sort(function (a, b) {
+      var ta = String(a.taken);
+      var tb = String(b.taken);
+      return ta < tb ? -1 : (ta > tb ? 1 : 0);
+    });
+
+    var out = [];
+    if (timed.length >= 2) {
+      out.push('    <Placemark>');
+      out.push('      <name>拍摄轨迹（带时间）</name>');
+      out.push('      <description>按拍摄时间连接的轨迹，共 ' + timed.length +
+        ' 个点。在 Google Earth 里拖时间轴可以看这一趟是怎么走的。</description>');
+      out.push('      <gx:Track>');
+      out.push('        <altitudeMode>clampToGround</altitudeMode>');
+      timed.forEach(function (it) {
+        out.push('        <when>' + xmlEscape(String(it.taken)) + '</when>');
+      });
+      timed.forEach(function (it) {
+        var alt = isFinite(Number(it.row.altitude)) ? Number(it.row.altitude) : 0;
+        out.push('        <gx:coord>' + it.lon.toFixed(6) + ',' + it.lat.toFixed(6) + ',' +
+          alt.toFixed(1) + '</gx:coord>');
+      });
+      out.push('      </gx:Track>');
+      out.push('    </Placemark>');
+    }
+
+    /* 普通线：所有点都进 */
+    out.push('    <Placemark>');
+    out.push('      <name>拍摄轨迹</name>');
+    out.push('      <LineString>');
+    out.push('        <tessellate>1</tessellate>');
+    out.push('        <coordinates>' + all.map(function (it) {
+      return it.lon.toFixed(6) + ',' + it.lat.toFixed(6) + ',0';
+    }).join(' ') + '</coordinates>');
+    out.push('      </LineString>');
+    out.push('    </Placemark>');
+    return out;
+  }
+
   function buildViewportKml(rows, options) {
     var opts = options || {};
     var groups = {};
@@ -1156,7 +1216,7 @@
     });
     var lines = [
       '<?xml version="1.0" encoding="UTF-8"?>',
-      '<kml xmlns="http://www.opengis.net/kml/2.2">',
+      '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">',
       '  <Document>',
       '    <name>' + xmlEscape(opts.name || 'PhotonMap 当前视野') + '</name>'
     ];
@@ -1190,6 +1250,9 @@
       });
       lines.push('    </Folder>');
     });
+    /* 拍摄轨迹：放在点位之后 */
+    var route = kmlRouteLines(rows);
+    for (var ri = 0; ri < route.length; ri++) lines.push(route[ri]);
     lines.push('  </Document>', '</kml>', '');
     return lines.join('\n');
   }

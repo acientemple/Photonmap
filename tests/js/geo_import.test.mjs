@@ -958,7 +958,9 @@ test('视野导出: KML 按日期分组、含视频类型、写 WGS-84 坐标并
     }
   ];
   const kml = Geo.buildViewportKml(rows);
-  assert.ok(kml.includes('<kml xmlns="http://www.opengis.net/kml/2.2">'));
+  /* 声明了 gx 命名空间：带时间的轨迹要用 gx:Track */
+  assert.ok(kml.includes('<kml xmlns="http://www.opengis.net/kml/2.2" ' +
+    'xmlns:gx="http://www.google.com/kml/ext/2.2">'));
   assert.ok(kml.includes('<name>2026-10-01</name>'));
   assert.ok(kml.includes('<name>2026-10-02</name>'));
   assert.ok(kml.includes('A &amp; B &lt;家&gt;'));

@@ -14,11 +14,20 @@ from ..thumbnail import ensure_thumbnails
 from .base import BaseExporter
 
 KML_NS = "http://www.opengis.net/kml/2.2"
+# gx 是 Google 的 KML 扩展命名空间：gx:Track 才能带时间维度。
+# Google Earth / 高德 / 百度都认；不认的软件会忽略这个 Placemark，
+# 所以同时保留一条普通 LineString 兜底。
+GX_NS = "http://www.google.com/kml/ext/2.2"
 ET.register_namespace("", KML_NS)
+ET.register_namespace("gx", GX_NS)
 
 
 def _tag(name: str) -> str:
     return f"{{{KML_NS}}}{name}"
+
+
+def _gx_tag(name: str) -> str:
+    return f"{{{GX_NS}}}{name}"
 
 
 def _coordinates(lat: float, lon: float, alt: float | None = None) -> str:
@@ -50,6 +59,71 @@ def _description(photo: PhotoRecord, assets_dir: Path) -> str:
     meta.append(f"坐标：{photo.lat:.6f}, {photo.lon:.6f} (WGS-84)")
     parts.append("<br/>".join(meta))
     return "<br/>".join(parts)
+
+
+def _ordered_by_time(photos: list[PhotoRecord]) -> list[PhotoRecord]:
+    """按拍摄时间排序。
+
+    没有拍摄时间的排在最后（按文件修改时间兜底，至少有个确定顺序）。
+    """
+    def key(photo: PhotoRecord):
+        if photo.taken_at is not None:
+            return (0, photo.taken_at.timestamp(), str(photo.path))
+        try:
+            return (1, photo.path.stat().st_mtime, str(photo.path))
+        except OSError:
+            return (1, 0.0, str(photo.path))
+
+    return sorted(photos, key=key)
+
+
+def _iso_time(photo: PhotoRecord) -> str | None:
+    """KML 的时间戳：ISO 8601，不带时区（EXIF 的本地时间本身就是裸时间）。"""
+    if photo.taken_at is None:
+        return None
+    return photo.taken_at.isoformat(timespec="seconds")
+
+
+def _build_route(doc: ET.Element, photos: list[PhotoRecord]) -> None:
+    """画拍摄轨迹。
+
+    两条线：
+    1. **gx:Track** —— 带时间维度，Google Earth 里能拖时间轴看这一趟怎么走的；
+    2. **普通 LineString** —— 兜底，不认 gx 扩展的软件（部分移动端地图）也能显示轨迹。
+
+    gx:Track 要求每个点都有时间戳，所以只收有拍摄时间的照片；
+    没有时间的那些仍然出现在上面的点位里，只是不进轨迹。
+    """
+    ordered = _ordered_by_time(photos)
+    if len(ordered) < 2:
+        return
+
+    timed = [p for p in ordered if p.taken_at is not None]
+    if len(timed) >= 2:
+        placemark = ET.SubElement(doc, _tag("Placemark"))
+        ET.SubElement(placemark, _tag("name")).text = "拍摄轨迹（带时间）"
+        ET.SubElement(placemark, _tag("description")).text = (
+            f"按拍摄时间连接的轨迹，共 {len(timed)} 个点。"
+            "在 Google Earth 里拖时间轴可以看这一趟是怎么走的。"
+        )
+        track = ET.SubElement(placemark, _gx_tag("Track"))
+        ET.SubElement(track, _tag("altitudeMode")).text = "clampToGround"
+        for photo in timed:
+            when = ET.SubElement(track, _tag("when"))
+            when.text = _iso_time(photo)
+        for photo in timed:
+            coord = ET.SubElement(track, _gx_tag("coord"))
+            alt = photo.altitude if photo.altitude is not None else 0.0
+            coord.text = f"{photo.lon:.6f},{photo.lat:.6f},{alt:.1f}"
+
+    # 普通线：不带时间，所有照片都进（没时间的也在里头，至少轨迹是连着的）
+    placemark = ET.SubElement(doc, _tag("Placemark"))
+    ET.SubElement(placemark, _tag("name")).text = "拍摄轨迹"
+    line = ET.SubElement(placemark, _tag("LineString"))
+    ET.SubElement(line, _tag("tessellate")).text = "1"
+    ET.SubElement(line, _tag("coordinates")).text = " ".join(
+        _coordinates(p.lat, p.lon) for p in ordered
+    )
 
 
 class KmlExporter(BaseExporter):
@@ -91,16 +165,7 @@ class KmlExporter(BaseExporter):
                 )
 
         if self.with_route and len(photos) > 1:
-            ordered = sorted(
-                photos, key=lambda p: (p.taken_at is None, p.taken_at or p.path.stat().st_mtime)
-            )
-            placemark = ET.SubElement(doc, _tag("Placemark"))
-            ET.SubElement(placemark, _tag("name")).text = "拍摄轨迹"
-            line = ET.SubElement(placemark, _tag("LineString"))
-            ET.SubElement(line, _tag("tessellate")).text = "1"
-            ET.SubElement(line, _tag("coordinates")).text = " ".join(
-                _coordinates(p.lat, p.lon) for p in ordered
-            )
+            _build_route(doc, photos)
         return doc
 
     def export(self, photos: list[PhotoRecord], output_dir: Path) -> Path:
