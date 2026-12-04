@@ -54,6 +54,10 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - **改 EXIF 按文件内容判断格式**：iPhone 的 `.heic` 其实是 MPO。
 - **前端四个引擎的 `adapter` 契约要一致**（清单见 `photonmap/templates/CLAUDE.md`）；
   `onZoomChange` / `onMove` 必须返回解绑函数，否则每次重建视图都会多挂一组监听。
+- **地图标记是懒建的**（`ClusterView`）：几千张照片不能一次全建成标记 —— Leaflet 是几千个
+  DOM 节点，高德/百度是重量级 Overlay。现在只建「簇的代表」与「散开圈的成员」，视口外的回收。
+  **模板里要标记一律用 `clusterView.getMarker(i)`，别直接摸 `clusterView.markers[i]`**
+  （后者可能是 null，标记已被回收）。
 - **外部地图 SDK 必须异步加载**：「高德官方」与「百度」是仅有的两个要联网拉 SDK 的引擎，
   绝不能写成同步 `<script src="https://...">` —— 它挡在所有本地脚本前，国内网络下整页白屏
   好几秒。用动态 `createElement` + 官方 `callback`（`initAMap` / `initBaidu`），

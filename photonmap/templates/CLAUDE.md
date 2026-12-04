@@ -19,6 +19,17 @@
   - 页面里有一个 `#pm-loading` 占位层，就绪后加 `.hidden` 淡出；失败或 15 秒超时把错误写进 `#warn`，不留白屏
   - 主逻辑整体包进 `window._pmOnAMapReady` / `window._pmOnBaiduReady`，SDK 就绪后才建图。**回调要在最外层定义**——异步脚本可能先于主脚本块返回
   - `postToParent()` 带消息缓冲：SDK 就绪前要发给壳页面的消息先入 `_pmMsgBuffer`，就绪时 `_pmFlushBuffer()` 回放。壳页面在 iframe `load` 后就发消息，异步化后订阅还没建好，不缓冲会丢
+- **标记是懒建的**（`ClusterView`，2026-12-04 起）：以前 `init()` 给每张照片都调一次
+  `adapter.createMarker`，几千张照片就是几千个标记（Leaflet 是 DOM 节点，高德/百度是重量级
+  Overlay），这是大数据量下最重的一笔开销。现在只有「簇的代表」和「散开圈的成员」才建标记，
+  视口外的还会被回收（`recycleMarker`），平移回来再重建。
+  - **模板里不要直接摸 `clusterView.markers[i]`** —— 标记可能被回收过，那儿拿到的是 null。
+    要用就调 `clusterView.getMarker(i)`，没有会现建。
+  - 视口判定走 `adapter.container.getBoundingClientRect()`，外面留一圈
+    `viewportMargin`（160px）缓冲，平移时不会立刻露白。
+  - `lazy: false` 可以退回「标记常驻」的旧行为（测试用）。
+  - 改这块前先看 `tests/js/lazy_markers.test.mjs`（单测）与
+    `tools/e2e_lazy_markers.mjs`（真实浏览器数 DOM 里的标记节点）。
 - 四个模板各自实现一份 `adapter`，把四套地图的 API 抹平。契约共 16 项：`container` / `getZoom` / `toPixel` / `fromPixel` / `createMarker` / `createVideoMarker` / `setMarkerPosition` / `setMarkerVisible` / `setMarkerDraggable` / `removeMarker` / `onZoomChange` / `onMove` / `createGeoPoint` / `createGeoLine` / `createGeoArea` / `removeGeo` / `fitBounds` / `setGeoVisible`：
   - Leaflet：`map.latLngToContainerPoint()` / `map.containerPointToLatLng()`，事件 `zoomend` / `move`
   - Google：**不要用 `MapProjection`**。它的方法名在版本间反复变动（`fromLatLngToDivPixel` / `fromLatLngToContainerPixel` / `fromLatLngToPoint` 轮流缺），当前版本原型上只有 `fromLatLngToPoint` / `fromPointToLatLng`，且无效 key 下还是 stub。改成自己按 Web Mercator 换算容器像素（`mercatorWorld()` / `mercatorLatLon()`），只依赖 `getCenter()` / `getZoom()` / `getDiv()`；实测与 Google 渲染出的标记位置误差 < 1px。事件 `idle`（缩放过程中投影还没更新，只能等 `idle`） / `bounds_changed`

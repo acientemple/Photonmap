@@ -691,7 +691,9 @@ function onPhotoDragged(photoIndex, point) {
 
 function cancelDrag() {
   if (dragPending) {
-    const handle = clusterView.markers[dragPending.index];
+    /* 用 getMarker 而不是直接摸 markers[]：懒加载下标记可能被回收过，
+       直接拿会拿到 null，标记就回不到原位了。 */
+    const handle = clusterView.getMarker(dragPending.index);
     if (handle && adapter.setMarkerPosition) {
       adapter.setMarkerPosition(handle, dragPending.from[0], dragPending.from[1]);
     }

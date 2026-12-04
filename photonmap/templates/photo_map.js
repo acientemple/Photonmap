@@ -163,11 +163,78 @@
     this.onDrag = options.onDrag || null;
     /* 右键标记：回调收到 (照片下标, clientX, clientY)，由模板弹菜单 */
     this.onMarkerContext = options.onMarkerContext || null;
+    /* 标记按需创建：几千张照片一次全建标记是最重的一笔开销 ——
+       Leaflet 是几千个 DOM 节点，高德/百度每个都是重量级 Overlay。
+       实际要显示的只有「簇的代表」和「散开圈的成员」，比照片数少得多；
+       视口外的更不用画。这里只保留眼下用得上的，其余回收。 */
+    this.lazy = options.lazy !== false;
+    /* 视口外多留一圈缓冲：平移时不会立刻露出空白 */
+    this.viewportMargin = options.viewportMargin || 160;
     this.markers = [];
     this.clusters = [];
     this.badges = [];
     this.init();
   }
+
+  /* 视口范围（容器像素坐标）。取不到就返回 null，表示「范围未知，全画」。 */
+  ClusterView.prototype.viewport = function () {
+    if (!this.adapter.container || !this.adapter.container.getBoundingClientRect) return null;
+    var rect = this.adapter.container.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) return null;
+    var m = this.viewportMargin;
+    return {
+      left: -m,
+      top: -m,
+      right: rect.width + m,
+      bottom: rect.height + m
+    };
+  };
+
+  /* 这个像素点在不在要画的范围内。范围未知时一律算在范围内。 */
+  ClusterView.prototype.inViewport = function (pt) {
+    var vp = this.viewport();
+    if (!vp || !pt) return true;
+    return pt.x >= vp.left && pt.x <= vp.right &&
+      pt.y >= vp.top && pt.y <= vp.bottom;
+  };
+
+  /* 取第 i 张照片的标记，没有就建一个。
+     模板里「把某个标记挪回去」这类操作用它 —— 标记可能被回收过。 */
+  ClusterView.prototype.getMarker = function (i) {
+    if (i === null || i === undefined) return null;
+    if (i < 0 || i >= this.photos.length) return null;
+    if (this.markers[i]) return this.markers[i];
+    return this.createMarkerAt(i);
+  };
+
+  /* 为第 i 张照片建标记。坐标无效时返回 null。 */
+  ClusterView.prototype.createMarkerAt = function (i) {
+    var self = this;
+    var p = this.photos[i];
+    if (!p || !validLatLng(p.lat, p.lon)) {
+      this.markers[i] = null;
+      return null;
+    }
+    var handle = this.adapter.createMarker(
+      p.lat, p.lon, p, function () { self.select(i); }, 0,
+      this.onMarkerContext
+        ? (function (index) {
+            return function (cx, cy) { self.onMarkerContext(index, cx, cy); };
+          })(i)
+        : null
+    );
+    this.markers[i] = handle;
+    return handle;
+  };
+
+  /* 回收标记：从地图上摘掉，位置留着等下次重建。
+     句柄回收后已失效，所以置 null —— 下次用到时重新建。 */
+  ClusterView.prototype.recycleMarker = function (i) {
+    var handle = this.markers[i];
+    if (!handle) return;
+    if (this.adapter.removeMarker) this.adapter.removeMarker(handle);
+    this.markers[i] = null;
+  };
 
   ClusterView.prototype.init = function () {
     var self = this;
@@ -176,27 +243,19 @@
     this.layer.className = 'pm-cluster-layer';
     document.body.appendChild(this.layer);
 
+    /* 标记池：下标与 photos 一一对应。
+       懒加载模式下先全置 null，用到哪个建哪个；
+       非懒加载模式（lazy: false）保持旧行为，一次全建。 */
     this.markers = [];
-    this.photos.forEach(function (p, i) {
-      /* 坐标缺失的照片画不出标记，用 null 占位保持下标对应，
-         否则创建标记时抛错会把整个页面的脚本都中断掉。 */
-      if (!validLatLng(p.lat, p.lon)) {
-        self.markers.push(null);
-        return;
-      }
-      var handle = self.adapter.createMarker(
-        p.lat, p.lon, p, function () { self.select(i); }, 0,
-        self.onMarkerContext
-          ? (function (index) {
-              return function (cx, cy) { self.onMarkerContext(index, cx, cy); };
-            })(i)
-          : null
-      );
-      self.markers.push(handle);
-    });
+    for (var i = 0; i < this.photos.length; i++) this.markers.push(null);
+    if (!this.lazy) {
+      for (var j = 0; j < this.photos.length; j++) this.createMarkerAt(j);
+    }
 
     /* 地图事件的解绑函数由 adapter 返回，destroy() 时用来摘掉监听 */
     this.unbindZoom = this.adapter.onZoomChange(function () { self.update(); }) || null;
+    /* 平移时只更新角标位置：标记本身不用动（它们跟着地图走），
+       视口外的标记要等下一次 update() 才回收 —— 平移中频繁重建标记反而卡。 */
     this.unbindMove = this.adapter.onMove(function () { self.syncBadges(); }) || null;
     this.onResize = function () {
       setTimeout(function () { self.update(); }, 150);
@@ -240,6 +299,7 @@
     });
 
     var clusters = [];
+
     clusterByPixel(positions, this.gap).forEach(function (idxs) {
       var cx = 0, cy = 0, count = 0;
       idxs.forEach(function (i) {
@@ -283,15 +343,21 @@
             cx + radius * Math.cos(angle),
             cy + radius * Math.sin(angle)
           );
-          if (!point) {
-            self.adapter.setMarkerVisible(self.markers[i], false);
+          if (!point) return;
+          /* 散开的成员位置是算出来的，不在 positions 里，
+             得单独跟视口比一次。 */
+          if (self.lazy && !self.inViewport({ x: cx + radius * Math.cos(angle),
+                                              y: cy + radius * Math.sin(angle) })) {
+            self.recycleMarker(i);
             return;
           }
-          self.adapter.setMarkerPosition(self.markers[i], point.lat, point.lon);
-          self.adapter.setMarkerVisible(self.markers[i], true);
+          var handle = self.getMarker(i);
+          if (!handle) return;
+          self.adapter.setMarkerPosition(handle, point.lat, point.lon);
+          self.adapter.setMarkerVisible(handle, true);
           if (self.adapter.setMarkerDraggable) {
             self.adapter.setMarkerDraggable(
-              self.markers[i],
+              handle,
               !!self.onDrag,
               self.onDrag ? (function (index) {
                 return function (drop) { self.onDrag(index, drop); };
@@ -301,24 +367,36 @@
         });
       } else {
         idxs.forEach(function (i) {
-          if (i === rep) {
-            self.adapter.setMarkerPosition(self.markers[i], centerLat, centerLon);
-            self.adapter.setMarkerVisible(self.markers[i], true);
-          } else {
-            self.adapter.setMarkerVisible(self.markers[i], false);
+          if (i !== rep) {
+            /* 簇里的其他成员不单独画。标记已存在就藏起来，
+               顺带把懒加载下没必要留的标记回收掉。 */
+            if (self.markers[i]) {
+              self.adapter.setMarkerVisible(self.markers[i], false);
+              if (self.lazy) self.recycleMarker(i);
+            }
+            return;
+          }
+          /* 代表标记：簇中心在视口外就不画 */
+          if (self.lazy && !self.inViewport({ x: cx, y: cy })) {
+            self.recycleMarker(i);
+            return;
+          }
+          var handle = self.getMarker(i);
+          if (!handle) return;
+          self.adapter.setMarkerPosition(handle, centerLat, centerLon);
+          self.adapter.setMarkerVisible(handle, true);
+
+          /* 只有「一张照片独占一个标记」时才能拖：
+             聚类代表标记代表好几张，拖它该移到哪张说不清。 */
+          if (self.adapter.setMarkerDraggable) {
+            var single = idxs.length === 1 && !!self.onDrag;
+            self.adapter.setMarkerDraggable(
+              handle,
+              single,
+              single ? function (point) { self.onDrag(rep, point); } : null
+            );
           }
         });
-
-        /* 只有「一张照片独占一个标记」时才能拖：
-           聚类代表标记代表好几张，拖它该移到哪张说不清。 */
-        if (self.adapter.setMarkerDraggable) {
-          var single = idxs.length === 1 && !!self.onDrag;
-          self.adapter.setMarkerDraggable(
-            self.markers[rep],
-            single,
-            single ? function (point) { self.onDrag(rep, point); } : null
-          );
-        }
       }
 
       clusters.push({
@@ -332,6 +410,7 @@
     });
 
     this.clusters = clusters;
+
     this.syncBadges();
   };
 
@@ -346,6 +425,8 @@
       if (c.size < 2 || c.spidered) return;
       var pt = self.adapter.toPixel(c.centerLat, c.centerLon);
       if (!pt) return;
+      /* 视口外的簇不显示角标 */
+      if (self.lazy && !self.inViewport(pt)) return;
 
       var badge = self.badges[used];
       if (!badge) {
