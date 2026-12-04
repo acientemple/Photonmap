@@ -1,0 +1,3311 @@
+/* 壳页面的脚本：从 shell.html 里搬出来的（2026-12-04）。
+ *
+ * 以前这三千多行内联在 HTML 里，改代码要在模板里翻、也没法单测。
+ * 现在独立成文件，服务端把配置放在 <script type="application/json"> 里，
+ * 这里读回来。
+ *
+ * 配置不放在 data-* 属性上：HTML 属性会把 JSON 里的引号转义成 &quot;，
+ * 值会被截断，JSON.parse 直接报错。
+ */
+(function () {
+  'use strict';
+
+  const CONFIG = JSON.parse(document.getElementById('pm-config').textContent);
+  const ENGINES = CONFIG.engines || [];
+  const TILES = CONFIG.tiles || [];
+  const AMAP_TILES = CONFIG.amapTiles || [];
+  const POLL_MS = Number(CONFIG.pollMs || 2000);
+  const SESSION = CONFIG.session || '';
+  const AI_AVAILABLE = !!CONFIG.aiAvailable;
+  const SERVER_KEYS = CONFIG.keys || {};
+
+/* AI 识别要不要用（没装 anthropic 或没凭据时是 false） */
+/* 服务端启动时配置的密钥（页面只在本机访问，暴露在这里是可以的） */
+
+let PHOTOS = [];
+let PENDING = [];
+let GROUPS = [];
+/* 定位后是否直接改写照片 EXIF（设置里的开关，存 localStorage） */
+let writeExif = false;
+try { writeExif = localStorage.getItem('photonmap.writeExif') === '1'; } catch (e) {}
+/* 服务端返回的坐标基准：照片与候选位置都在这个基准上 */
+let PHOTO_SYSTEM = 'wgs84';
+let version = -1;
+/* 默认打开高德（混合底图）；高德不可用时退回第一个可用引擎 */
+const PREFERRED_ENGINE = 'amap';
+let currentEngine = (function () {
+  const usable = ENGINES.filter(function (e) { return e.available; });
+  const preferred = usable.filter(function (e) { return e.id === PREFERRED_ENGINE; })[0];
+  return (preferred || usable[0] || ENGINES[0] || { id: 'leaflet' }).id;
+})();
+let locateTarget = null;
+let locateMap = null;
+let locateInitial = null;
+let locateToken = '';
+let locatePoll = null;
+/* 浮层的用途：single 改单张照片；same / shift 改一整簇 */
+let locateMode = 'single';
+let locateGroup = null;
+/* 多选移动：要写入的照片 key 与各自的一次性令牌 */
+let locateMembers = [];
+let locateTokens = {};
+let locateIsLocated = false;
+/* AI 识别用哪张照片：单张时是它自己，整簇时是簇里的代表图 */
+let locateAiKey = '';
+
+/* ---------------------------------------------------------------- 密钥 */
+
+/* 用户在页面上临时填的密钥，存在浏览器本地。
+   凭据名就是引擎声明的 option 名（ak / amap_js_key / amap_js_code）。
+   百度历史上是存在 photonmap.key.baidu 下的，option 名却叫 ak ——
+   别名表保证改名不会让用户存的 AK 失效。 */
+const CREDENTIAL_ALIASES = { ak: 'baidu' };
+function credentialName(name) {
+  return CREDENTIAL_ALIASES[name] || name;
+}
+function storedKey(name) {
+  try {
+    const key = String(credentialName(name)).replace(/_/g, '-');
+    return localStorage.getItem('photonmap.key.' + key) || '';
+  }
+  catch (e) { return ''; }
+}
+function storeKey(name, value) {
+  try {
+    const key = String(credentialName(name)).replace(/_/g, '-');
+    localStorage.setItem('photonmap.key.' + key, value || '');
+  } catch (e) {}
+}
+function credential(name) {
+  return storedKey(name) || (SERVER_KEYS[credentialName(name)] || '');
+}
+
+/* ---------------------------------------------------------------- 引擎 Tab */
+
+const tabs = document.getElementById('tabs');
+const frame = document.getElementById('mapframe');
+
+function engineSrc(id) {
+  const params = new URLSearchParams();
+  /* 密钥按引擎声明的凭据名逐个带上（百度是 ak，高德官方是 key + 安全密钥） */
+  const spec = ENGINES.find(function (e) { return e.id === id; });
+  const names = (spec && spec.option) ? [].concat(spec.option) : [];
+  names.forEach(function (name) {
+    const value = credential(name);
+    if (value) params.set(name, value);
+  });
+  const query = params.toString();
+  return '/map/' + id + (query ? '?' + query : '');
+}
+
+function buildTabs() {
+  tabs.innerHTML = '';
+  ENGINES.forEach(function (engine) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = engine.label;
+    button.dataset.engine = engine.id;
+    button.addEventListener('click', function () { switchEngine(engine.id); });
+    tabs.appendChild(button);
+  });
+  const gear = document.createElement('button');
+  gear.type = 'button';
+  gear.className = 'gear';
+  gear.textContent = '⚙';
+  gear.title = '设置';
+  gear.addEventListener('click', toggleSettings);
+  tabs.appendChild(gear);
+  refreshTabs();
+}
+
+function refreshTabs() {
+  Array.prototype.forEach.call(tabs.querySelectorAll('button[data-engine]'), function (button) {
+    const engine = ENGINES.find(function (e) { return e.id === button.dataset.engine; });
+    /* 引擎声明了必需的凭据，就看那些凭据有没有填 */
+    const required = (engine && engine.required) ? engine.required : [];
+    const hasKey = engine.available || required.every(function (name) { return credential(name); });
+    button.disabled = !hasKey;
+    button.title = hasKey ? '' : (engine.label + '：缺少密钥，点右上角「设置」填写');
+    button.classList.toggle('active', button.dataset.engine === currentEngine);
+  });
+}
+
+function switchEngine(id) {
+  currentEngine = id;
+  frame.src = engineSrc(id);
+  refreshTabs();
+}
+
+/* ---------------------------------------------------------------- 密钥设置 */
+
+const settingsPanel = document.getElementById('settings');
+const settingsHint = document.getElementById('settings-hint');
+
+function toggleSettings() {
+  settingsPanel.hidden = !settingsPanel.hidden;
+  if (!settingsPanel.hidden) {
+    document.getElementById('key-baidu').value = credential('ak');
+    document.getElementById('key-amap-js').value = credential('amap_js_key');
+    document.getElementById('key-amap-js-code').value = credential('amap_js_code');
+    /* 设置面板排在待确认照片前面：打开时滚到它，别让用户看到的是那堆照片 */
+    settingsPanel.scrollIntoView({ block: 'start' });
+  }
+}
+
+/* 设置面板里「照片文件夹」那块自己也能折起来：
+   平时用不着切文件夹，把它收起来设置面板短一大截。 */
+const folderBlock = document.getElementById('folder-block');
+if (folderBlock) {
+  const FOLDER_BLOCK_KEY = 'photonmap:folder-block-open';
+  try {
+    folderBlock.open = localStorage.getItem(FOLDER_BLOCK_KEY) === '1';
+  } catch (e) {}
+  folderBlock.addEventListener('toggle', function () {
+    try { localStorage.setItem(FOLDER_BLOCK_KEY, folderBlock.open ? '1' : '0'); } catch (e) {}
+  });
+}
+
+/* 「定位后直接写入 EXIF」开关：仅影响本机浏览器，存 localStorage */
+const writeExifBox = document.getElementById('write-exif');
+if (writeExifBox) {
+  writeExifBox.checked = writeExif;
+  writeExifBox.addEventListener('change', function () {
+    writeExif = writeExifBox.checked;
+    try { localStorage.setItem('photonmap.writeExif', writeExif ? '1' : '0'); } catch (e) {}
+  });
+}
+
+document.getElementById('settings-save').addEventListener('click', function () {
+  storeKey('ak', document.getElementById('key-baidu').value.trim());
+  storeKey('amap_js_key', document.getElementById('key-amap-js').value.trim());
+  storeKey('amap_js_code', document.getElementById('key-amap-js-code').value.trim());
+  refreshTabs();
+  /* 当前引擎的凭据齐了就重新加载地图页 */
+  const spec = ENGINES.find(function (e) { return e.id === currentEngine; });
+  const required = (spec && spec.required) ? spec.required : [];
+  if (spec.available || required.every(function (name) { return credential(name); })) {
+    frame.src = engineSrc(currentEngine);
+  }
+  settingsHint.textContent = '已保存到本机浏览器。';
+  setTimeout(function () { settingsHint.textContent = ''; }, 3000);
+});
+
+/* ---------------------------------------------------------------- 地址搜索 */
+
+const geoInput = document.getElementById('geo-search');
+const geoResults = document.getElementById('geo-results');
+
+/* 让当前引擎的地图跳到某个点。
+   坐标一律 WGS-84（服务端只认这个基准），由引擎页按自己的底图基准换算。 */
+/* 问 iframe 里的地图「你现在看的是哪儿」，定位浮层默认落在视野中心 */
+let viewRequestResolve = null;
+
+function askMapView(timeoutMs) {
+  return new Promise(function (resolve) {
+    if (!frame.contentWindow) { resolve(null); return; }
+    viewRequestResolve = resolve;
+    frame.contentWindow.postMessage({ type: 'photonmap:get-view' }, window.location.origin);
+    setTimeout(function () {
+      if (viewRequestResolve === resolve) {
+        viewRequestResolve = null;
+        resolve(null);
+      }
+    }, timeoutMs || 800);
+  });
+}
+
+/* 记住上一次确认/拖动用的位置：浮层默认落在那里，而不是南极（PHOTOS[0] 可能是坏坐标） */
+function lastLocatePoint() {
+  try {
+    const raw = localStorage.getItem('photonmap.lastLocate');
+    if (!raw) return null;
+    const point = JSON.parse(raw);
+    if (point && isFinite(point.lat) && isFinite(point.lon)) return point;
+  } catch (e) {}
+  return null;
+}
+
+function rememberLocatePoint(lat, lon) {
+  if (!isFinite(lat) || !isFinite(lon)) return;
+  try {
+    localStorage.setItem('photonmap.lastLocate', JSON.stringify({ lat: lat, lon: lon }));
+  } catch (e) {}
+}
+
+function gotoPoint(lat, lon, zoom) {
+  if (!frame.contentWindow) return;
+  frame.contentWindow.postMessage(
+    { type: 'photonmap:goto', lat: lat, lon: lon, zoom: zoom || 16 }, '*'
+  );
+}
+
+/* 导入地理文件后的地点列表：文件夹 → 文件 → 地点名。
+   文字一律 textContent，文件来自本地磁盘，当不可信数据处理。 */
+const placesHead = document.getElementById('places-head');
+const placesCount = document.getElementById('places-count');
+const placesList = document.getElementById('places-list');
+let GEO_PLACES = [];
+let GEO_FOLDERS = [];
+
+/* 地理文件注册表：服务重启后据此恢复地图；增删移动都只改配置，不碰原文件。 */
+async function loadGeoFiles() {
+  try {
+    const res = await fetch('/api/geofiles', { cache: 'no-store' });
+    const data = await res.json();
+    GEO_FOLDERS = data.folders || [];
+    postToFrame({ type: 'photonmap:load-geofiles', entries: data.entries || [] });
+    /* 刷新后回收站里还有东西（比如刚才删完就关了页面）：给个撤销入口。
+       已经在显示的提示条不覆盖 —— 用户刚点的那个优先。 */
+    const trash = data.trash || [];
+    if (trash.length && undoBar.hidden) {
+      showUndoBar(trash[trash.length - 1], true);
+    }
+  } catch (err) {
+    /* 服务暂时不可用：下一轮轮询会再试 */
+  }
+}
+
+async function geoAction(action, extra) {
+  const body = Object.assign({ action: action, session: SESSION }, extra || {});
+  const res = await fetch('/api/geofiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  await loadGeoFiles();
+  return data;
+}
+
+/* ---------------------------------------------------------------- 撤销
+   删除只是把条目与副本移进服务端回收站（磁盘原文件一律不动），所以
+   点错了能原样捞回来。提示条 30 秒后自动收起，但东西还在回收站里 ——
+   刷新页面还能再撤。 */
+const UNDO_BAR_MS = 30000;
+const undoBar = document.getElementById('geo-undo');
+const undoText = document.getElementById('geo-undo-text');
+const undoBtn = document.getElementById('geo-undo-btn');
+const undoDismiss = document.getElementById('geo-undo-dismiss');
+let undoToken = '';
+let undoTimer = null;
+
+function showUndoBar(batch, stale) {
+  if (!batch || !batch.token) return;
+  undoToken = batch.token;
+  const label = batch.label || '所选内容';
+  const count = batch.count || 1;
+  /* 文字走 textContent：路径来自本地磁盘，当不可信数据处理 */
+  undoText.textContent = '已删除「' + label + '」'
+    + (count > 1 ? ' 等 ' + count + ' 项' : '') + '，';
+  const strong = document.createElement('b');
+  strong.textContent = '可撤销';
+  undoText.appendChild(strong);
+  undoText.appendChild(document.createTextNode(stale ? '' : '（30 秒内）'));
+  undoBar.hidden = false;
+  undoBtn.disabled = false;
+  undoBtn.textContent = '撤销';
+  if (undoTimer) clearTimeout(undoTimer);
+  /* 页面刷新后捞回来的旧删除：不再限时，倒计时只对刚删的那次有意义 */
+  if (!stale) {
+    undoTimer = setTimeout(hideUndoBar, UNDO_BAR_MS);
+  } else {
+    undoTimer = null;
+  }
+}
+
+function hideUndoBar() {
+  undoBar.hidden = true;
+  undoToken = '';
+  if (undoTimer) { clearTimeout(undoTimer); undoTimer = null; }
+}
+
+undoBtn.addEventListener('click', async function () {
+  if (!undoToken) return;
+  const token = undoToken;
+  undoBtn.disabled = true;
+  undoBtn.textContent = '撤销中…';
+  try {
+    const data = await geoAction('undo', { token: token });
+    hideUndoBar();
+    PhotoMap.toast(data.restored
+      ? '已撤销，' + data.restored + ' 项回来了'
+      : '没找到可撤销的内容');
+  } catch (err) {
+    undoBtn.disabled = false;
+    undoBtn.textContent = '撤销';
+    alert('撤销失败：' + err.message);
+  }
+});
+
+undoDismiss.addEventListener('click', hideUndoBar);
+
+/* 按文件聚合：一个文件可能有多个地点，操作按钮只挂一次 */
+function groupPlaces(list) {
+  const byFile = new Map();
+  list.forEach(function (place) {
+    const key = place.path || place.rel || place.file || '未命名';
+    let group = byFile.get(key);
+    if (!group) {
+      /* 文件名取导入时的原名（rel 末段），不是服务端副本的哈希名 */
+      const relName = String(place.rel || '').split('/').pop();
+      group = {
+        file: relName || place.file || '未命名',
+        rel: String(place.rel || ''),
+        /* 目录树用的显示路径：分组在最外层，导入时的层级与文件名原样保留 */
+        display: String(place.display || place.rel || ''),
+        path: place.path || '',
+        folder: place.folder || '',
+        source: place.source || '',
+        places: []
+      };
+      byFile.set(key, group);
+    }
+    group.places.push(place);
+  });
+  return Array.from(byFile.values());
+}
+
+/* 收起状态记在本地：目录树每次重绘（地图回报地点、增删文件），
+   用户手动收起的文件夹不该每次又弹开。 */
+const COLLAPSE_KEY = 'photonmap:collapsed-folders';
+let COLLAPSED_FOLDERS = loadCollapsedFolders();
+
+function loadCollapsedFolders() {
+  try {
+    const raw = localStorage.getItem(COLLAPSE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function isCollapsed(path) {
+  return COLLAPSED_FOLDERS.indexOf(path) >= 0;
+}
+
+function setCollapsed(path, collapsed) {
+  const index = COLLAPSED_FOLDERS.indexOf(path);
+  if (collapsed && index < 0) COLLAPSED_FOLDERS.push(path);
+  if (!collapsed && index >= 0) COLLAPSED_FOLDERS.splice(index, 1);
+  try {
+    localStorage.setItem(COLLAPSE_KEY, JSON.stringify(COLLAPSED_FOLDERS));
+  } catch (err) {
+    /* 隐私模式下写不了，忽略即可：收起状态只是便利功能 */
+  }
+}
+
+/* 目录树里的文件夹节点：可以收起/展开，也可以整个删掉 */
+function renderFolderNode(node, container, depth) {
+  Array.from(node.dirs.keys()).forEach(function (key) {
+    const dir = node.dirs.get(key);
+    const body = document.createElement('div');
+    body.className = 'place-folder-body';
+    body.hidden = isCollapsed(dir.path);
+    renderFolderNode(dir, body, depth + 1);
+    container.appendChild(renderFolderRow(dir, depth, body));
+    container.appendChild(body);
+  });
+  node.files.forEach(function (group) {
+    renderFileRow(group, container, depth + 1);
+  });
+}
+
+function renderFolderRow(dir, depth, body) {
+  const row = document.createElement('div');
+  row.className = 'place-folder-row';
+  row.style.paddingLeft = (depth * 12 + 4) + 'px';
+
+  /* 展开/收起：按钮上直接带文件夹名 ——
+     一个控件两件事，名字不用再单独占一行。 */
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'place-toggle';
+  const caret = document.createElement('span');
+  caret.className = 'place-toggle-caret';
+  const label = document.createElement('span');
+  label.className = 'place-toggle-name';
+  label.textContent = dir.name;
+  label.title = dir.path;
+  toggle.appendChild(caret);
+  toggle.appendChild(label);
+  toggle.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    body.hidden = !body.hidden;
+    setCollapsed(dir.path, body.hidden);
+    paintToggle();
+  });
+  function paintToggle() {
+    const collapsed = body.hidden;
+    caret.textContent = collapsed ? '▶' : '▼';
+    toggle.title = (collapsed ? '展开' : '收起') + '文件夹「' + dir.name + '」';
+    toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+  paintToggle();
+  row.appendChild(toggle);
+
+  row.appendChild(renderRemoveFolderButton(dir));
+  return row;
+}
+
+/* 删整个文件夹：导入副本连副本一起移走，磁盘上的原文件一概不动。
+   删完弹一条撤销提示 —— 顺手点错还能捞回来。 */
+function renderRemoveFolderButton(dir) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'place-act place-folder-act';
+  button.textContent = '删除';
+  button.title = '删除这个文件夹及其中的文件（删了还能撤销）';
+  button.addEventListener('click', async function (ev) {
+    ev.stopPropagation();
+    const total = countFiles(dir);
+    const tip = '删除文件夹「' + dir.name + '」'
+      + (total ? '及其中的 ' + total + ' 个文件' : '')
+      + '？\n导入的副本会被移走，磁盘上的原文件不受影响。\n（删完还能撤销）';
+    if (!confirm(tip)) return;
+    try {
+      const data = await geoAction('remove-folder', { folder: dir.path });
+      const batch = (data.trash || [])[data.trash.length - 1];
+      showUndoBar(batch);
+    } catch (err) {
+      alert('删除失败：' + err.message);
+    }
+  });
+  return button;
+}
+
+/* 文件夹里一共几个文件（含子目录），确认框里要说清楚 */
+function countFiles(node) {
+  let total = node.files.length;
+  node.dirs.forEach(function (dir) {
+    total += countFiles(dir);
+  });
+  return total;
+}
+
+/* 文件行：文件名 + 归类下拉 + 移除按钮；下面缩进列出该文件的地点 */
+function renderFileRow(group, container, depth) {
+  const row = document.createElement('div');
+  row.className = 'place-file-row';
+  row.style.paddingLeft = (depth * 12 + 4) + 'px';
+  const name = document.createElement('span');
+  name.className = 'place-file';
+  name.textContent = group.file;
+  name.title = group.path || group.rel || group.file;
+  row.appendChild(name);
+  if (group.path) {
+    row.appendChild(renderMoveSelect(group));
+    row.appendChild(renderRemoveButton(group));
+  }
+  container.appendChild(row);
+
+  group.places.forEach(function (place) {
+    const hit = document.createElement('div');
+    hit.className = 'place-hit';
+    hit.style.paddingLeft = (depth * 12 + 20) + 'px';
+    const label = document.createElement('span');
+    /* 显示的是文件名（云和梯田.kml → 云和梯田），不是文件内部记的旧地名。
+       那个地名是导出时写进去的，用户改了文件名就跟着显示新的。 */
+    label.textContent = place.name || place.place || group.file || '(未命名)';
+    /* 旧地名留作线索：文件内部记录的地名与显示名不一致时才提一句 */
+    const origin = place.place && place.place !== label.textContent ? place.place : '';
+    label.title = (origin ? '原记录地名：' + origin + '　' : '') +
+                  '跳到此处（缩放 ' + (place.zoom ? place.zoom : '默认') + '）';
+    label.addEventListener('click', function () {
+      gotoPoint(Number(place.lat), Number(place.lon), place.zoom);
+    });
+    hit.appendChild(label);
+    container.appendChild(hit);
+  });
+}
+
+/* 归类下拉：现有分组随时可改，也能就地新建一个 */
+function renderMoveSelect(group) {
+  const select = document.createElement('select');
+  select.className = 'place-move';
+  select.title = '归到哪个分组（只改归类，不动文件）';
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = '未分组';
+  select.appendChild(blank);
+  GEO_FOLDERS.forEach(function (name) {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = name;
+    select.appendChild(option);
+  });
+  /* 当前分组未必在列表里：别处刚导入的文件夹这时才出现。
+     少了这一项，浏览器会把选中值清空，看着像变成了「未分组」。 */
+  if (group.folder && GEO_FOLDERS.indexOf(group.folder) < 0) {
+    const option = document.createElement('option');
+    option.value = group.folder;
+    option.textContent = group.folder;
+    select.appendChild(option);
+  }
+  const fresh = document.createElement('option');
+  fresh.value = '__new__';
+  fresh.textContent = '＋ 新分组…';
+  select.appendChild(fresh);
+  select.value = group.folder || '';
+  select.addEventListener('change', async function () {
+    let target = select.value;
+    if (target === '__new__') {
+      const typed = prompt('新分组叫什么名字？', group.folder || '');
+      if (typed === null) { select.value = group.folder || ''; return; }
+      target = typed.trim();
+      if (!target) { select.value = group.folder || ''; return; }
+    }
+    try {
+      await geoAction('move', { path: group.path, folder: target });
+    } catch (err) {
+      alert('移动失败：' + err.message);
+      select.value = group.folder || '';
+    }
+  });
+  return select;
+}
+
+function renderRemoveButton(group) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'place-act';
+  button.textContent = '移除';
+  button.title = '从地图移除（移除后还能撤销）';
+  button.addEventListener('click', async function () {
+    const isCopy = group.source === 'import';
+    const tip = isCopy
+      ? '从地图移除「' + group.file + '」？\n导入的副本会被移走，磁盘上的原文件不受影响。\n（移除后还能撤销）'
+      : '从地图移除「' + group.file + '」？磁盘文件不会删除。';
+    if (!confirm(tip)) return;
+    try {
+      const data = await geoAction('remove', { path: group.path });
+      const batch = (data.trash || [])[data.trash.length - 1];
+      showUndoBar(batch);
+    } catch (err) {
+      alert('移除失败：' + err.message);
+    }
+  });
+  return button;
+}
+
+function renderPlaces(places) {
+  GEO_PLACES = Array.isArray(places) ? places.slice() : [];
+  placesList.textContent = '';
+  const list = GEO_PLACES.filter(function (p) {
+    return p && isFinite(Number(p.lat)) && isFinite(Number(p.lon));
+  });
+  placesHead.hidden = !list.length;
+  placesCount.textContent = String(list.length);
+  if (!list.length) return;
+
+  /* 有目录结构的按「文件夹 → 子文件夹 → 文件 → 地点」展开；
+     平铺导入的（多选文件）直接列文件，不加文件夹层级。
+     树的层级按显示路径来：分组在最外层，导入时的目录名与文件名原样保留。 */
+  const root = { name: '', path: '', dirs: new Map(), files: [] };
+  const loose = [];
+  groupPlaces(list).forEach(function (group) {
+    const segments = String(group.display || '').split('/').filter(Boolean);
+    if (segments.length > 1) {
+      let node = root;
+      for (let i = 0; i < segments.length - 1; i++) {
+        const segment = segments[i];
+        if (!node.dirs.has(segment)) {
+          const childPath = node.path ? node.path + '/' + segment : segment;
+          node.dirs.set(segment, {
+            name: segment, path: childPath, dirs: new Map(), files: []
+          });
+        }
+        node = node.dirs.get(segment);
+      }
+      node.files.push(group);
+      return;
+    }
+    loose.push(group);
+  });
+  renderFolderNode(root, placesList, 0);
+  loose.forEach(function (group) { renderFileRow(group, placesList, 0); });
+}
+
+/* ---------------- 导入 ---------------- */
+
+const GEO_SUFFIX = /\.(kml|kmz|gpx|geojson|json)$/i;
+
+function readFileBase64(file) {
+  return new Promise(function (resolve, reject) {
+    const reader = new FileReader();
+    reader.onload = function () {
+      const text = String(reader.result || '');
+      const comma = text.indexOf(',');
+      resolve(comma >= 0 ? text.slice(comma + 1) : '');
+    };
+    reader.onerror = function () { reject(reader.error || new Error('读取文件失败')); };
+    reader.readAsDataURL(file);
+  });
+}
+
+/* 导入的文件送到服务端存成副本并登记。浏览器出于隐私不给出绝对路径，
+   不落库就谈不上重启后还在，也删不掉。 */
+async function importGeoFiles(items) {
+  if (!items.length) return null;
+  const payload = [];
+  for (const item of items) {
+    payload.push({
+      name: item.name,
+      rel: item.rel,
+      folder: item.folder || '',
+      data: await readFileBase64(item.file)
+    });
+  }
+  const res = await fetch('/api/geofiles/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session: SESSION, files: payload })
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  await loadGeoFiles();
+  return data;
+}
+
+function reportImport(data) {
+  if (!data) return;
+  const skipped = (data.skipped || []).length;
+  let text = '已导入 ' + (data.added || 0) + ' 个地理文件（存在服务端，重启后仍在）';
+  if (skipped) text += '，跳过 ' + skipped + ' 个不支持的文件';
+  alert(text);
+}
+
+/* 地图左上角「导入」按钮选好的文件，由地图页递过来（文件本体随消息一起过来，
+   相对路径单独带上 —— postMessage 的结构化克隆不保留 webkitRelativePath）。
+   入库与登记仍由这一侧做：注册表在服务端，地图那边只负责画。 */
+async function importPickedFiles(picked) {
+  const list = Array.isArray(picked) ? picked : [];
+  const usable = list.filter(function (item) {
+    if (!item || !item.file) return false;
+    return GEO_SUFFIX.test(item.name || item.file.name || '');
+  });
+  if (!usable.length) {
+    if (list.length) alert('选中的不是地理文件（支持 KML / KMZ / GPX / GeoJSON）');
+    return;
+  }
+  const items = usable.map(function (item) {
+    const name = item.name || item.file.name;
+    /* 选文件夹时 rel 是「文件夹/子目录/文件」，第一段就是分组用的文件夹名；
+       直接选文件时 rel 就是文件名，不分组。 */
+    const rel = item.rel || name;
+    const parts = rel.split('/');
+    return {
+      name: name,
+      rel: rel,
+      folder: parts.length > 1 ? parts[0] : '',
+      file: item.file
+    };
+  });
+  try {
+    reportImport(await importGeoFiles(items));
+  } catch (err) {
+    alert('导入失败：' + err.message);
+  }
+}
+
+/* 主地图上把单张照片拖到新位置后点「保存」：
+   先拿一次性令牌再写入，结果回给地图页决定收起还是恢复原位置。 */
+async function saveDraggedPhoto(msg) {
+  const reply = function (ok, error) {
+    if (!frame.contentWindow) return;
+    frame.contentWindow.postMessage(
+      { type: 'photonmap:move-result', ok: ok, key: msg.key, error: error || '' }, '*'
+    );
+  };
+  try {
+    const opened = await fetch('/api/locate/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: msg.key, session: SESSION })
+    });
+    if (!opened.ok) throw new Error('HTTP ' + opened.status);
+    const token = (await opened.json()).token;
+    const res = await fetch('/api/locate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        key: msg.key,
+        lat: msg.lat,
+        lon: msg.lon,
+        system: msg.system || 'wgs84',
+        session: SESSION,
+        token: token,
+        write_exif: writeExif
+      })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const chosen = PhotoMap.coord.convert(
+      msg.lat, msg.lon, 'wgs84', msg.system || 'wgs84'
+    );
+    rememberLocatePoint(chosen.lat, chosen.lon);
+    reply(true);
+    version = -1;
+    await refreshNow();
+  } catch (err) {
+    reply(false, err.message);
+  }
+}
+
+async function geoSearch() {
+  const query = geoInput.value.trim();
+  if (!query) return;
+  geoResults.innerHTML = '<div class="hint">正在搜索…</div>';
+  let data;
+  try {
+    const res = await fetch('/api/geocode?q=' + encodeURIComponent(query) +
+                            '&engine=' + encodeURIComponent(currentEngine));
+    data = await res.json();
+  } catch (err) {
+    geoResults.innerHTML = '<div class="hint">搜索失败：' + PhotoMap.esc(err.message) + '</div>';
+    return;
+  }
+  const hits = (data && data.results) || [];
+  if (!hits.length) {
+    geoResults.innerHTML =
+      '<div class="hint">没找到「' + PhotoMap.esc(query) + '」，换个说法试试</div>';
+    return;
+  }
+  geoResults.innerHTML = '';
+  hits.forEach(function (item) {
+    const row = document.createElement('div');
+    row.className = 'geo-hit';
+    row.innerHTML =
+      '<div class="nm">' + PhotoMap.esc(item.label) + '</div>' +
+      '<div class="hint">' + PhotoMap.esc(item.detail || '') + '</div>';
+    /* 选中后收起结果，别一直挂在那里 */
+    row.addEventListener('click', function () {
+      geoResults.innerHTML = '';
+      gotoPoint(item.lat, item.lon);
+    });
+    geoResults.appendChild(row);
+  });
+}
+
+document.getElementById('geo-search-go').addEventListener('click', geoSearch);
+geoInput.addEventListener('keydown', function (event) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    geoSearch();
+  }
+});
+
+/* ---------------------------------------------------------------- 侧栏 */
+
+/* 已定位照片按文件夹分组。分组默认收起，展开状态记在本地：
+   列表每次轮询都会重画，不记住的话用户刚点开的文件夹又合上了。 */
+const OPEN_FOLDER_KEY = 'photonmap:open-photo-folders';
+let OPEN_FOLDERS = loadOpenFolders();
+
+function loadOpenFolders() {
+  try {
+    const raw = localStorage.getItem(OPEN_FOLDER_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function isOpenFolder(name) {
+  return OPEN_FOLDERS.indexOf(name) >= 0;
+}
+
+function setOpenFolder(name, open) {
+  const index = OPEN_FOLDERS.indexOf(name);
+  if (open && index < 0) OPEN_FOLDERS.push(name);
+  if (!open && index >= 0) OPEN_FOLDERS.splice(index, 1);
+  try {
+    localStorage.setItem(OPEN_FOLDER_KEY, JSON.stringify(OPEN_FOLDERS));
+  } catch (err) {
+    /* 隐私模式下写不了，忽略即可：只是便利功能 */
+  }
+}
+
+/* 所有照片文件夹再收进一个一级折叠块。
+   实测一台机器上就有两百多个文件夹，全平铺出来侧栏根本没法看：
+   点开一级块才列出各个文件夹，再点某个文件夹才看到里面的照片。 */
+const GROUPS_KEY = 'photonmap:open-photo-groups';
+
+function loadGroupsOpen() {
+  try {
+    return localStorage.getItem(GROUPS_KEY) === '1';
+  } catch (err) {
+    return false;
+  }
+}
+
+function setGroupsOpen(open) {
+  try {
+    localStorage.setItem(GROUPS_KEY, open ? '1' : '0');
+  } catch (err) {
+    /* 同上，写不了就当没记住 */
+  }
+}
+
+function renderLists() {
+  const list = document.getElementById('list');
+  const pendingList = document.getElementById('pending-list');
+
+  document.getElementById('count').textContent =
+    '已定位 ' + PHOTOS.length + ' 张，待确认 ' + PENDING.length + ' 张';
+
+  document.getElementById('pending-head').hidden = PENDING.length === 0;
+  document.getElementById('pending-count').textContent = String(PENDING.length);
+  ['pending-pick-all', 'pending-same', 'pending-assign'].forEach(function (id) {
+    document.getElementById(id).hidden = PENDING.length === 0;
+  });
+  document.getElementById('pending-pick-all').textContent = '全选';
+  document.getElementById('located-head').hidden = PHOTOS.length === 0;
+  document.getElementById('located-count').textContent = String(PHOTOS.length);
+
+  pendingList.innerHTML = '';
+  /* 攒进文档片段最后一次性挂上：逐条 appendChild 会让浏览器反复重排 */
+  const pendingFragment = document.createDocumentFragment();
+  PENDING.forEach(function (photo) {
+    const row = document.createElement('div');
+    row.className = 'pending';
+    row.dataset.key = photo.key;
+    const candidate = photo.candidate;
+    const hint = candidate
+      ? '候选：' + candidate.confidence + '（来自 ' + candidate.source_name + '）'
+      : '没有可推断的候选位置，请直接在地图上标出';
+    /* 用 DOM 而不是拼 HTML 字符串：文本不用再转义，也省掉每条一次解析 */
+    const pick = document.createElement('input');
+    pick.type = 'checkbox';
+    pick.className = 'pick';
+    pick.title = '勾选后可批量处理';
+    row.appendChild(pick);
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    /* 没有缩略图时不设 src，但保留元素占位，布局才不会跳 */
+    if (photo.thumb) img.src = photo.thumb;
+    row.appendChild(img);
+    const body = document.createElement('div');
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = photo.name;
+    const hintEl = document.createElement('div');
+    hintEl.className = 'hint';
+    hintEl.textContent = hint;
+    body.appendChild(nm);
+    body.appendChild(hintEl);
+    row.appendChild(body);
+    /* 勾选框只管选择，不要顺带打开定位浮层 */
+    pick.addEventListener('click', function (event) {
+      event.stopPropagation();
+    });
+    row.addEventListener('click', function () { openLocate(photo.key); });
+    pendingFragment.appendChild(row);
+  });
+  pendingList.appendChild(pendingFragment);
+
+  /* 已定位照片按文件夹分组，最外层再收进一个一级折叠块。
+     实测两三百个文件夹，全平铺出来侧栏没法看：
+     先点开「文件夹」这一级，才列出各个文件夹，再点某个才看到照片。 */
+  list.innerHTML = '';
+  const groups = new Map();
+  PHOTOS.forEach(function (photo, index) {
+    const folder = photo.folder || '（根目录）';
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push({ photo: photo, index: index });
+  });
+
+  const groupBox = document.createElement('details');
+  groupBox.className = 'photo-groups';
+  const groupSummary = document.createElement('summary');
+  groupSummary.textContent = '文件夹（' + groups.size + ' 个）';
+  groupSummary.title = '按文件夹查看照片';
+  groupBox.appendChild(groupSummary);
+  const groupBody = document.createElement('div');
+  groupBody.className = 'photo-groups-items';
+  groupBox.appendChild(groupBody);
+
+  /* 一级块没展开时连文件夹节点都不建：
+     两百多个 <details> 建出来也是白建，看都看不到。 */
+  function fillGroups() {
+    if (groupBody.childElementCount) return;
+    const groupFragment = document.createDocumentFragment();
+    groups.forEach(function (items, folder) {
+      const details = document.createElement('details');
+      details.className = 'photo-folder';
+      const summary = document.createElement('summary');
+      summary.textContent = folder + '（' + items.length + ' 张）';
+      summary.title = folder;
+      details.appendChild(summary);
+      const inner = document.createElement('div');
+      inner.className = 'photo-folder-items';
+      details.appendChild(inner);
+
+      /* 分组收起时不建里面的照片节点：几千张照片全建出来，
+         侧栏又长又卡，而用户多数时候只想看文件夹名字。 */
+      function fillItems() {
+        if (inner.childElementCount) return;
+        PhotoMap.renderList(inner, items.map(function (x) { return x.photo; }), function (i) {
+          /* i 是分组内的下标；PHOTOS 的全局下标存在 items 里 */
+          const photo = items[i] && items[i].photo;
+          if (!photo) return;
+          const wgs = PhotoMap.coord.convert(photo.lat, photo.lon, 'wgs84', PHOTO_SYSTEM);
+          gotoPoint(wgs.lat, wgs.lon, 17);
+        }, function (i, photo) {
+          /* 已定位的照片也能随时改位置 */
+          openLocate(photo.key);
+        });
+      }
+
+      details.open = isOpenFolder(folder);
+      if (details.open) fillItems();
+      details.addEventListener('toggle', function () {
+        setOpenFolder(folder, details.open);
+        if (details.open) fillItems();
+      });
+      groupFragment.appendChild(details);
+    });
+    groupBody.appendChild(groupFragment);
+  }
+
+  groupBox.open = loadGroupsOpen();
+  if (groupBox.open) fillGroups();
+  groupBox.addEventListener('toggle', function () {
+    setGroupsOpen(groupBox.open);
+    if (groupBox.open) fillGroups();
+  });
+  list.appendChild(groupBox);
+}
+
+/* ---------------------------------------------------------------- 待确认照片批量操作 */
+
+function checkedPendingKeys() {
+  const keys = [];
+  document.querySelectorAll('#pending-list .pending').forEach(function (row) {
+    const box = row.querySelector('.pick');
+    if (box && box.checked) keys.push(row.dataset.key);
+  });
+  return keys;
+}
+
+document.getElementById('pending-pick-all').addEventListener('click', function () {
+  const boxes = Array.prototype.slice.call(document.querySelectorAll('#pending-list .pick'));
+  if (!boxes.length) return;
+  const allChecked = boxes.every(function (box) { return box.checked; });
+  boxes.forEach(function (box) { box.checked = !allChecked; });
+  this.textContent = allChecked ? '全选' : '取消全选';
+});
+
+document.getElementById('pending-same').addEventListener('click', function () {
+  const keys = checkedPendingKeys();
+  if (!keys.length) { alert('先勾选要处理的照片。'); return; }
+  openLocateMany(keys);
+});
+
+document.getElementById('pending-assign').addEventListener('click', async function () {
+  const keys = checkedPendingKeys();
+  if (!keys.length) { alert('先勾选要处理的照片。'); return; }
+  const button = this;
+  button.disabled = true;
+  try {
+    await applyKeysAssign(keys);
+  } catch (err) {
+    alert('批量写入失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+/* ---------------------------------------------------------------- 分组批量定位 */
+
+/* 浮层只负责挑点，写入一律走服务端的批量接口。
+   批量写入要令牌：每张照片一个，服务端按 key 逐张校验。 */
+async function openToken(key) {
+  try {
+    const res = await fetch('/api/locate/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: key, session: SESSION })
+    });
+    if (!res.ok) return '';
+    const data = await res.json();
+    return data.token || '';
+  } catch (err) {
+    return '';
+  }
+}
+
+async function openGroupTokens(groupId) {
+  const res = await fetch('/api/locate/open', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ group: groupId, session: SESSION })
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  return data.tokens || {};
+}
+
+/* 给一批照片一次签发令牌（整簇平移时簇里的照片既有已定位也有待确认）。 */
+async function openTokens(keys) {
+  const res = await fetch('/api/locate/open', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ members: keys, session: SESSION })
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  return data.tokens || {};
+}
+
+async function postBatch(payload) {
+  const body = {
+    session: SESSION,
+    system: PHOTO_SYSTEM,
+    mode: payload.mode,
+    write_exif: writeExif,
+    items: payload.items
+  };
+  if (payload.target) body.target = payload.target;
+  if (payload.anchor_key) body.anchor_key = payload.anchor_key;
+  const res = await fetch('/api/locate/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  version = -1;
+  await refreshNow();
+  return data;
+}
+
+function reportBatch(data) {
+  const written = (data.written || []).length;
+  const errors = data.errors || [];
+  let message = '已写入 ' + written + ' 张照片的位置';
+  if (errors.length) {
+    message += '，' + errors.length + ' 张没写成功：\n' +
+      errors.map(function (item) { return item.key + '：' + item.error; }).join('\n');
+  }
+  alert(message);
+}
+
+/* 按各自候选填充：每张照片用它自己的候选位置。 */
+async function tokensForKeys(keys) {
+  const res = await fetch('/api/locate/open', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ members: keys, session: SESSION })
+  });
+  const data = await res.json();
+  return data.tokens || {};
+}
+
+/* 按 key 列表套用各自候选位置（时间簇 / 合并后的地点行 / 任意勾选都走这里） */
+async function applyKeysAssign(keys) {
+  const tokens = await tokensForKeys(keys);
+  const items = [];
+  keys.forEach(function (key) {
+    const photo = PENDING.find(function (p) { return p.key === key; });
+    const candidate = photo && photo.candidate;
+    if (!candidate || !tokens[key]) return;
+    items.push({ key: key, lat: candidate.lat, lon: candidate.lon, token: tokens[key] });
+  });
+  if (!items.length) {
+    alert('这些照片都推不出候选位置，请用「整簇同点」手动指定一个点。');
+    return;
+  }
+  reportBatch(await postBatch({ mode: 'assign', items: items }));
+}
+
+async function applyGroupAssign(group) {
+  return applyKeysAssign(group.pending_members);
+}
+
+/* 整簇钉在同一个点。 */
+async function applyGroupSame(group, point) {
+  const tokens = await openGroupTokens(group.id);
+  const items = group.pending_members.map(function (key) {
+    return { key: key, token: tokens[key] };
+  });
+  if (!items.length) return;
+  reportBatch(await postBatch({ mode: 'same', items: items, target: point }));
+}
+
+/* 整簇平移：保留组内相对位置。
+   待确认的照片本身没有位置，用它的候选位置当作平移起点。 */
+async function applyGroupShift(group, point) {
+  const anchorKey = group.located_members[0];
+  if (!anchorKey) {
+    alert('这一簇里没有已定位的照片，没法按锚点平移。');
+    return;
+  }
+  const keys = group.members.slice();
+  const tokens = await openTokens(keys);
+  const items = keys.map(function (key) {
+    const item = { key: key, token: tokens[key] };
+    if (group.located_members.indexOf(key) < 0) {
+      const photo = PENDING.find(function (p) { return p.key === key; });
+      if (photo && photo.candidate) {
+        item.lat = photo.candidate.lat;
+        item.lon = photo.candidate.lon;
+      }
+    }
+    return item;
+  });
+  reportBatch(await postBatch({
+    mode: 'shift', items: items, target: point, anchor_key: anchorKey
+  }));
+}
+
+function groupTitle(group) {
+  if (!group.start) return '没有拍摄时间';
+  if (!group.end || group.end === group.start) return group.start;
+  return group.start + ' – ' + group.end;
+}
+
+/* 分簇只看时间：同一地点分开拍的几段会变成好几个簇。
+   「按地点合并」把这些簇按推断坐标归并成一条，一次处理整片地方。 */
+const MERGE_RADIUS_M = 300;
+let mergeByPlace = false;
+let GROUP_ROWS = [];
+/* 用户手动把任意几段合成一组（相册之间其实在同一地点时，只有人知道） */
+let MANUAL_MERGES = [];
+
+function distanceM(lat1, lon1, lat2, lon2) {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/* 把「有待确认照片」的时间簇整理成侧栏要显示的行 */
+function buildGroupRows(actionable) {
+  const manualIds = {};
+  MANUAL_MERGES.forEach(function (merge) {
+    merge.groupIds.forEach(function (id) { manualIds[id] = true; });
+  });
+  const pool = actionable.filter(function (group) { return !manualIds[group.id]; });
+
+  const rows = mergeByPlace ? buildPlaceRows(pool) : pool.map(function (group) {
+    return {
+      kind: 'time',
+      group: group,
+      groupIds: [group.id],
+      members: (group.members || []).slice(),
+      keys: group.pending_members || [],
+      count: group.count,
+      pending: group.pending_count,
+      thumb: group.thumb,
+      guess: group.guess,
+      title: groupTitle(group),
+      range: ''
+    };
+  });
+
+  /* 手动合并出来的组放在最前面，方便连续处理 */
+  const manualRows = [];
+  MANUAL_MERGES.forEach(function (merge) {
+    const groups = merge.groupIds
+      .map(function (id) { return actionable.find(function (g) { return g.id === id; }); })
+      .filter(Boolean);
+    if (!groups.length) return;
+    const row = {
+      kind: 'manual',
+      manual: merge,
+      groups: groups,
+      groupIds: merge.groupIds.slice(),
+      members: [],
+      keys: [],
+      count: 0,
+      pending: 0,
+      thumb: groups[0].thumb,
+      guess: groups[0].guess,
+      title: '手动合并 · ' + groups.length + ' 个时间段',
+      range: (groups[0].start || '') + ' – ' + (groups[groups.length - 1].end || groups[groups.length - 1].start || '')
+    };
+    groups.forEach(function (group) {
+      row.members = row.members.concat(group.members || []);
+      row.keys = row.keys.concat(group.pending_members || []);
+      row.count += group.count;
+      row.pending += group.pending_count;
+    });
+    manualRows.push(row);
+  });
+
+  return manualRows.concat(rows);
+}
+
+function buildPlaceRows(actionable) {
+
+  /* 合并键：优先用「文件夹（相册）」——待确认照片大多没有坐标，
+     同一相册基本就是同一地点；没有文件夹的再按推断坐标 300 米内归并 */
+  const byFolder = {};
+  const placed = [];
+  const rows = [];
+
+  function addToRow(row, group) {
+    row.groups.push(group);
+    row.groupIds.push(group.id);
+    row.members = row.members.concat(group.members || []);
+    row.keys = row.keys.concat(group.pending_members || []);
+    row.count += group.count;
+    row.pending += group.pending_count;
+  }
+
+  actionable.forEach(function (group) {
+    const folder = (group.folder || '').trim();
+    if (folder) {
+      const key = folder.toLowerCase();
+      if (byFolder[key]) {
+        addToRow(byFolder[key], group);
+        return;
+      }
+      const row = {
+        kind: 'folder',
+        folder: folder,
+        groups: [group],
+        groupIds: [group.id],
+        members: (group.members || []).slice(),
+        keys: (group.pending_members || []).slice(),
+        count: group.count,
+        pending: group.pending_count,
+        thumb: group.thumb,
+        guess: group.guess,
+        title: '',
+        range: ''
+      };
+      byFolder[key] = row;
+      rows.push(row);
+      return;
+    }
+
+    if (group.guess) {
+      const hit = placed.find(function (row) {
+        return distanceM(row.lat, row.lon, group.guess.lat, group.guess.lon) <= MERGE_RADIUS_M;
+      });
+      if (hit) {
+        addToRow(hit, group);
+        return;
+      }
+      const row = {
+        kind: 'place',
+        groups: [group],
+        groupIds: [group.id],
+        members: (group.members || []).slice(),
+        lat: group.guess.lat,
+        lon: group.guess.lon,
+        keys: (group.pending_members || []).slice(),
+        count: group.count,
+        pending: group.pending_count,
+        thumb: group.thumb,
+        guess: group.guess,
+        title: '',
+        range: ''
+      };
+      placed.push(row);
+      rows.push(row);
+      return;
+    }
+
+    /* 既没有文件夹也没有坐标：单独列出，只能手动指定 */
+    rows.push({
+      kind: 'time',
+      group: group,
+      groupIds: [group.id],
+      members: (group.members || []).slice(),
+      keys: group.pending_members || [],
+      count: group.count,
+      pending: group.pending_count,
+      thumb: group.thumb,
+      guess: null,
+      title: groupTitle(group),
+      range: ''
+    });
+  });
+
+  rows.forEach(function (row) {
+    if (row.kind === 'time') return;  /* 单独列出的簇没有 groups */
+    const first = row.groups[0];
+    const last = row.groups[row.groups.length - 1];
+    const span = row.groups.length > 1
+      ? (first.start || '') + ' – ' + (last.end || last.start || '')
+      : '';
+    if (row.kind === 'folder') {
+      row.title = row.folder + (row.groups.length > 1
+        ? '（' + row.groups.length + ' 个时间段）'
+        : '');
+      row.range = span;
+    } else if (row.kind === 'place') {
+      row.title = row.groups.length > 1
+        ? '同一地点 · ' + row.groups.length + ' 个时间段'
+        : groupTitle(first);
+      row.range = span;
+    }
+  });
+  return rows;
+}
+
+function renderGroups() {
+  const host = document.getElementById('groups-list');
+  const head = document.getElementById('groups-head');
+  const applyBtn = document.getElementById('groups-apply');
+  /* 待确认 0 张的簇没有任何能做的操作（按钮全是禁用的），列出来只会淹没真正要处理的簇 */
+  const actionable = GROUPS.filter(function (group) { return group.pending_count > 0; });
+  const pickAll = document.getElementById('groups-pick-all');
+  const sameBtn = document.getElementById('groups-same');
+  const mergeBtn = document.getElementById('groups-merge');
+  const mergePicked = document.getElementById('groups-merge-picked');
+  GROUP_ROWS = buildGroupRows(actionable);
+
+  head.hidden = GROUP_ROWS.length === 0;
+  document.getElementById('groups-title').textContent = mergeByPlace ? '按地点合并' : '按时间分组';
+  document.getElementById('groups-count').textContent = String(GROUP_ROWS.length);
+  applyBtn.hidden = GROUP_ROWS.length === 0;
+  pickAll.hidden = GROUP_ROWS.length === 0;
+  sameBtn.hidden = GROUP_ROWS.length === 0;
+  mergeBtn.hidden = actionable.length === 0;
+  mergePicked.hidden = GROUP_ROWS.length === 0;
+  mergeBtn.textContent = mergeByPlace ? '按时间分组' : '按地点合并';
+  pickAll.textContent = '全选';
+  host.innerHTML = '';
+
+  GROUP_ROWS.forEach(function (info, rowIndex) {
+    const row = document.createElement('div');
+    row.className = 'group';
+    const guess = info.guess;
+    let guessText;
+    if (guess) {
+      guessText = guess.confidence + ' · ' + guess.basis;
+      if (info.kind === 'place') {
+        guessText = '约 ' + Number(info.lat).toFixed(5) + ', ' + Number(info.lon).toFixed(5) +
+          ' · ' + guess.confidence;
+      }
+    } else if (info.kind === 'folder') {
+      guessText = '这一组按文件夹归并，没有推断坐标，请手动指定一个点';
+    } else {
+      guessText = '这一簇推不出位置，需要手动指定一个点';
+    }
+    row.innerHTML =
+      '<div class="row">' +
+        (info.thumb
+          ? '<img class="thumb" src="' + PhotoMap.esc(info.thumb) + '" alt="" />'
+          : '') +
+        '<div><div class="nm">' + PhotoMap.esc(info.title) + '</div>' +
+        (info.range ? '<div class="hint">' + PhotoMap.esc(info.range) + '</div>' : '') +
+        '<div class="hint">共 ' + info.count + ' 张，待确认 ' + info.pending + ' 张</div>' +
+        '<div class="guess">' + PhotoMap.esc(guessText) + '</div></div>' +
+      '</div>' +
+      '<div class="acts"></div>';
+    const acts = row.querySelector('.acts');
+
+    function addAction(text, title, handler, disabled) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      button.title = title;
+      button.disabled = !!disabled;
+      button.addEventListener('click', handler);
+      acts.appendChild(button);
+      return button;
+    }
+
+    addAction('各自候选', '每张照片用它自己的候选位置',
+      function () { applyKeysAssign(info.keys); }, info.pending === 0);
+    addAction('整簇同点', '这一组待确认的照片钉在同一个点',
+      function () { openLocateMany(info.keys); }, info.pending === 0);
+    /* 平移按「簇内相对位置」算，只在单个时间簇上有意义 */
+    if (info.kind === 'time') {
+      addAction('整簇平移', '整簇平移到指定位置，组内相对位置不变',
+        function () { openGroupPoint(info.group, 'shift'); }, info.count === 0);
+    }
+    if (info.kind === 'manual') {
+      addAction('取消合并', '拆回原来的时间段', function () {
+        MANUAL_MERGES = MANUAL_MERGES.filter(function (m) { return m !== info.manual; });
+        renderGroups();
+      }, false);
+    }
+
+    /* 点这一行（不是按钮）展开缩略图，用来看照片判断位置准不准 */
+    row.querySelector('.row').addEventListener('click', function () {
+      toggleGroupPhotos(row, info);
+    });
+
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.row = String(rowIndex);
+    label.appendChild(box);
+    label.appendChild(document.createTextNode('选中'));
+    acts.appendChild(label);
+
+    host.appendChild(row);
+  });
+}
+
+/* ---------------------------------------------------------------- 分组缩略图 + 预览 */
+
+function photoIndex() {
+  const map = {};
+  PHOTOS.concat(PENDING).forEach(function (photo) { if (photo.key) map[photo.key] = photo; });
+  return map;
+}
+
+function toggleGroupPhotos(row, info) {
+  const existing = row.querySelector('.group-photos');
+  if (existing) { existing.remove(); return; }
+  const pool = photoIndex();
+  const photos = (info.members || []).map(function (key) { return pool[key]; }).filter(Boolean);
+  const box = document.createElement('div');
+  box.className = 'group-photos';
+  if (!photos.length) {
+    box.innerHTML = '<div class="hint">这组没有可显示的照片</div>';
+    row.appendChild(box);
+    return;
+  }
+  photos.forEach(function (photo, index) {
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = photo.thumb || photo.marker || '';
+    img.alt = photo.name || '';
+    img.title = photo.name || '';
+    if (photo.status === 'pending') img.className = 'pending-shot';
+    img.addEventListener('click', function (event) {
+      event.stopPropagation();
+      openPreview(photos, index);
+    });
+    box.appendChild(img);
+  });
+  row.appendChild(box);
+}
+
+let previewList = [];
+let previewIndex = 0;
+
+function previewCaption(photo) {
+  const parts = [photo.name || ''];
+  if (photo.taken_at) parts.push('拍摄 ' + photo.taken_at);
+  if (photo.status === 'pending') {
+    const candidate = photo.candidate;
+    parts.push(candidate
+      ? '待确认 · 候选 ' + Number(candidate.lat).toFixed(6) + ', ' + Number(candidate.lon).toFixed(6)
+      : '待确认 · 没有候选位置');
+  } else if (typeof photo.lat === 'number') {
+    parts.push('坐标 ' + Number(photo.lat).toFixed(6) + ', ' + Number(photo.lon).toFixed(6));
+  }
+  return parts.join(' · ');
+}
+
+function showPreview() {
+  const photo = previewList[previewIndex];
+  if (!photo) return;
+  const box = document.getElementById('photo-preview');
+  box.hidden = false;
+  box.querySelector('img').src = photo.full || ('/files/full/' + photo.key);
+  box.querySelector('.cap').textContent = previewCaption(photo) +
+    (previewList.length > 1 ? '（' + (previewIndex + 1) + '/' + previewList.length + '）' : '');
+}
+
+function openPreview(photos, index) {
+  previewList = photos || [];
+  previewIndex = Math.max(0, Math.min(index || 0, previewList.length - 1));
+  showPreview();
+}
+
+function closePreview() {
+  document.getElementById('photo-preview').hidden = true;
+  previewList = [];
+}
+
+function stepPreview(delta) {
+  if (previewList.length < 2) return;
+  previewIndex = (previewIndex + delta + previewList.length) % previewList.length;
+  showPreview();
+}
+
+(function bindPreview() {
+  const box = document.getElementById('photo-preview');
+  box.querySelector('.close').addEventListener('click', closePreview);
+  box.querySelector('.nav.prev').addEventListener('click', function (event) {
+    event.stopPropagation();
+    stepPreview(-1);
+  });
+  box.querySelector('.nav.next').addEventListener('click', function (event) {
+    event.stopPropagation();
+    stepPreview(1);
+  });
+  box.addEventListener('click', function (event) {
+    if (event.target === box) closePreview();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (box.hidden) return;
+    if (event.key === 'Escape') { closePreview(); return; }
+    if (event.key === 'ArrowLeft') stepPreview(-1);
+    if (event.key === 'ArrowRight') stepPreview(1);
+  });
+})();
+
+async function loadGroups() {
+  try {
+    const res = await fetch('/api/groups?system=' + encodeURIComponent(PHOTO_SYSTEM),
+                            { cache: 'no-store' });
+    const data = await res.json();
+    GROUPS = data.groups || [];
+    renderGroups();
+  } catch (err) {
+    /* 服务暂时不可用，等下一轮 */
+  }
+}
+
+/* 勾选的分组合并成一件事：
+   - 全选：一次勾上所有还有待确认照片的簇
+   - 所选同点：把这些簇里的待确认照片一起钉到同一个点（复用定位浮层 + 批量接口） */
+document.getElementById('groups-pick-all').addEventListener('click', function () {
+  const boxes = Array.prototype.slice.call(
+    document.querySelectorAll('#groups-list input[type=checkbox]')
+  );
+  if (!boxes.length) return;
+  const allChecked = boxes.every(function (box) { return box.checked; });
+  boxes.forEach(function (box) { box.checked = !allChecked; });
+  this.textContent = allChecked ? '全选' : '取消全选';
+});
+
+document.getElementById('groups-merge').addEventListener('click', function () {
+  mergeByPlace = !mergeByPlace;
+  renderGroups();
+});
+
+/* 把勾选的若干行合成一组：不同相册其实在同一地点时，由人来指定 */
+document.getElementById('groups-merge-picked').addEventListener('click', function () {
+  const boxes = Array.prototype.slice.call(
+    document.querySelectorAll('#groups-list input[type=checkbox]:checked')
+  );
+  if (boxes.length < 2) {
+    alert('至少勾选两行再合并。');
+    return;
+  }
+  const ids = [];
+  let firstRow = null;
+  boxes.forEach(function (box) {
+    const row = GROUP_ROWS[Number(box.dataset.row)];
+    if (!row) return;
+    if (!firstRow) firstRow = row;
+    (row.groupIds || []).forEach(function (id) { if (ids.indexOf(id) === -1) ids.push(id); });
+    /* 勾选里包含已有的手动合并 → 把那条并进来，别留空壳 */
+    if (row.kind === 'manual') {
+      MANUAL_MERGES = MANUAL_MERGES.filter(function (m) { return m !== row.manual; });
+    }
+  });
+  if (ids.length < 2) {
+    alert('这几行其实是同一段，不用合并。');
+    return;
+  }
+  MANUAL_MERGES.push({ groupIds: ids, thumb: firstRow ? firstRow.thumb : '' });
+  renderGroups();
+});
+
+function checkedGroupKeys() {
+  const keys = [];
+  const boxes = Array.prototype.slice.call(
+    document.querySelectorAll('#groups-list input[type=checkbox]:checked')
+  );
+  boxes.forEach(function (box) {
+    const row = GROUP_ROWS[Number(box.dataset.row)];
+    if (!row) return;
+    row.keys.forEach(function (key) { keys.push(key); });
+  });
+  return keys;
+}
+
+document.getElementById('groups-same').addEventListener('click', function () {
+  if (!document.querySelector('#groups-list input[type=checkbox]:checked')) {
+    alert('先勾选要处理的分组。');
+    return;
+  }
+  const keys = checkedGroupKeys();
+  if (!keys.length) {
+    alert('所选分组里没有待确认的照片。');
+    return;
+  }
+  openLocateMany(keys);
+});
+
+document.getElementById('groups-apply').addEventListener('click', async function () {
+  const keys = checkedGroupKeys();
+  if (!keys.length) {
+    alert('先勾选要处理的分组。');
+    return;
+  }
+  const button = this;
+  button.disabled = true;
+  try {
+    await applyKeysAssign(keys);
+  } catch (err) {
+    alert('批量写入失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+/* ---------------------------------------------------------------- 照片文件夹 */
+
+let FOLDER_ROOTS = [];
+let browseCurrent = '';
+
+async function loadFolders() {
+  try {
+    const res = await fetch('/api/folders', { cache: 'no-store' });
+    const data = await res.json();
+    FOLDER_ROOTS = data.roots || [];
+    renderFolders();
+  } catch (err) {
+    /* 服务暂时不可用，等下次打开设置再说 */
+  }
+}
+
+/* 完整路径拆成「最后一级目录名 + 上级目录」：
+   列表里显示具体的文件夹名，完整路径留在 title 里备查。 */
+function splitFolderPath(path) {
+  const text = String(path || '');
+  const trimmed = text.replace(/[\\/]+$/, '');
+  const cut = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
+  if (cut <= 0) return { name: trimmed || text, parent: '' };
+  return { name: trimmed.slice(cut + 1), parent: trimmed.slice(0, cut) };
+}
+
+function renderFolders() {
+  const host = document.getElementById('folder-list');
+  host.innerHTML = '';
+  if (!FOLDER_ROOTS.length) {
+    host.innerHTML = '<div class="hint">还没有照片文件夹</div>';
+    return;
+  }
+  FOLDER_ROOTS.forEach(function (path, index) {
+    const row = document.createElement('div');
+    row.className = 'folder-row';
+    const parts = splitFolderPath(path);
+    const name = document.createElement('span');
+    name.className = 'path';
+    name.textContent = parts.name;
+    name.title = path;
+    const parent = document.createElement('span');
+    parent.className = 'parent';
+    parent.textContent = parts.parent;
+    parent.title = path;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '移除';
+    remove.title = path;
+    remove.addEventListener('click', function () {
+      if (FOLDER_ROOTS.length <= 1) {
+        alert('至少要保留一个文件夹。');
+        return;
+      }
+      FOLDER_ROOTS.splice(index, 1);
+      renderFolders();
+    });
+    row.appendChild(name);
+    if (parts.parent) row.appendChild(parent);
+    row.appendChild(remove);
+    host.appendChild(row);
+  });
+}
+
+document.getElementById('folder-apply').addEventListener('click', async function () {
+  if (!FOLDER_ROOTS.length) {
+    alert('至少要有一个文件夹。');
+    return;
+  }
+  const button = this;
+  button.disabled = true;
+  try {
+    const res = await fetch('/api/folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folders: FOLDER_ROOTS, session: SESSION })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    location.reload();
+  } catch (err) {
+    alert('切换文件夹失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+async function browseTo(path) {
+  let data;
+  try {
+    const res = await fetch('/api/browse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: path || '',
+        session: SESSION
+      })
+    });
+    data = await res.json();
+  } catch (err) {
+    alert('读取目录失败：' + err.message);
+    return;
+  }
+  if (!data.ok) {
+    alert(data.error || '无法读取目录');
+    return;
+  }
+  browseCurrent = data.path || '';
+  document.getElementById('browse-path').value = browseCurrent;
+  document.getElementById('browse-path').placeholder = '可粘贴完整路径后回车，例如 D:\\Photos';
+  const up = document.getElementById('browse-up');
+  /* parent 为 null 表示已经在最上层（磁盘列表），再往上没有意义；
+     parent 为空串表示「上一层是磁盘列表」——盘符根目录（C:\）就是这样。
+     以前把空串当成 falsy 禁用了「↑」，用户卡在 C 盘根上，磁盘列表再也回不去，
+     D 盘根本不出现（反馈：只能选 C 盘）。 */
+  up.disabled = data.parent === null || data.parent === undefined;
+  up.dataset.parent = up.disabled ? '' : data.parent;
+  renderBrowseDrives();
+  const list = document.getElementById('browse-list');
+  list.innerHTML = '';
+  const dirs = data.dirs || [];
+  if (!dirs.length) {
+    list.innerHTML = '<div class="hint">没有子文件夹</div>';
+    return;
+  }
+  dirs.forEach(function (dir) {
+    const item = document.createElement('div');
+    item.className = 'browse-item';
+    item.textContent = dir.name;
+    item.title = dir.path;
+    item.addEventListener('click', function () { browseTo(dir.path); });
+    list.appendChild(item);
+  });
+}
+
+/* 盘符快捷行：把本机在的盘（D 盘之类）直接列出来，一点就到。
+   磁盘列表那一层（path 为空）返回的就是盘符，缓存下来免得每次都问服务端。 */
+let BROWSE_DRIVES = [];
+
+function renderBrowseDrives() {
+  const host = document.getElementById('browse-drives');
+  if (!host) return;
+  host.innerHTML = '';
+  const current = (browseCurrent || '').replace(/[\\/]+$/, '').toLowerCase();
+  BROWSE_DRIVES.forEach(function (drive) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = drive.name;
+    button.title = drive.path;
+    const path = (drive.path || '').replace(/[\\/]+$/, '').toLowerCase();
+    if (path && path === current) button.classList.add('active');
+    button.addEventListener('click', function () { browseTo(drive.path); });
+    host.appendChild(button);
+  });
+}
+
+async function loadBrowseDrives() {
+  if (BROWSE_DRIVES.length) {
+    renderBrowseDrives();
+    return;
+  }
+  try {
+    const res = await fetch('/api/browse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '', session: SESSION })
+    });
+    const data = await res.json();
+    if (data.ok) BROWSE_DRIVES = data.dirs || [];
+  } catch (err) {
+    /* 拉不到盘符也还能用路径输入框，不影响主流程 */
+  }
+  renderBrowseDrives();
+}
+
+/* 目录浏览：挑照片文件夹 */
+function openBrowse() {
+  const dialog = document.getElementById('browse');
+  const title = dialog.querySelector('.head');
+  if (title) title.textContent = '挑照片文件夹';
+  dialog.hidden = false;
+  loadBrowseDrives();
+  browseTo(FOLDER_ROOTS[FOLDER_ROOTS.length - 1] || '');
+}
+
+document.getElementById('folder-add').addEventListener('click', function () {
+  openBrowse();
+});
+
+document.getElementById('browse-up').addEventListener('click', function () {
+  if (this.disabled) return;
+  browseTo(this.dataset.parent || '');
+});
+
+/* 路径可以直接粘：Ctrl+V 之后回车就跳过去 */
+document.getElementById('browse-go').addEventListener('click', function () {
+  const raw = document.getElementById('browse-path').value.trim();
+  if (raw) browseTo(raw);
+});
+
+document.getElementById('browse-path').addEventListener('keydown', function (event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  const raw = this.value.trim();
+  if (raw) browseTo(raw);
+});
+
+document.getElementById('browse-cancel').addEventListener('click', function () {
+  document.getElementById('browse').hidden = true;
+});
+
+document.getElementById('browse-pick').addEventListener('click', function () {
+  if (!browseCurrent) {
+    alert('先进入一个文件夹。');
+    return;
+  }
+  if (FOLDER_ROOTS.indexOf(browseCurrent) === -1) FOLDER_ROOTS.push(browseCurrent);
+  document.getElementById('browse').hidden = true;
+  renderFolders();
+});
+
+loadFolders();
+
+/* ---------------------------------------------------------------- 定位确认 */
+
+const overlayEl = document.getElementById('locate');
+const locateMapEl = document.getElementById('locate-map');
+const locateCands = document.getElementById('locate-cands');
+const locateCoord = document.getElementById('locate-coord');
+const locateSearch = document.getElementById('locate-search');
+
+/* 定位用的底图：优先百度地图（带地址搜索），没有 AK 时退回高德瓦片。
+   两种底图的坐标基准不同，提交时会告诉服务端用哪个基准换算回 WGS-84。 */
+let overlayEngine = 'wgs84';
+let bmapReady = false;
+
+/* WGS-84 → GCJ-02 / BD-09 的换算放在 photo_map.js 里（PhotoMap.coord），
+   与 photonmap/coords.py 是同一套算法、同一份常量。
+   候选位置与搜索结果都是 WGS-84，画到国内底图上要先偏移。 */
+
+/* 坐标 → 当前底图的基准。source 省略时按 WGS-84 解释。 */
+function toOverlay(lat, lon, source) {
+  return PhotoMap.coord.convert(lat, lon, overlayEngine, source || 'wgs84');
+}
+
+function loadBaiduApi(ak) {
+  return new Promise(function (resolve, reject) {
+    if (window.BMap && window.BMap.Map) { resolve(); return; }
+    const script = document.createElement('script');
+    script.src = 'https://api.map.baidu.com/api?v=3.0&ak=' + encodeURIComponent(ak) +
+                 '&callback=__photonmapBaiduReady&t=' + Date.now();
+    script.onerror = function () { reject(new Error('百度地图加载失败')); };
+    window.__photonmapBaiduReady = function () { resolve(); };
+    document.head.appendChild(script);
+  });
+}
+
+/* 打开浮层前的准备：挑底图。
+
+   优先百度地图（有 AK 时自带地址搜索），没有 AK 就用高德瓦片：
+   基准 GCJ-02，境内数据比 OSM 详细得多。 */
+async function prepareOverlay() {
+  /* 就地编辑，坐标基准跟着主地图走（Google 不同图层基准还不一样） */
+  const view = await askMapView();
+  overlayEngine = (view && view.system) ? view.system : 'gcj02';
+  bmapReady = false;
+  const ak = credential('ak');
+  if (ak) {
+    try {
+      await loadBaiduApi(ak);
+      bmapReady = true;
+    } catch (err) {
+      bmapReady = false;
+    }
+  }
+  locateSearch.disabled = false;
+  locateSearch.placeholder = bmapReady
+    ? '搜索地址或地名，例如：杭州市西湖区断桥'
+    : '搜索地址或地名，例如：杭州市西湖区断桥（OpenStreetMap）';
+}
+
+async function openLocate(key) {
+  locateMode = 'single';
+  locateGroup = null;
+  locateTarget = null;
+  locateToken = '';
+  overlayEl.hidden = false;
+  await prepareOverlay();
+
+  const data = await fetch('/api/photos?system=' + overlayEngine, { cache: 'no-store' });
+  const payload = await data.json();
+  const photo = (payload.pending || []).find(function (p) { return p.key === key; }) ||
+                 (payload.photos || []).find(function (p) { return p.key === key; });
+  if (!photo) { closeLocate(); return; }
+  locateTarget = photo;
+  locateIsLocated = photo.status !== 'pending';
+  locateAiKey = key;
+
+  /* 换一枚一次性令牌：服务端只在浮层真的打开时才发放，
+     提交坐标时必须带上，浮层没开过的路径拿不到令牌。 */
+  locateToken = await openToken(key);
+
+  document.getElementById('locate-title').innerHTML =
+    (locateIsLocated ? '修改照片位置 ' : '确认照片位置 ') +
+    '<small>' + PhotoMap.esc(photo.name) + ' —— 拖动图上的标记到照片真正拍下的位置，或搜索地址，然后点「确认位置」。</small>';
+  document.getElementById('locate-clear').hidden = !locateIsLocated;
+  document.getElementById('locate-ai').hidden = !AI_AVAILABLE;
+  document.getElementById('locate-coord-input').value = '';
+
+  locateCands.innerHTML = '';
+  const candidates = photo.candidates || [];
+  if (candidates.length) {
+    locateCands.innerHTML = '<div style="margin-bottom:6px">换一个候选位置：</div>';
+    candidates.forEach(function (candidate) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      const minutes = Math.round(candidate.delta_seconds / 60);
+      button.textContent = candidate.confidence + ' · ' + candidate.source_name +
+        (minutes ? '（相差 ' + minutes + ' 分钟）' : '');
+      button.addEventListener('click', function () {
+        /* 候选坐标已经是浮层底图的基准（服务端按 system 换算过） */
+        setPoint(candidate.lat, candidate.lon);
+      });
+      locateCands.appendChild(button);
+    });
+  }
+
+  /* 初始点：待确认用候选位置，已定位用它自己的位置，
+     都没有就退到第一张照片（侧栏列表是库基准，要先换算）。 */
+  let point;
+  if (photo.candidate) {
+    point = photo.candidate;
+  } else if (locateIsLocated) {
+    point = { lat: photo.lat, lon: photo.lon };
+  } else {
+    const remembered = lastLocatePoint();
+    if (remembered) {
+      point = toOverlay(remembered.lat, remembered.lon, 'wgs84');
+    } else {
+      const view = await askMapView();
+      point = view
+        ? toOverlay(view.lat, view.lon, 'wgs84')
+        : toOverlay(31.2304, 121.4737, PHOTO_SYSTEM);
+    }
+  }
+  buildOverlayMap(point);
+  setPoint(point.lat, point.lon);
+
+  /* 拖动事件在各家 SDK 里不一定可靠，定时比对一下位置 */
+}
+
+/* 胶卷里多选的任意几张照片：一次性打开浮层，确认后整批钉到同一个点。 */
+async function openLocateMany(keys) {
+  keys = (keys || []).filter(Boolean);
+  if (!keys.length) return;
+  locateMode = 'multi';
+  locateGroup = null;
+  locateTarget = null;
+  locateIsLocated = false;
+  locateAiKey = '';
+  locateMembers = [];
+  locateTokens = {};
+  overlayEl.hidden = false;
+  await prepareOverlay();
+
+  let tokens = {};
+  try {
+    const res = await fetch('/api/locate/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ members: keys, session: SESSION })
+    });
+    const payload = await res.json();
+    tokens = payload.tokens || {};
+  } catch (err) {
+    closeLocate();
+    alert('打开移动浮层失败：' + err.message);
+    return;
+  }
+  const usable = keys.filter(function (k) { return tokens[k]; });
+  if (!usable.length) {
+    closeLocate();
+    alert('这些照片没有可写入的位置');
+    return;
+  }
+  locateMembers = usable;
+  locateTokens = tokens;
+
+  document.getElementById('locate-title').innerHTML =
+    '移动照片位置 <small>共 ' + usable.length + ' 张 —— 拖点或搜地址选好位置，' +
+    '然后点「确认位置」。</small>';
+  document.getElementById('locate-clear').hidden = true;
+  document.getElementById('locate-ai').hidden = true;
+  document.getElementById('locate-coord-input').value = '';
+  locateCands.innerHTML = '';
+
+  /* 初始点：优先用第一张的候选位置；没有候选就落在当前地图视野中心，
+     再不行才退到某张已定位照片（待确认照片的 lat/lon 是 0，绝不能直接用） */
+  const all = PHOTOS.concat(PENDING);
+  const first = all.find(function (p) { return p.key === usable[0]; });
+  let point = null;
+  if (first && first.status === 'pending' && first.candidate) {
+    point = toOverlay(first.candidate.lat, first.candidate.lon, PHOTO_SYSTEM);
+  }
+  if (!point) {
+    const remembered = lastLocatePoint();
+    if (remembered) point = toOverlay(remembered.lat, remembered.lon, 'wgs84');
+  }
+  if (!point) {
+    const view = await askMapView();
+    if (view) point = toOverlay(view.lat, view.lon, 'wgs84');
+  }
+  if (!point) {
+    const located = PHOTOS.find(function (p) {
+      return typeof p.lat === 'number' && (Math.abs(p.lat) > 1e-6 || Math.abs(p.lon) > 1e-6);
+    });
+    point = located
+      ? toOverlay(located.lat, located.lon, PHOTO_SYSTEM)
+      : toOverlay(31.2304, 121.4737, PHOTO_SYSTEM);
+  }
+  buildOverlayMap(point);
+  setPoint(point.lat, point.lon);
+
+}
+
+/* 改一整簇：浮层只负责挑一个点，写入由批量接口做。 */async function openGroupPoint(group, mode) {
+  locateMode = mode;
+  locateGroup = group;
+  locateTarget = null;
+  locateToken = '';
+  /* 整簇时用簇里的代表图来识别地名 */
+  locateAiKey = group.members[0] || '';
+  locateIsLocated = false;
+  overlayEl.hidden = false;
+  await prepareOverlay();
+
+  const title = document.getElementById('locate-title');
+  title.innerHTML = (mode === 'same' ? '给整簇定一个位置 ' : '整簇平移 ') +
+    '<small>' + PhotoMap.esc(groupTitle(group)) + ' —— ' +
+    (mode === 'same'
+      ? '拖动标记或搜索地名，选中的点会套用到这一簇的所有待确认照片。'
+      : '拖动标记或搜索地名，选中的点是整簇平移后的锚点位置，组内相对位置保持不变。') +
+    '</small>';
+  document.getElementById('locate-clear').hidden = true;
+  document.getElementById('locate-ai').hidden = !AI_AVAILABLE;
+  document.getElementById('locate-coord-input').value = '';
+  locateCands.innerHTML = '';
+
+  let point;
+  if (group.guess) {
+    point = toOverlay(group.guess.lat, group.guess.lon, PHOTO_SYSTEM);
+  } else {
+    const anchor = group.located_members.length
+      ? PHOTOS.find(function (p) { return p.key === group.located_members[0]; })
+      : null;
+    const remembered = lastLocatePoint();
+    if (anchor) {
+      point = toOverlay(anchor.lat, anchor.lon, PHOTO_SYSTEM);
+    } else if (remembered) {
+      point = toOverlay(remembered.lat, remembered.lon, 'wgs84');
+    } else {
+      const view = await askMapView();
+      point = view
+        ? toOverlay(view.lat, view.lon, 'wgs84')
+        : toOverlay(31.2304, 121.4737, PHOTO_SYSTEM);
+    }
+  }
+  buildOverlayMap(point);
+  setPoint(point.lat, point.lon);
+
+}
+
+function postToFrame(message) {
+  if (!frame.contentWindow) return;
+  frame.contentWindow.postMessage(message, window.location.origin);
+}
+
+/* 浮层不自带地图了：在主地图（iframe）里放一个可拖动的标记，
+   这里只维护「当前点」，把 setPoint 转成消息发过去。 */
+let editPoint = { lat: 0, lon: 0 };
+
+function buildOverlayMap(point) {
+  if (locateMap) { destroyOverlayMap(); }
+  locateInitial = { lat: point.lat, lon: point.lon };
+  editPoint = { lat: point.lat, lon: point.lon };
+  locateMap = {
+    engine: overlayEngine,
+    setPoint: function (lat, lon) {
+      editPoint = { lat: lat, lon: lon };
+      postToFrame({ type: 'photonmap:edit-move', lat: lat, lon: lon });
+    },
+    getPoint: function () { return editPoint; },
+    search: (overlayEngine === 'bd09' && bmapReady) ? searchBaidu : searchOsm,
+    destroy: function () { postToFrame({ type: 'photonmap:edit-end' }); }
+  };
+  /* 面板盖在底部，把地图中心往上让一点，免得标记被面板挡住 */
+  const panel = document.querySelector('#locate .panel');
+  const pan = panel ? Math.round(panel.getBoundingClientRect().height / 2) : 0;
+  postToFrame({ type: 'photonmap:edit-start', lat: point.lat, lon: point.lon, pan: pan });
+}
+
+function destroyOverlayMap() {
+  if (locateMap) { try { locateMap.destroy(); } catch (e) {} locateMap = null; }
+  locateInitial = null;
+}
+
+function setPoint(lat, lon) {
+  if (!locateMap) return;
+  locateMap.setPoint(lat, lon);
+  locateInitial = { lat: lat, lon: lon };
+  showCoord(lat, lon);
+}
+
+function showCoord(lat, lon) {
+  const labels = { wgs84: 'WGS-84', gcj02: 'GCJ-02', bd09: 'BD-09' };
+  locateCoord.textContent = lat.toFixed(6) + ', ' + lon.toFixed(6) +
+    '（' + (labels[overlayEngine] || overlayEngine) + '）';
+}
+
+/* iframe 里拖动标记 → 同步回面板上的坐标。
+   本次会话的基准（overlayEngine）在打开浮层时就定死：底图可能中途换层
+   （Google 的卫星/路网基准不同），不能把同一个数字按新基准重新解释，
+   而是把点从地图当前基准换算回会话基准。 */
+function applyEditPoint(lat, lon, system) {
+  let point = { lat: lat, lon: lon };
+  if (system && system !== overlayEngine) {
+    point = PhotoMap.coord.convert(lat, lon, overlayEngine, system);
+  }
+  editPoint = point;
+  locateInitial = point;
+  if (!overlayEl.hidden) showCoord(point.lat, point.lon);
+}
+
+/* 百度地址搜索 */
+function searchBaidu(keyword) {
+  if (!keyword) return;
+  const search = new BMap.PlaceSearch({
+    pageCapacity: 8,
+    onSearchComplete: function (res) {
+      const poi = res.getPoi && res.getPoi(0);
+      if (!poi) { alert('没找到「' + keyword + '」，换个说法试试'); return; }
+      setPoint(poi.point.lat, poi.point.lng);
+    }
+  });
+  search.search(keyword);
+}
+
+/* 免密钥地址搜索：走服务端的 /api/geocode（高德 → Nominatim → Photon）。
+   服务端代理是为了统一限流与缓存，也免得把 key 暴露在浏览器里。
+   返回的坐标是 WGS-84，浮层底图可能是 GCJ-02／BD-09，落点前先换算。 */
+async function searchOsm(keyword) {
+  if (!keyword) return;
+  const button = document.getElementById('locate-search-go');
+  button.disabled = true;
+  try {
+    const res = await fetch('/api/geocode?q=' + encodeURIComponent(keyword) +
+                            '&engine=' + encodeURIComponent(currentEngine));
+    const data = await res.json();
+    const hits = (data && data.results) || [];
+    if (!hits.length) {
+      alert('没找到「' + keyword + '」，换个说法试试');
+      return;
+    }
+    const moved = toOverlay(hits[0].lat, hits[0].lon);
+    setPoint(moved.lat, moved.lon);
+  } catch (err) {
+    alert('搜索失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+document.getElementById('locate-search-go').addEventListener('click', function () {
+  if (locateMap && locateMap.search) locateMap.search(locateSearch.value.trim());
+});
+
+/* AI 识别：模型只给地名，地名再走一次地理编码换成坐标。 */
+document.getElementById('locate-ai').addEventListener('click', async function () {
+  if (!locateAiKey) return;
+  const button = this;
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = '识别中…';
+  try {
+    const res = await fetch('/api/ai/locate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: locateAiKey, session: SESSION })
+    });
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error('HTTP ' + res.status + ' ' + detail.slice(0, 120));
+    }
+    const data = await res.json();
+    const names = data.suggestions || [];
+    if (!names.length) {
+      alert('这张照片里没看出明显的地点线索，换一张试试。');
+      return;
+    }
+    locateCands.innerHTML = '<div style="margin-bottom:6px">AI 猜的地方（点一个去查坐标）：</div>';
+    names.forEach(function (name) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.textContent = name;
+      item.addEventListener('click', function () {
+        locateSearch.value = name;
+        if (locateMap && locateMap.search) locateMap.search(name);
+      });
+      locateCands.appendChild(item);
+    });
+  } catch (err) {
+    alert('AI 识别失败：' + err.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+});
+
+locateSearch.addEventListener('keydown', function (event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  if (locateMap && locateMap.search) locateMap.search(locateSearch.value.trim());
+});
+
+function closeLocate() {
+  destroyOverlayMap();
+  overlayEl.hidden = true;
+  locateTarget = null;
+  locateToken = '';
+  locateMode = 'single';
+  locateGroup = null;
+  locateMembers = [];
+  locateTokens = {};
+  document.getElementById('locate-ok').blur();
+  document.getElementById('locate-cancel').blur();
+}
+
+document.getElementById('locate-cancel').addEventListener('click', closeLocate);
+
+document.getElementById('locate-ok').addEventListener('click', async function () {
+  /* 只有浮层确实开着时才写入 */
+  if (overlayEl.hidden) return;
+  if (!locateMap) return;
+  const point = locateMap.getPoint();
+  const button = this;
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '保存中…';
+  try {
+    if (locateMode === 'single') {
+      if (!locateTarget) throw new Error('没有选中的照片');
+      if (!locateToken) {
+        alert('这个页面没有拿到定位令牌，请刷新页面后再试。');
+        return;
+      }
+      const res = await fetch('/api/locate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: locateTarget.key,
+          lat: point.lat,
+          lon: point.lon,
+          system: overlayEngine,
+          session: SESSION,
+          token: locateToken,
+          write_exif: writeExif
+        })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+    } else if (locateMode === 'multi') {
+      /* 多选：整批钉到浮层当前点（服务端按 system 折回 WGS-84） */
+      const items = locateMembers.map(function (k) {
+        return { key: k, token: locateTokens[k] };
+      });
+      const res = await fetch('/api/locate/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'same',
+          target: { lat: point.lat, lon: point.lon },
+          system: overlayEngine,
+          items: items,
+          session: SESSION
+        })
+      });
+      const data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (data.errors && data.errors.length) {
+        alert('有 ' + data.errors.length + ' 张没有写成功：' + data.errors[0].error);
+      }
+    } else if (locateMode === 'same') {
+      /* 浮层底图的基准换算回列表用的基准 */
+      const target = PhotoMap.coord.convert(point.lat, point.lon, PHOTO_SYSTEM, overlayEngine);
+      await applyGroupSame(locateGroup, target);
+    } else if (locateMode === 'shift') {
+      const target = PhotoMap.coord.convert(point.lat, point.lon, PHOTO_SYSTEM, overlayEngine);
+      await applyGroupShift(locateGroup, target);
+    }
+    const chosen = PhotoMap.coord.convert(point.lat, point.lon, 'wgs84', overlayEngine);
+    rememberLocatePoint(chosen.lat, chosen.lon);
+    closeLocate();
+    version = -1;   // 强制下次轮询拉取最新数据
+    await refreshNow();
+  } catch (err) {
+    const message = err.message === 'HTTP 409'
+      ? '服务已经重启过，请刷新页面后再试。'
+      : '保存位置失败：' + err.message;
+    alert(message);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+});
+
+/* 清除定位：删掉人工标定的位置，照片退回相机 GPS（或回到待确认）。 */
+document.getElementById('locate-clear').addEventListener('click', async function () {
+  if (overlayEl.hidden || !locateTarget || locateMode !== 'single') return;
+  const button = this;
+  button.disabled = true;
+  try {
+    const token = await openToken(locateTarget.key);
+    if (!token) throw new Error('这个页面没有拿到定位令牌，请刷新页面后再试。');
+    const res = await fetch('/api/locate/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        key: locateTarget.key,
+        token: token,
+        session: SESSION,
+        write_exif: writeExif
+      })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    closeLocate();
+    version = -1;
+    await refreshNow();
+  } catch (err) {
+    alert('清除位置失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+/* 直接输入经纬度：按当前底图的基准解释。 */
+document.getElementById('locate-coord-input').addEventListener('keydown', function (event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  const text = this.value.replace(/，/g, ',');
+  const parts = text.split(',');
+  if (parts.length !== 2) {
+    alert('坐标格式：纬度, 经度');
+    return;
+  }
+  const lat = parseFloat(parts[0]);
+  const lon = parseFloat(parts[1]);
+  if (!isFinite(lat) || !isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+    alert('坐标超出范围');
+    return;
+  }
+  setPoint(lat, lon);
+});
+
+/* 主地图里点了「?」标记 → 打开同一个确认浮层 */
+window.addEventListener('message', function (event) {
+  /* 只认同源 iframe 发来的消息，别被别的页面/窗口冒充 */
+  if (event.origin !== window.location.origin) return;
+  if (!frame.contentWindow || event.source !== frame.contentWindow) return;
+  const data = event.data;
+  if (!data) return;
+  if (data.type === 'photonmap:edit-point') {
+    applyEditPoint(data.lat, data.lon, data.system);
+    return;
+  }
+  if (data.type === 'photonmap:view' && viewRequestResolve) {
+    const resolve = viewRequestResolve;
+    viewRequestResolve = null;
+    resolve({ lat: data.lat, lon: data.lon, system: data.system || null });
+    return;
+  }
+  if (data.type === 'photonmap:pending-click') {
+    const photo = PENDING.find(function (p) { return p.key === data.key; });
+    if (photo) openLocate(photo.key);
+    return;
+  }
+  /* 胶卷里多选后点「移动到…」 */
+  if (data.type === 'photonmap:move-photos') {
+    openLocateMany(data.keys || []);
+    return;
+  }
+  /* 主地图上把单张照片拖到了新位置，用户点了「保存」 */
+  if (data.type === 'photonmap:drag-move') {
+    saveDraggedPhoto(data);
+    return;
+  }
+  /* 右键单张照片 →「改动位置」/「定位到这里…」：复用现成的确认浮层 */
+  if (data.type === 'photonmap:edit-location') {
+    if (data.key) openLocate(data.key);
+    return;
+  }
+  /* 右键照片 / 胶卷「删除所选」 */
+  if (data.type === 'photonmap:trash-photos') {
+    openTrashConfirm(data.keys || []);
+    return;
+  }
+  /* 右键地图空白 / 胶卷「+ 添加照片」 */
+  if (data.type === 'photonmap:add-photos') {
+    openImport(data);
+  }
+  /* 地图 iframe 导入地理文件后回报的地点列表 */
+  if (data.type === 'photonmap:places') {
+    renderPlaces(data.places);
+    return;
+  }
+  /* 地图左上角「导入」按钮选好的文件：入库交给这一侧 */
+  if (data.type === 'photonmap:geo-files-picked') {
+    importPickedFiles(data.files);
+    return;
+  }
+});
+
+/* ---------------------------------------------------------------- 移到回收站 */
+
+const trashConfirmEl = document.getElementById('trash-confirm');
+let trashTargetKeys = [];
+
+function findPhotoByKey(key) {
+  return PHOTOS.find(function (p) { return p.key === key; }) ||
+         PENDING.find(function (p) { return p.key === key; }) || null;
+}
+
+/* 删除是这次唯一会动用户原文件的动作，所以要先看清删的是哪几张。
+   不用 window.confirm()：它只能给一行文字，认不出照片。 */
+function openTrashConfirm(keys) {
+  keys = (keys || []).filter(Boolean);
+  if (!keys.length) return;
+  trashTargetKeys = keys;
+
+  const host = document.getElementById('trash-confirm-list');
+  host.innerHTML = '';
+  const LIMIT = 12;
+  keys.slice(0, LIMIT).forEach(function (key) {
+    const photo = findPhotoByKey(key);
+    const row = document.createElement('div');
+    row.className = 'pm-file-row';
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    if (photo && photo.thumb) img.src = photo.thumb;
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = photo ? photo.name : key;
+    nm.title = nm.textContent;
+    row.appendChild(img);
+    row.appendChild(nm);
+    host.appendChild(row);
+  });
+  if (keys.length > LIMIT) {
+    const more = document.createElement('div');
+    more.className = 'pm-file-row';
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = '…等共 ' + keys.length + ' 张';
+    more.appendChild(nm);
+    host.appendChild(more);
+  }
+
+  document.getElementById('trash-confirm-count').textContent = String(keys.length);
+  document.getElementById('trash-confirm-status').textContent = '';
+  const ok = document.getElementById('trash-confirm-ok');
+  ok.disabled = false;
+  ok.textContent = '移到回收站';
+  trashConfirmEl.hidden = false;
+}
+
+function closeTrashConfirm() {
+  trashConfirmEl.hidden = true;
+  trashTargetKeys = [];
+}
+
+document.getElementById('trash-confirm-cancel').addEventListener('click', closeTrashConfirm);
+
+document.getElementById('trash-confirm-ok').addEventListener('click', async function () {
+  const keys = trashTargetKeys.slice();
+  if (!keys.length) return;
+  const button = this;
+  const status = document.getElementById('trash-confirm-status');
+  button.disabled = true;
+  button.textContent = '处理中…';
+  status.textContent = '';
+  try {
+    /* 批量写入要令牌：每张照片一枚，服务端先整体验一遍再动手 */
+    const tokens = await openTokens(keys);
+    const items = keys
+      .filter(function (key) { return tokens[key]; })
+      .map(function (key) { return { key: key, token: tokens[key] }; });
+    if (!items.length) throw new Error('没有拿到令牌，请刷新页面后再试');
+
+    const res = await fetch('/api/photos/trash', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session: SESSION, items: items })
+    });
+    if (res.status === 409) throw new Error('服务已经重启过，请刷新页面后再试');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const errors = data.errors || [];
+    closeTrashConfirm();
+    const moved = (data.moved || []).length;
+    /* 删除已经生效，别再用 alert 让人再按一次确定；失败原因也放进轻提示里 */
+    if (errors.length) {
+      PhotoMap.toast('已移到回收站 ' + moved + ' 张，' + errors.length + ' 张失败');
+      console.warn('移到回收站失败：', errors);
+    } else {
+      PhotoMap.toast('已移到回收站 ' + moved + ' 张');
+    }
+    version = -1;
+    await refreshNow();
+    await renderTrash();
+  } catch (err) {
+    status.textContent = '';
+    button.disabled = false;
+    button.textContent = '移到回收站';
+    alert('移到回收站失败：' + err.message);
+  }
+});
+
+/* ---------------------------------------------------------------- 添加照片 */
+
+const importEl = document.getElementById('import');
+const IMPORT_EXTS = ['.jpg', '.jpeg', '.heic', '.heif', '.png', '.tif', '.tiff',
+                     '.webp', '.dng', '.livp'];
+/* 与服务端 importer.MAX_IMPORT_BYTES / MAX_IMPORT_BATCH 对齐：
+   先在前端拦一道，省得几十 MB 白上传一次再被拒 */
+const IMPORT_MAX_BYTES = 50 * 1024 * 1024;
+const IMPORT_MAX_FILES = 50;
+
+let importFiles = [];
+let importBusy = false;
+let importCancelled = false;
+
+function extOf(name) {
+  const text = String(name || '');
+  const index = text.lastIndexOf('.');
+  return index < 0 ? '' : text.slice(index).toLowerCase();
+}
+
+function formatSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+
+function dirOf(path) {
+  return String(path || '').replace(/[\\/][^\\/]*$/, '');
+}
+
+function formatWhen(iso) {
+  const when = new Date(iso);
+  if (isNaN(when.getTime())) return '';
+  function pad(n) { return n < 10 ? '0' + n : String(n); }
+  return pad(when.getMonth() + 1) + '-' + pad(when.getDate()) +
+         ' ' + pad(when.getHours()) + ':' + pad(when.getMinutes());
+}
+
+/* 胶卷传来的 folder 是服务端 _folder_label 的结果：单根目录时是相对路径，
+   多根目录时带「根名/」前缀（同名根还带 #序号）。拆回 (root, sub)。 */
+function matchFolder(folder, roots) {
+  let text = String(folder || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!text || !roots.length) return null;
+  if (roots.length === 1) return { root: roots[0], sub: text };
+  text = text.replace(/^([^/#]+)#\d+(?=$|\/)/, '$1');   // 去掉同名根的 #序号
+  const slash = text.indexOf('/');
+  const head = slash < 0 ? text : text.slice(0, slash);
+  const rest = slash < 0 ? '' : text.slice(slash + 1);
+  const hit = roots.find(function (root) {
+    const base = String(root).replace(/\\/g, '/').replace(/\/+$/, '');
+    return base.slice(base.lastIndexOf('/') + 1) === head;
+  });
+  return hit ? { root: hit, sub: rest } : null;
+}
+
+async function fillImportRoots(preferredFolder) {
+  const select = document.getElementById('import-root');
+  let roots = FOLDER_ROOTS;
+  if (!roots.length) {
+    try {
+      const res = await fetch('/api/folders', { cache: 'no-store' });
+      roots = (await res.json()).roots || [];
+      FOLDER_ROOTS = roots;
+    } catch (err) {
+      roots = [];
+    }
+  }
+  select.innerHTML = '';
+  roots.forEach(function (root) {
+    const option = document.createElement('option');
+    option.value = root;
+    option.textContent = root;
+    option.title = root;
+    select.appendChild(option);
+  });
+
+  let chosen = null;
+  const fromMessage = matchFolder(preferredFolder, roots);
+  if (fromMessage) {
+    chosen = fromMessage;
+  } else {
+    /* 记住上次导入的位置，比每次从第一个根目录开始省事 */
+    let remembered = null;
+    try { remembered = JSON.parse(localStorage.getItem('photonmap.lastImport') || 'null'); } catch (e) {}
+    if (remembered && roots.indexOf(remembered.root) >= 0) {
+      chosen = { root: remembered.root, sub: remembered.sub || '' };
+    }
+  }
+  select.value = chosen ? chosen.root : (roots[0] || '');
+  document.getElementById('import-sub').value = chosen ? chosen.sub : '';
+}
+
+function resetImport() {
+  importEl.hidden = true;
+  importFiles = [];
+  importBusy = false;
+  importCancelled = false;
+  document.getElementById('import-list').innerHTML = '';
+  document.getElementById('import-progress').textContent = '';
+  document.getElementById('import-file').value = '';
+  const ok = document.getElementById('import-ok');
+  ok.disabled = true;
+  ok.textContent = '导入';
+  const cancel = document.getElementById('import-cancel');
+  cancel.disabled = false;
+  cancel.textContent = '取消';
+}
+
+async function openImport(msg) {
+  /* iframe 给的是当前底图基准，先折回 WGS-84：服务端只认这个基准 */
+  const point = PhotoMap.coord.convert(
+    Number(msg.lat), Number(msg.lon), 'wgs84', msg.system || 'wgs84'
+  );
+  const usable = isFinite(point.lat) && isFinite(point.lon) &&
+                 point.lat >= -90 && point.lat <= 90 && point.lon >= -180 && point.lon <= 180;
+  const text = usable ? point.lat.toFixed(6) + ', ' + point.lon.toFixed(6) : '';
+  document.getElementById('import-coord').textContent =
+    text ? text + '（WGS-84）' : '未指定，导入后进待确认';
+  document.getElementById('import-coord-input').value = text;
+
+  importFiles = [];
+  importBusy = false;
+  importCancelled = false;
+  document.getElementById('import-list').innerHTML = '';
+  document.getElementById('import-progress').textContent = '';
+  document.getElementById('import-file').value = '';
+  document.getElementById('import-ok').disabled = true;
+  document.getElementById('import-ok').textContent = '导入';
+  document.getElementById('import-cancel').disabled = false;
+  document.getElementById('import-cancel').textContent = '取消';
+
+  await fillImportRoots(msg.folder || '');
+  importEl.hidden = false;
+}
+
+/* 留空 = 不写坐标（照片进待确认队列）；填了就必须合法 */
+function readImportCoords() {
+  const text = document.getElementById('import-coord-input').value.replace(/，/g, ',').trim();
+  if (!text) return null;
+  const parts = text.split(',');
+  if (parts.length !== 2) throw new Error('坐标要写成「纬度, 经度」');
+  const lat = Number(parts[0]);
+  const lon = Number(parts[1]);
+  if (!isFinite(lat) || !isFinite(lon)) throw new Error('坐标不是数字');
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) throw new Error('坐标超出范围');
+  return { lat: lat, lon: lon };
+}
+
+function addImportFiles(fileList) {
+  const progress = document.getElementById('import-progress');
+  Array.prototype.forEach.call(fileList || [], function (file) {
+    if (importFiles.length >= IMPORT_MAX_FILES) {
+      progress.textContent = '一次最多 ' + IMPORT_MAX_FILES + ' 张，其余的请分批导入';
+      return;
+    }
+    const ext = extOf(file.name);
+    let reason = '';
+    if (IMPORT_EXTS.indexOf(ext) < 0) reason = '不支持的类型 ' + (ext || '（无扩展名）');
+    else if (file.size > IMPORT_MAX_BYTES) reason = '超过 50MB 上限';
+    else if (!file.size) reason = '空文件';
+    importFiles.push({ file: file, reason: reason, state: reason ? 'err' : '', stateText: '' });
+  });
+  renderImportList();
+}
+
+function setRowState(item, state, text) {
+  item.state = state;
+  item.stateText = text;
+  if (item.row) {
+    item.row.className = 'pm-file-row' + (state ? ' ' + state : '');
+    if (item.statusEl) item.statusEl.textContent = text;
+  }
+}
+
+function renderImportList() {
+  const host = document.getElementById('import-list');
+  host.innerHTML = '';
+  importFiles.forEach(function (item, index) {
+    const row = document.createElement('div');
+    row.className = 'pm-file-row' + (item.state ? ' ' + item.state : '');
+    item.row = row;
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = item.file.name;
+    nm.title = item.file.name;
+    const st = document.createElement('span');
+    st.className = 'st';
+    st.textContent = item.stateText || item.reason || formatSize(item.file.size);
+    item.statusEl = st;
+    row.appendChild(nm);
+    row.appendChild(st);
+    if (!importBusy) {
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'rm';
+      rm.textContent = '×';
+      rm.title = '从列表里移除';
+      rm.addEventListener('click', function () {
+        importFiles.splice(index, 1);
+        renderImportList();
+      });
+      row.appendChild(rm);
+    }
+    host.appendChild(row);
+  });
+  const ready = importFiles.filter(function (item) { return !item.reason; }).length;
+  const ok = document.getElementById('import-ok');
+  ok.disabled = !ready || importBusy;
+  ok.textContent = ready ? '导入 ' + ready + ' 张' : '导入';
+}
+
+function readFileAsBase64(file) {
+  return new Promise(function (resolve, reject) {
+    const reader = new FileReader();
+    reader.onload = function () {
+      const text = String(reader.result || '');
+      const comma = text.indexOf(',');
+      resolve(comma >= 0 ? text.slice(comma + 1) : text);
+    };
+    reader.onerror = function () { reject(new Error('读取文件失败')); };
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById('import-pick').addEventListener('click', function () {
+  document.getElementById('import-file').click();
+});
+
+document.getElementById('import-file').addEventListener('change', function () {
+  addImportFiles(this.files);
+  this.value = '';          // 清空才能再次选中同一批文件
+});
+
+document.getElementById('import-cancel').addEventListener('click', function () {
+  if (importBusy) {
+    /* 上传中点取消 = 停止后续，已经传上去的不回滚 */
+    importCancelled = true;
+    this.textContent = '停止中…';
+    this.disabled = true;
+    return;
+  }
+  resetImport();
+});
+
+document.getElementById('import-ok').addEventListener('click', async function () {
+  if (importBusy) return;
+  let point;
+  try {
+    point = readImportCoords();
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  const root = document.getElementById('import-root').value;
+  const sub = document.getElementById('import-sub').value.trim();
+  if (!root) {
+    alert('还没有照片文件夹，请先在右上角 ⚙ 里添加。');
+    return;
+  }
+  const queue = importFiles.filter(function (item) { return !item.reason; });
+  if (!queue.length) return;
+
+  importBusy = true;
+  importCancelled = false;
+  document.getElementById('import-cancel').textContent = '停止';
+  renderImportList();
+
+  const progress = document.getElementById('import-progress');
+  let done = 0;
+  let failed = 0;
+  /* 串行上传：base64 会让体积涨 37%，并发几张就能把服务端内存顶到几百 MB */
+  for (let i = 0; i < queue.length; i++) {
+    if (importCancelled) break;
+    const item = queue[i];
+    progress.textContent = '正在导入 ' + (i + 1) + '/' + queue.length;
+    setRowState(item, '', '上传中…');
+    try {
+      const data = await readFileAsBase64(item.file);
+      const payload = {
+        session: SESSION, root: root, sub: sub, name: item.file.name, data: data
+      };
+      if (point) { payload.lat = point.lat; payload.lon = point.lon; payload.system = 'wgs84'; }
+      const res = await fetch('/api/photos/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const body = await res.json().catch(function () { return {}; });
+      if (res.status === 409) throw new Error('服务已经重启过，请刷新页面后再试');
+      if (!res.ok || body.ok === false) throw new Error(body.error || ('HTTP ' + res.status));
+      done++;
+      setRowState(item, 'ok', body.name && body.name !== item.file.name
+        ? '已导入为 ' + body.name : '已导入');
+    } catch (err) {
+      failed++;
+      setRowState(item, 'err', err.message || '失败');
+    }
+  }
+
+  importBusy = false;
+  progress.textContent = '';
+  const cancel = document.getElementById('import-cancel');
+  cancel.disabled = false;
+  cancel.textContent = '取消';
+  renderImportList();
+
+  try {
+    localStorage.setItem('photonmap.lastImport', JSON.stringify({ root: root, sub: sub }));
+  } catch (e) {}
+
+  if (done) {
+    version = -1;
+    await refreshNow();
+    await renderTrash();
+  }
+  let message = '已导入 ' + done + ' 张';
+  if (failed) message += '，' + failed + ' 张没成功';
+  if (importCancelled) message += '（已停止，剩下的没有上传）';
+  alert(message);
+  /* 全成功就收起来；有失败就留着，好看清哪几张、什么原因 */
+  if (!failed) resetImport();
+});
+
+/* ---------------------------------------------------------------- 回收站 */
+
+document.getElementById('trash-head').addEventListener('click', async function (event) {
+  /* 点「清空」不要顺手把列表也展开了 */
+  if (event.target && event.target.id === 'trash-purge-all') return;
+  const list = document.getElementById('trash-list');
+  list.hidden = !list.hidden;
+  if (!list.hidden) await renderTrash();
+});
+
+/* 一键清空回收站：不可恢复，所以要再确认一次 */
+document.getElementById('trash-purge-all').addEventListener('click', async function (event) {
+  event.stopPropagation();
+  const button = this;
+  let count = 0;
+  try {
+    const res = await fetch('/api/trash', { cache: 'no-store' });
+    count = ((await res.json()).items || []).length;
+  } catch (err) {
+    alert('读取回收站失败：' + err.message);
+    return;
+  }
+  if (!count) return;
+  if (!window.confirm('清空回收站里的 ' + count + ' 张照片？这一步不可恢复。')) return;
+  button.disabled = true;
+  try {
+    const res = await fetch('/api/trash/purge-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session: SESSION })
+    });
+    const body = await res.json().catch(function () { return {}; });
+    if (!res.ok || body.ok === false) throw new Error(body.error || ('HTTP ' + res.status));
+    if (body.failed && body.failed.length) {
+      alert('已删除 ' + body.deleted + ' 张，有 ' + body.failed.length + ' 张删不掉（可能正被其它程序占用），可以再试一次。');
+    }
+    version = -1;
+    await refreshNow();
+    await renderTrash();
+  } catch (err) {
+    alert('清空失败：' + err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+/* 列表折叠时只更新计数（一次轻量 GET），展开时才渲染条目 */
+async function renderTrash() {
+  let items = [];
+  try {
+    const res = await fetch('/api/trash', { cache: 'no-store' });
+    items = (await res.json()).items || [];
+  } catch (err) {
+    return;
+  }
+  document.getElementById('trash-count').textContent = String(items.length);
+  const purgeAll = document.getElementById('trash-purge-all');
+  purgeAll.hidden = items.length === 0;
+  purgeAll.textContent = items.length > 1 ? '清空（' + items.length + '）' : '清空';
+  const list = document.getElementById('trash-list');
+  if (list.hidden) return;
+
+  list.innerHTML = '';
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = '回收站是空的';
+    list.appendChild(empty);
+    return;
+  }
+  items.forEach(function (item) {
+    const row = document.createElement('div');
+    row.className = 'trash-row';
+
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    if (item.thumb) img.src = item.thumb;
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = item.name;
+    nm.title = item.origin || item.name;
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.textContent = [dirOf(item.origin), formatWhen(item.deleted_at), formatSize(item.size)]
+      .filter(Boolean).join(' · ');
+    hint.title = item.origin || '';
+    meta.appendChild(nm);
+    meta.appendChild(hint);
+
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const restore = document.createElement('button');
+    restore.type = 'button';
+    restore.textContent = '还原';
+    const purge = document.createElement('button');
+    purge.type = 'button';
+    purge.className = 'danger';
+    purge.textContent = '彻底删除';
+
+    async function act(path, okMessage) {
+      restore.disabled = true;
+      purge.disabled = true;
+      try {
+        const res = await fetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session: SESSION, id: item.id })
+        });
+        const body = await res.json().catch(function () { return {}; });
+        if (res.status === 409) throw new Error(body.error || '原目录已经不在了，还原不回去');
+        if (!res.ok || body.ok === false) throw new Error(body.error || ('HTTP ' + res.status));
+        version = -1;
+        await refreshNow();
+        await renderTrash();
+      } catch (err) {
+        restore.disabled = false;
+        purge.disabled = false;
+        alert(okMessage + '失败：' + err.message);
+      }
+    }
+
+    restore.addEventListener('click', function () { act('/api/trash/restore', '还原'); });
+    purge.addEventListener('click', function () {
+      /* 这一步不可恢复，所以要再确认一次 */
+      if (!window.confirm('彻底删除 ' + item.name + '？这一步不可恢复。')) return;
+      act('/api/trash/purge', '删除');
+    });
+
+    acts.appendChild(restore);
+    acts.appendChild(purge);
+    row.appendChild(img);
+    row.appendChild(meta);
+    row.appendChild(acts);
+    list.appendChild(row);
+  });
+}
+
+/* Esc 关掉这两个对话框（导入进行中时不关，免得误触丢掉队列） */
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Escape') return;
+  if (!trashConfirmEl.hidden) { closeTrashConfirm(); return; }
+  if (!importEl.hidden && !importBusy) resetImport();
+});
+
+/* ---------------------------------------------------------------- 分隔条 */
+
+const splitter = document.getElementById('splitter');
+const sideDock = document.getElementById('side-dock');
+const sideRestore = document.getElementById('side-restore');
+
+/* 侧栏宽度的取值范围：
+   - 下限留 120px，够看见文件名就行，不再被 220px 卡着；
+   - 上限给地图留 32px，侧栏可以拉到几乎占满整屏。 */
+const SIDE_MIN = 120;
+const SIDE_DEFAULT = 300;
+/* 拖到这个宽度以内就吸边收起（留一点余量，拖起来不容易误触） */
+const SNAP_COLLAPSE = 64;
+
+let sideCollapsed = false;
+let lastSideWidth = SIDE_DEFAULT;
+/* 当前宽度由 JS 单独记一份，不从 DOM 反读：
+   反读要等浏览器把 CSS 变量回写到元素上，回读不及时就会把
+   拖出来的正确宽度覆盖回旧值，而且每次抬手都强制一次重排。 */
+let currentSideWidth = SIDE_DEFAULT;
+
+function sideMaxWidth() {
+  return Math.max(SIDE_MIN, window.innerWidth - 32);
+}
+
+function setSideWidth(width, remember) {
+  const w = Math.min(Math.max(Math.round(width), SIDE_MIN), sideMaxWidth());
+  currentSideWidth = w;
+  document.documentElement.style.setProperty('--side-w', w + 'px');
+  if (remember) {
+    lastSideWidth = w;
+    try { localStorage.setItem('photonmap.sideWidth', String(w)); } catch (e) {}
+  }
+  return w;
+}
+
+/* 吸边收起：侧栏宽度归零，地图铺满 */
+function collapseSide() {
+  if (!sideCollapsed) {
+    /* 收起前记住宽度，展开时原样还回来 */
+    if (currentSideWidth > 1) lastSideWidth = currentSideWidth;
+    currentSideWidth = 0;
+  }
+  sideCollapsed = true;
+  document.body.classList.add('side-collapsed');
+}
+
+function expandSide(width) {
+  sideCollapsed = false;
+  document.body.classList.remove('side-collapsed');
+  setSideWidth(width || lastSideWidth || SIDE_DEFAULT, true);
+}
+
+function toggleSidebar() {
+  if (sideCollapsed) expandSide();
+  else collapseSide();
+}
+
+(function restoreSideWidth() {
+  let saved = 0;
+  try { saved = Number(localStorage.getItem('photonmap.sideWidth')) || 0; } catch (e) {}
+  if (saved) {
+    lastSideWidth = saved;
+    setSideWidth(saved, false);
+  }
+})();
+
+/* 拖动改宽度。
+   两个要点：
+   1) 拖动期间必须让 iframe 停掉指针事件 —— 指针压在 iframe 上时，
+      父文档收不到 pointermove，拖拽当场就断，这是以前
+      「左右移动不灵活」的真正原因；
+   2) 用 Pointer Events 而不是 mouse 事件，触屏与触控板行为一致。
+   单击/双击也在 pointerup 里判，不听 click —— 拖完之后浏览器还会
+   补一个 click，拿它当单击就会莫名其妙地吸边。 */
+function startResize(event, startWidth, handlers) {
+  event.preventDefault();
+  const startX = event.clientX;
+  /* 收起状态下按下时，宽度直接以指针位置算（侧栏贴着左沿）；
+     否则以起始宽度加偏移算。 */
+  const startedCollapsed = sideCollapsed;
+  const base = startedCollapsed ? 0 : startWidth;
+  let moved = false;
+  document.body.classList.add('side-dragging');
+  try { event.target.setPointerCapture(event.pointerId); } catch (e) {}
+
+  function onMove(e) {
+    const dx = e.clientX - startX;
+    if (!moved && Math.abs(dx) > 3) moved = true;
+    if (!moved) return;
+    const w = startedCollapsed ? e.clientX : base + dx;
+    if (w <= SNAP_COLLAPSE) {
+      /* 拖到左沿：先塌到 0 给出吸边预告，抬手再正式收起 */
+      currentSideWidth = 0;
+      document.documentElement.style.setProperty('--side-w', '0px');
+      return;
+    }
+    if (sideCollapsed) {
+      sideCollapsed = false;
+      document.body.classList.remove('side-collapsed');
+    }
+    setSideWidth(w, false);
+  }
+
+  function onUp() {
+    document.body.classList.remove('side-dragging');
+    document.removeEventListener('pointermove', onMove);
+    document.removeEventListener('pointerup', onUp);
+    document.removeEventListener('pointercancel', onUp);
+    if (!moved) {
+      handlers.tap();
+      return;
+    }
+    const current = currentSideWidth;
+    if (current <= 1) {
+      /* 吸到左沿：正式收起，回到拖动前的宽度 */
+      lastSideWidth = base || lastSideWidth;
+      collapseSide();
+    } else {
+      setSideWidth(current, true);
+    }
+  }
+
+  document.addEventListener('pointermove', onMove);
+  document.addEventListener('pointerup', onUp);
+  document.addEventListener('pointercancel', onUp);
+}
+
+/* 单击与双击的判定：两次按下间隔在 320ms 内算双击。
+   分隔条的单击是吸边，双击是回到默认宽度。 */
+function tapCounter(handlers) {
+  let count = 0;
+  let timer = null;
+  return function tap() {
+    count += 1;
+    if (count >= 2) {
+      clearTimeout(timer);
+      timer = null;
+      count = 0;
+      handlers.double();
+      return;
+    }
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      timer = null;
+      count = 0;
+      handlers.single();
+    }, 320);
+  };
+}
+
+const splitterTap = tapCounter({
+  single: function () { toggleSidebar(); },
+  double: function () { expandSide(SIDE_DEFAULT); },
+});
+
+splitter.addEventListener('pointerdown', function (event) {
+  if (event.button !== 0) return;
+  startResize(event, currentSideWidth, {
+    tap: splitterTap,
+  });
+});
+
+/* 键盘也能调：分隔条聚焦后用左右方向键改宽度 */
+splitter.addEventListener('keydown', function (event) {
+  const step = event.shiftKey ? 40 : 12;
+  let next = null;
+  if (event.key === 'ArrowLeft') next = (sideCollapsed ? 0 : lastSideWidth) - step;
+  else if (event.key === 'ArrowRight') next = (sideCollapsed ? 0 : lastSideWidth) + step;
+  if (next === null) return;
+  event.preventDefault();
+  if (next <= SNAP_COLLAPSE) collapseSide();
+  else expandSide(next);
+});
+
+/* 侧栏头部的「靠边」按钮：单击就把侧栏贴到左沿收起 */
+sideDock.addEventListener('click', function () {
+  collapseSide();
+});
+
+/* 收起后左沿的把手：单击拉回来，拖动则直接定宽度 */
+sideRestore.addEventListener('pointerdown', function (event) {
+  if (event.button !== 0) return;
+  startResize(event, 0, {
+    tap: function () { expandSide(); },
+  });
+});
+
+/* 窗口尺寸变了，之前记住的宽度可能超范围，重新夹一次 */
+window.addEventListener('resize', function () {
+  if (sideCollapsed) return;
+  setSideWidth(lastSideWidth, false);
+});
+
+/* ---------------------------------------------------------------- 轮询 */
+
+let videoThumb = null;
+
+/* 视频首帧截好后：替换侧栏里所有该 key 的图片，并通知地图 iframe 换标记图标 */
+function handleVideoThumb(key, thumb, marker) {
+  const selector = 'img[data-pm-key="' + (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]';
+  document.querySelectorAll(selector).forEach(function (img) {
+    img.src = thumb;
+  });
+  postToFrame({ type: 'photonmap:thumb-ready', key: key, thumb: thumb, marker: marker });
+}
+
+async function refreshNow() {
+  const res = await fetch('/api/photos', { cache: 'no-store' });
+  const data = await res.json();
+  if (data.version !== version) {
+    version = data.version;
+    PHOTOS = data.photos || [];
+    PENDING = data.pending || [];
+    PHOTO_SYSTEM = data.system || 'wgs84';
+    renderLists();
+    if (!videoThumb) {
+      videoThumb = new PhotoMap.VideoThumb(PHOTOS, {
+        session: SESSION,
+        onThumb: handleVideoThumb,
+      });
+    } else {
+      videoThumb.setPhotos(PHOTOS);
+    }
+    await loadGroups();
+  }
+}
+
+async function poll() {
+  try {
+    await refreshNow();
+  } catch (err) {
+    /* 服务暂时不可用，等下一轮 */
+  }
+  setTimeout(poll, POLL_MS);
+}
+
+buildTabs();
+frame.addEventListener('load', function () {
+  /* iframe 重新载入（首次打开、切引擎）后重放已注册的地理文件 */
+  loadGeoFiles();
+});
+frame.src = engineSrc(currentEngine);
+loadGeoFiles();
+poll();
+
+/* 页面关闭 / 跳走时通知本地服务，启动器据此退出（刷新会立刻重连，不会误杀） */
+window.addEventListener('pagehide', function () {
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/api/bye?session=' + encodeURIComponent(SESSION));
+    }
+  } catch (e) {}
+});
+
+})();

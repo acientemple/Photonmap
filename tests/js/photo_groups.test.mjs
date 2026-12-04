@@ -8,7 +8,7 @@
  *      ├─ ▸ 某个文件夹（135 张） ← 二级，点开才看到照片
  *      └─ ▸ 另一个文件夹（61 张）
  *
- * 这里把 shell.html 里渲染照片列表的那段逻辑抠出来，配最小 DOM 桩件
+ * 这里把 shell.js 里渲染照片列表的那段逻辑抠出来，配最小 DOM 桩件
  * 跑一遍，验证：一级块默认收起、展开才建文件夹节点、各文件夹的展开
  * 状态照旧记住、重画后一级块仍按记住的状态展开。
  */
@@ -21,7 +21,8 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SHELL = path.join(HERE, '..', '..', 'photonmap', 'templates', 'shell.html');
+// 壳页面的脚本 2026-12-04 从 shell.html 搬到了独立的 shell.js
+const SHELL = path.join(HERE, '..', '..', 'photonmap', 'templates', 'shell.js');
 
 /* ---------------------- 够用的 DOM 桩件 ---------------------- */
 
@@ -101,7 +102,7 @@ function loadLists(photos, storageSeed) {
   const html = fs.readFileSync(SHELL, 'utf8');
   const start = html.indexOf('/* ---------------------------------------------------------------- 侧栏 */');
   const end = html.indexOf('/* ---------------------------------------------------------------- 待确认照片批量操作 */');
-  assert.ok(start > 0 && end > start, 'shell.html 里找不到侧栏渲染那一段');
+  assert.ok(start > 0 && end > start, 'shell.js 里找不到侧栏渲染那一段');
 
   /* 只取到 renderLists 为止：后面的批量操作用到别的外部函数 */
   const source = html.slice(start, end);

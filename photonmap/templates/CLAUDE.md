@@ -118,4 +118,12 @@
 - **静态导出模式没有服务端**，`mount()` 的 `opts.persist` 为假时按钮就地解析文件、临时画在地图上（`persist: true` 由四个 serve 模板传入 —— 以前 google_maps.html 漏传，Google 引擎下的导入只临时生效，这一轮补上了）。
 - **改了 `templates/` 后要重启 serve 才生效**：`install_static_files()` 在启动时把资源复制到工作目录，运行中的服务不会自动同步。
 - **静态资源清单只有一份**：`exporters/html_base.STATIC_ASSETS` 与 `live.install_static_files()` 共用同一个常量，加新前端资源时只改这一处。
-- `shell.html` 的内联脚本有语法体检（`tests/test_shell_html.py`，把内联脚本抠出来用 `node --check` 过一遍）——页面脚本里一个逗号写错，整段就静默失效。
+- **壳页面的脚本在 `shell.js` 里，不在 `shell.html` 里**（2026-12-04 搬出来的）：三千多行内联
+  在 HTML 里，改代码要在模板里翻、也没法单测。现在：
+  - `shell.html` 只剩结构 + 一个 `<script type="application/json" id="pm-config">` 配置块；
+  - `shell.js` 是可执行脚本，IIFE 包起来，读 `pm-config` 拿配置。
+  - **配置别放 `data-*` 属性上**：HTML 属性会把 JSON 里的引号转义成 `&quot;`，值被截断，
+    `JSON.parse` 直接报错。要放 JSON 就用 `application/json` 的 script 块（内容不参与 HTML 转义）。
+  - 语法体检在 `tests/test_shell_html.py`（`node --check` 过 `shell.js`）；
+    `tests/js/photo_groups.test.mjs` 与 `tests/js/sidebar.test.mjs` 从 `shell.js` 抠代码段。
+  - 端到端验证：`tools/e2e_shell_split.mjs`（真实浏览器查配置读到了、页面没报错、iframe 正常）。

@@ -1,6 +1,6 @@
 /* 侧栏分隔条的拖动与吸边逻辑。
  *
- * shell.html 里的分隔条用的是 Pointer Events + setPointerCapture，
+ * shell.js 里的分隔条用的是 Pointer Events + setPointerCapture，
  * 这套东西用普通的 DOM 桩件测不了（要模拟捕获、坐标、指针序列）。
  * 这里把 shell.html 里那一段逻辑抠出来，配一个够用的桩件，
  * 按真实的指针序列驱动一遍：
@@ -19,7 +19,8 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SHELL = path.join(HERE, '..', '..', 'photonmap', 'templates', 'shell.html');
+// 壳页面的脚本 2026-12-04 从 shell.html 搬到了独立的 shell.js
+const SHELL = path.join(HERE, '..', '..', 'photonmap', 'templates', 'shell.js');
 
 /* ---------------------- 够用的 DOM 桩件 ---------------------- */
 
@@ -134,7 +135,7 @@ function loadSidebar() {
   const html = fs.readFileSync(SHELL, 'utf8');
   const start = html.indexOf('/* ---------------------------------------------------------------- 分隔条 */');
   const end = html.indexOf('/* ---------------------------------------------------------------- 轮询 */');
-  assert.ok(start > 0 && end > start, 'shell.html 里找不到分隔条那一段');
+  assert.ok(start > 0 && end > start, 'shell.js 里找不到分隔条那一段');
 
   let source = html.slice(start, end);
   /* 桩件里这些外部依赖用不到，替掉，免得找不到符号 */

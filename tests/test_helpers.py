@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -58,13 +59,34 @@ def _open_token(base: str, key: str, session: str) -> str:
         return json.loads(res.read().decode("utf-8"))["token"]
 
 
+def _shell_source(base: str) -> str:
+    """取壳页面的全部源码：HTML + shell.js。
+
+    2026-12-04 起壳页面的脚本搬到了独立的 shell.js，HTML 里只剩结构。
+    断言逻辑（引擎切换、凭据别名）时两边拼起来看，哪边都覆盖得到。
+    """
+    with urllib.request.urlopen(base + "/") as res:
+        html = res.read().decode("utf-8")
+    with urllib.request.urlopen(base + "/files/shell.js") as res:
+        js = res.read().decode("utf-8")
+    return html + "\n" + js
+
+
 def _shell_engines(base: str) -> dict:
-    """从壳页面里解析出引擎列表。"""
+    """从壳页面里解析出引擎列表。
+
+    配置放在 <script type="application/json" id="pm-config"> 里
+    （2026-12-04 起，壳页面的脚本搬到了独立的 shell.js，
+    常量不再内联在 HTML 里）。
+    """
     with urllib.request.urlopen(base + "/") as res:
         shell = res.read().decode("utf-8")
-    marker = "const ENGINES = "
-    start = shell.index(marker) + len(marker)
-    return {e["id"]: e for e in json.loads(shell[start:shell.index(";", start)])}
+    match = re.search(
+        r'<script type="application/json" id="pm-config">(.*?)</script>', shell, re.S
+    )
+    assert match, "壳页面里找不到 pm-config 配置块"
+    config = json.loads(match.group(1))
+    return {e["id"]: e for e in config["engines"]}
 
 
 def _group_tokens(base: str, group_id: str, session: str) -> dict:

@@ -41,7 +41,9 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
   住在 `common.py` —— 留在 `live.py` 会让 api 反向依赖 live，成环。
   路由分发（`do_GET` / `do_POST`）与响应发送（`_send_*`）仍在 `live.py`。
 - `photonmap/exporters/` — KML、GeoJSON、Leaflet/Google/百度/高德 HTML 导出器
-- `photonmap/templates/` — 前端页面与 `photo_map.js`（与 Python 无关的静态资源）
+- `photonmap/templates/` — 前端页面与 `photo_map.js` / `shell.js`（与 Python 无关的静态资源）。
+  壳页面的脚本已从 `shell.html` 搬到 `shell.js`；配置走 `<script type="application/json">`
+  块，**别放 `data-*` 属性**（HTML 属性会转义 JSON 里的引号，值会被截断）
 - `photonmap/cloud/` — 网络相册接入（`yike.py`：一刻相册只读客户端）
 - `photonmap/interactive.py` — 交互式菜单（双击 CLI exe 的入口）；只收集参数，干活还是 `cli.py` 的子命令
 - `photonmap/folder_picker.py` — 自绘的文件夹选择窗口（列盘符）；系统 `askdirectory` 左侧不列盘符

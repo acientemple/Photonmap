@@ -17,7 +17,7 @@ TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # 静态资源：模板里用相对路径引用，导出时复制到输出目录；
 # serve 模式复制同一份清单（live.install_static_files），两处必须一致。
-STATIC_ASSETS = ("photo_map.js", "photo_map.css", "geo_import.js")
+STATIC_ASSETS = ("photo_map.js", "photo_map.css", "geo_import.js", "shell.js")
 # STATIC_FILES 是 STATIC_ASSETS 的别名，不是副本：导出侧与 serve 侧共用同一份清单，
 # 别重新赋值（那会让两边悄悄分叉）。
 STATIC_FILES = STATIC_ASSETS

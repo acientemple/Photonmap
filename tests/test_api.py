@@ -27,6 +27,7 @@ from photonmap.server import (
     build_server,
 )
 from test_helpers import (
+    _shell_source,
     TILES,
     _get_json,
     _group_tokens,
@@ -59,8 +60,7 @@ def test_server_serves_page_and_api(photo_dir, tmp_path):
     try:
         base = f"http://127.0.0.1:{server.server_address[1]}"
 
-        with urllib.request.urlopen(base + "/") as res:
-            shell = res.read().decode("utf-8")
+        shell = _shell_source(base)
         assert "照片地图" in shell
         assert "id=\"tabs\"" in shell
         assert "/map/" in shell

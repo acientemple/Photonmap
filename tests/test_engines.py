@@ -27,6 +27,7 @@ from photonmap.server import (
     build_server,
 )
 from test_helpers import (
+    _shell_source,
     TILES,
     _get_json,
     _group_tokens,
@@ -409,8 +410,7 @@ def test_shell_has_amap_js_key_inputs(photo_dir, tmp_path):
     thread.start()
     try:
         base = f"http://127.0.0.1:{server.server_address[1]}"
-        with urllib.request.urlopen(base + "/") as res:
-            shell = res.read().decode("utf-8")
+        shell = _shell_source(base)
         assert 'id="key-amap-js"' in shell
         assert 'id="key-amap-js-code"' in shell
         # 百度凭据名的别名：ak -> baidu（历史键 photonmap.key.baidu）
