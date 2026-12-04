@@ -100,6 +100,20 @@ def test_detects_local_paths():
     assert "路径" in hits[0][0], f"标签不对：{hits}"
 
 
+def test_ignores_generic_user_path_wording():
+    """``C:\\Users\\…\\Temp`` 这种泛指写法不算泄漏。
+
+    文档里说明「用户目录长什么样」时会这么写 —— 它没有抖出任何人的
+    真实用户名，不该报警，否则误报多了就没人看这个检查了。
+    """
+    ellipsis = chr(8230)
+    sample = "C:" + chr(92) + "Users" + chr(92) + ellipsis + chr(92) + "Temp"
+    assert scan_text(f"路径形如 {sample}") == []
+
+    dots = "C:" + chr(92) + "Users" + chr(92) + "..." + chr(92) + "Temp"
+    assert scan_text(f"路径形如 {dots}") == []
+
+
 def test_worktree_has_no_hardcoded_local_paths():
     """工作树里不该有硬编码的本机路径。
 
