@@ -112,6 +112,24 @@ Jinja2，改坏了平时没感觉，只有打开那个引擎的页面时才炸�
 
 推送到 GitHub 会自动跑 CI（pytest 多 Python 版本、前端测试、打包校验、密钥扫描）。
 
+## 发版同步
+
+改好四处版本号、提交并打 `v<版本>` tag、构建出绿色版与安装版之后，用一条命令同步两端：
+
+```bash
+set GITEE_TOKEN=<你的 Gitee 私人令牌>
+python tools/release_sync.py --version <版本> --dry-run   # 只看计划：完全离线、不写任何东西
+python tools/release_sync.py --version <版本>             # 实际执行
+```
+
+脚本会先校验四处版本号一致、tag 指向 HEAD、`dist/` 下两个包齐全，然后推 `origin`（GitHub）
+与 `gitee`（SSH remote）的 main/tag，创建或更新两端 Release 并上传资产，最后从 Gitee 下载
+回传做 SHA-256 比对。重跑安全：已存在且大小一致的附件直接跳过，`--force` 可强制覆盖。
+
+Release 说明默认取 `tmp/release_notes_v<版本>.md`（`tmp/` 已被 git 忽略），没写就按
+`git log` 生成简版。`--skip-github` / `--skip-gitee` / `--skip-git` 可以只跑其中一段。
+令牌只从环境变量读取，不会写进任何文件或日志。
+
 ## 说明
 
 - 照片坐标一律以 **WGS-84** 存储，只在展示时按底图基准换算成 GCJ-02 / BD-09

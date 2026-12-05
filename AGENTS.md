@@ -15,6 +15,13 @@ PhotonMap：把带 GPS 的照片/视频导出成地图文件（KML/KMZ、GeoJSON
 - Build: `.\build_exe.ps1` → `dist/PhotonMap/`（onedir，含 ffmpeg）
 - 安装包: `packaging\build_installer.ps1`（需 Inno Setup 6；版本号只认 `packaging/photonmap.iss`
   的 `MyAppVersion`，脚本从那里读，别在别处再写一份）
+- 发版同步：`GITEE_TOKEN=<令牌> .venv/Scripts/python.exe tools/release_sync.py --version <版本>`
+  （先加 `--dry-run` 预览：完全离线、不联网不写）。脚本校验四处版本号一致、tag 指向 HEAD、
+  dist 下两个包齐全，推 `origin` / `gitee` 的 main 与 tag，创建或更新两端 Release 并上传
+  绿色版 + 安装版，最后从 Gitee 下载回传校验 sha256。重跑安全：同名同大小附件跳过，
+  `--force` 强制覆盖。`--skip-github` / `--skip-gitee` / `--skip-git` 可只跑一端。
+  Gitee 走 `gitee` SSH remote（`git@gitee.com:gastation/Photonmap.git`）与 OpenAPI
+  `attach_files`；令牌只从环境变量读，绝不写进仓库、命令行参数或日志。
 - Test: `.venv/Scripts/python.exe -m pytest -q`
 - JS 测试: `node --test tests/js/geo_import.test.mjs`
 - **没有 lint / format 配置** —— 不要臆造 `ruff` / `black` 命令。
