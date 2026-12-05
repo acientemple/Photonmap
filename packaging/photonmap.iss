@@ -1,11 +1,11 @@
 ; -*- coding: utf-8 -*-
 ; PhotonMap 安装脚本（Inno Setup 6）
 ; 用法：ISCC.exe packaging\photonmap.iss
-; 输出：dist\PhotonMap_Setup_0.2.0.exe
+; 输出：dist\PhotonMap_Setup_<MyAppVersion>.exe（版本号只在本文件的 MyAppVersion 定义）
 
 #define MyAppName "PhotonMap"
 #define MyAppDisplayName "PhotonMap 照片地图"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "BaiduDock"
 #define MyAppExeName "PhotonMap.exe"
 #define MyAppIcon "app.ico"
