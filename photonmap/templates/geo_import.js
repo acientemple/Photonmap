@@ -21,8 +21,6 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  /* TODO(Task 5-6): readKmz / createLayer / mount */
-
   var ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
   /* HTML 那边额外认的实体（比 XML 预定义多一个 nbsp） */
