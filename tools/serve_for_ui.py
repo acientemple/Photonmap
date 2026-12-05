@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,19 +28,33 @@ TILES = [
 
 def make_photos(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
-    for folder in ("2024春/西湖", "2024夏/青岛"):
+    # 两个文件夹配不同的海拔与拍摄时间：
+    # 统计面板要验总里程、爬升、时间跨度，数据得「有变化」才有意义。
+    for folder, altitude, month, day in (
+        ("2024春/西湖", 12, 4, 5),
+        ("2024夏/青岛", 88, 7, 20),
+    ):
         d = root / folder
         d.mkdir(parents=True, exist_ok=True)
         for i in range(3):
             img = Image.new("RGB", (640, 480), (40 + i * 20, 90, 160))
             exif = {
                 "0th": {piexif.ImageIFD.Orientation: 6},
+                # 拍摄时间：按 i 递增，否则时间跨度恒为 0
+                "Exif": {
+                    piexif.ExifIFD.DateTimeOriginal: (datetime(2024, month, day, 9 + i, 30, 0)
+                                                      .strftime("%Y:%m:%d %H:%M:%S")),
+                },
                 # 给每张照片一个位置，好让它进「已定位」并按文件夹分组
                 "GPS": {
                     piexif.GPSIFD.GPSLatitudeRef: "N",
-                    piexif.GPSIFD.GPSLatitude: ((30, 1), (15, 1), (0, 1)),
+                    # 经纬度逐张递增，否则总里程恒为 0，验不出轨迹统计
+                    piexif.GPSIFD.GPSLatitude: ((30, 1), (15 + i, 1), (0, 1)),
                     piexif.GPSIFD.GPSLongitudeRef: "E",
-                    piexif.GPSIFD.GPSLongitude: ((120, 1), (10, 1), (0, 1)),
+                    piexif.GPSIFD.GPSLongitude: ((120, 1), (10 + i, 1), (0, 1)),
+                    # 海拔（米）：给每张不同的值，爬升/下降才算得出来
+                    piexif.GPSIFD.GPSAltitudeRef: 0,
+                    piexif.GPSIFD.GPSAltitude: (altitude + i * 30, 1),
                 },
             }
             img.save(d / f"p{i}.jpg", exif=piexif.dump(exif))

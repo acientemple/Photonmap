@@ -361,3 +361,70 @@ def test_photo_search_expands_matches_without_persisting_state():
         "筛选期间的展开状态被写回了本地存储"
     assert "if (!filtering) setGroupsOpen(groupBox.open);" in html, \
         "筛选期间一级块的展开状态被写回了本地存储"
+
+
+def test_stats_panel_structure_and_fields():
+    """侧栏要有统计面板，包含轨迹与海拔两组指标。"""
+    html = _shell_sources()
+    assert 'id="stats-block"' in html, "侧栏没有统计面板"
+    # 轨迹：总里程、时间跨度、拍摄时长
+    for field in ("stat-distance", "stat-span", "stat-duration"):
+        assert f'id="{field}"' in html, f"统计面板缺少 {field}"
+    # 海拔：最高、最低、平均、累计爬升
+    for field in ("stat-alt-max", "stat-alt-min", "stat-alt-avg", "stat-alt-gain"):
+        assert f'id="{field}"' in html, f"统计面板缺少 {field}"
+
+
+def test_stats_use_existing_altitude_and_distance_helpers():
+    """统计要用现成的海拔字段与距离公式，不要另写一套。
+
+    海拔已经在读 EXIF 时解析进 PhotoRecord.altitude，也随 photo_row
+    传到了前端 —— 统计面板只是把它显示出来，不该重新去解析 EXIF。
+    """
+    html = _shell_sources()
+    assert "function altitudeStats" in html, "没有海拔统计函数"
+    assert "function trackStats" in html, "没有轨迹统计函数"
+    assert "function distanceM" in html, "没有距离计算函数"
+    # 轨迹统计要复用 distanceM，而不是自己再写一遍球面距离
+    assert "distanceM(points[i - 1].lat" in html, \
+        "轨迹统计没有复用 distanceM"
+
+
+def test_stats_ignore_missing_altitude_instead_of_treating_as_zero():
+    """没有海拔的照片要单独计数，不能当成海拔 0 米。
+
+    Number(null) 是 0 而不是 NaN —— 直接 Number() 会把「没数据」
+    当成「在海平面上」，把最低海拔和平均海拔都拉下来。
+    """
+    html = _shell_sources()
+    assert "p.altitude === null" in html, \
+        "海拔统计没有排除 null 值"
+    assert "missing += 1" in html, "没有统计缺少海拔的照片数"
+
+
+def test_stats_gauge_uses_original_order_not_sorted_heights():
+    """累计爬升要按拍摄顺序算，不能按高度排序后算。
+
+    排完序高度只增不减，下降就没了 —— 「先爬到 800 再下到 100」
+    的爬升是 700，不是净高差 100。
+    """
+    html = _shell_sources()
+    assert "const raw = []" in html, \
+        "海拔统计没有保留原始顺序的高度序列"
+    assert "if (diff > 0) gain += diff;" in html, \
+        "累计爬升没有按向上增量累加"
+    assert "else loss -= diff;" in html, \
+        "累计下降没有按向下增量累加"
+
+
+def test_stats_panel_is_not_affected_by_photo_filter():
+    """统计基于全部照片，不随筛选词变化。
+
+    统计是全局概览；筛选只是浏览手段。要是统计跟着筛选变，
+    「总里程」就成了「当前筛选出的里程」，容易让人误解。
+    """
+    html = _shell_sources()
+    assert "renderStats(PHOTOS);" in html, \
+        "统计没有基于全部照片计算"
+    assert "renderStats(shownPhotos)" not in html, \
+        "统计不应跟着筛选结果变"

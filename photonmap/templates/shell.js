@@ -859,6 +859,186 @@ function setGroupsOpen(open) {
  * ------------------------------------------------------------------ */
 
 /* 能参与播放的照片：既有坐标又有拍摄时间。 */
+/* ---------------------------------------------------------------- 海拔与轨迹统计 */
+
+/* 海拔统计：只在有海拔数据的照片上算。
+   相机不写 GPS 海拔是很常见的（尤其手机网络定位的照片），
+   所以「有多少张没有海拔」本身也是有用的信息。 */
+function altitudeStats(photos) {
+  const values = [];
+  /* raw 只收「有海拔且有拍摄时间」的照片：
+     爬升/下降是沿着时间走的，没有拍摄时间的照片排在哪里都是随意的
+     （服务端把没时间的排在最后），把它们算进去会算出假的高差。 */
+  const raw = [];
+  let missing = 0;
+  (photos || []).forEach(function (p) {
+    /* null/undefined 要先单独排掉：Number(null) 是 0 而不是 NaN，
+       直接 Number() 会把「没有海拔」当成「海拔 0 米」，
+       把最低海拔拉下来。 */
+    if (p.altitude === null || p.altitude === undefined || p.altitude === '') {
+      missing += 1;
+      return;
+    }
+    const alt = Number(p.altitude);
+    if (!isFinite(alt)) {
+      missing += 1;
+      return;
+    }
+    values.push(alt);
+    if (parseTakenAt(p.taken_at) !== null) raw.push(alt);
+  });
+  if (!values.length) {
+    return { count: 0, missing: missing, min: null, max: null, avg: null, gain: null, loss: null };
+  }
+  const sum = values.reduce(function (acc, v) { return acc + v; }, 0);
+  /* 爬升与下降按**原始顺序**（照片在列表里的顺序 = 拍摄时间顺序）算，
+     不能按高度排序后再算 —— 排完序高度只增不减，下降就没了。
+     「先爬到 800 再下到 100」应该是爬升 700、下降 700，
+     而不是净高差 100：这才是「走了多少山路」的意思。 */
+  let gain = 0;
+  let loss = 0;
+  for (let i = 1; i < raw.length; i += 1) {
+    const diff = raw[i] - raw[i - 1];
+    if (diff > 0) gain += diff;
+    else loss -= diff;
+  }
+  const sorted = values.slice().sort(function (a, b) { return a - b; });
+  return {
+    count: values.length,
+    missing: missing,
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+    avg: sum / values.length,
+    gain: gain,
+    loss: loss
+  };
+}
+
+/* 两点间的球面距离（米）。大圆距离，够用了。
+   放在这儿是因为轨迹统计要用它，而统计函数得和别的代码段
+   一起被测试抽出来 —— 放在段外的话单测里会找不到这个函数。 */
+function distanceM(lat1, lon1, lat2, lon2) {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/* 把 "YYYY-MM-DD HH:MM:SS" 解析成毫秒时间戳。
+   没有时间的照片返回 null —— EXIF 里没有拍摄时间很常见。 */
+function parseTakenAt(text) {
+  if (!text) return null;
+  const stamp = Date.parse(String(text).replace(' ', 'T'));
+  return isFinite(stamp) ? stamp : null;
+}
+
+/* 轨迹统计：总里程、时间跨度、拍摄时长。
+   photos 要按拍摄时间排好序（服务端的行本来就是这个顺序）。 */
+function trackStats(photos) {
+  const points = [];
+  (photos || []).forEach(function (p) {
+    const lat = Number(p.lat);
+    const lon = Number(p.lon);
+    const time = parseTakenAt(p.taken_at);
+    if (!isFinite(lat) || !isFinite(lon) || time === null) return;
+    points.push({ lat: lat, lon: lon, time: time });
+  });
+  if (!points.length) {
+    return { count: 0, distanceKm: 0, spanDays: 0, durationHours: 0, first: null, last: null };
+  }
+  points.sort(function (a, b) { return a.time - b.time; });
+  let meters = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    meters += distanceM(points[i - 1].lat, points[i - 1].lon, points[i].lat, points[i].lon);
+  }
+  const first = points[0].time;
+  const last = points[points.length - 1].time;
+  return {
+    count: points.length,
+    distanceKm: meters / 1000,
+    spanDays: (last - first) / 86400000,
+    durationHours: (last - first) / 3600000,
+    first: first,
+    last: last
+  };
+}
+
+/* 数字格式化：带单位，保留合适的小数位。
+   空的/无效的值统一显示成「—」，别显示 "NaN m"。 */
+function formatMetric(value, unit, digits) {
+  if (value === null || value === undefined || !isFinite(value)) return '—';
+  return Number(value).toFixed(digits) + (unit ? ' ' + unit : '');
+}
+
+/* 距离：米以下显示米，之上显示公里 */
+function formatDistance(km) {
+  if (!isFinite(km)) return '—';
+  if (km < 1) return Math.round(km * 1000) + ' m';
+  if (km < 100) return km.toFixed(2) + ' km';
+  return Math.round(km) + ' km';
+}
+
+/* 时长：按跨度给不同的精度 —— 几分钟和几十天不该用同一个格式 */
+function formatDuration(hours) {
+  if (!isFinite(hours) || hours <= 0) return '—';
+  if (hours < 1) return Math.round(hours * 60) + ' 分钟';
+  if (hours < 48) return hours.toFixed(1) + ' 小时';
+  return (hours / 24).toFixed(1) + ' 天';
+}
+
+/* 天数：说「跨了几天」比说「多少小时」直观 */
+function formatSpan(days) {
+  if (!isFinite(days) || days <= 0) return '—';
+  if (days < 1) return Math.round(days * 24) + ' 小时';
+  return days.toFixed(days < 10 ? 1 : 0) + ' 天';
+}
+
+/* 把统计结果填进面板。photos 是已定位的照片（未筛选的全局集合）。 */
+function renderStats(photos) {
+  const alt = altitudeStats(photos);
+  const track = trackStats(photos);
+
+  const set = function (id, text) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+
+  /* 没有任何可用的点时显示「—」而不是「0 m」：
+     「没有数据」和「里程真的是 0」是两回事，别混。 */
+  const hasTrack = track.count > 0;
+  set('stat-distance', hasTrack ? formatDistance(track.distanceKm) : '—');
+  set('stat-span', hasTrack ? formatSpan(track.spanDays) : '—');
+  set('stat-duration', hasTrack ? formatDuration(track.durationHours) : '—');
+
+  set('stat-alt-max', formatMetric(alt.max, 'm', 1));
+  set('stat-alt-min', formatMetric(alt.min, 'm', 1));
+  set('stat-alt-avg', formatMetric(alt.avg, 'm', 1));
+  set('stat-alt-gain', formatMetric(alt.gain, 'm', 0));
+
+  /* 没海拔数据时说明原因，而不是留一堆「—」让人猜 */
+  const altGroup = document.getElementById('stats-altitude');
+  if (altGroup) altGroup.hidden = alt.count === 0;
+
+  const note = document.getElementById('stats-note');
+  if (note) {
+    const notes = [];
+    if (alt.count === 0) {
+      notes.push('这些照片的 EXIF 里没有海拔数据，无法统计海拔。');
+    } else if (alt.missing > 0) {
+      /* 说清「只影响海拔那一组」，免得看着像整份统计都不可信 */
+      notes.push('海拔统计基于 ' + alt.count + ' 张有海拔数据的照片，其余 '
+        + alt.missing + ' 张未计入。');
+    }
+    if (track.count === 0) {
+      notes.push('缺少拍摄时间，无法计算轨迹里程。');
+    }
+    note.textContent = notes.join(' ');
+    note.hidden = notes.length === 0;
+  }
+}
+
 /* ---------------------------------------------------------------- 按文件名筛选 */
 
 /* 当前筛选词（空串 = 不筛选）。放在模块级，renderLists 直接读它。 */
@@ -1101,6 +1281,11 @@ function renderLists() {
     if (groupBox.open) fillGroups();
   });
   list.appendChild(groupBox);
+
+  /* 统计面板跟着数据一起更新。
+     用的是全部照片而不是筛选后的：统计是全局概览，
+     筛选只是浏览手段，不该让「总里程」随筛选词变。 */
+  renderStats(PHOTOS);
 }
 
 /* ---------------------------------------------------------------- 按文件名筛选：交互 */
@@ -1333,15 +1518,6 @@ let mergeByPlace = false;
 let GROUP_ROWS = [];
 /* 用户手动把任意几段合成一组（相册之间其实在同一地点时，只有人知道） */
 let MANUAL_MERGES = [];
-
-function distanceM(lat1, lon1, lat2, lon2) {
-  const rad = Math.PI / 180;
-  const dLat = (lat2 - lat1) * rad;
-  const dLon = (lon2 - lon1) * rad;
-  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
 
 /* 把「有待确认照片」的时间簇整理成侧栏要显示的行 */
 function buildGroupRows(actionable) {
