@@ -53,17 +53,23 @@ jobs:
         run: python -m pytest -q
 
   frontend:
-    name: 前端测试与模板校验
+    name: 前端测试、模板校验与端到端
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
 
+      # e2e 脚本用 Node 自带的全局 WebSocket 连 CDP（不装 puppeteer），
+      # 全局 WebSocket 要 Node 22+ —— Node 20 下会直接 undefined。
       - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
 
-      # 前端测试不需要装 Python 依赖，纯 node --test
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # 前端单测纯 node --test，不需要 Python 依赖
       - name: node --test
         run: node --test tests/js/*.test.mjs
 
@@ -77,6 +83,18 @@ jobs:
         run: |
           python -m pip install --quiet "Jinja2>=3.1" "Pillow>=10.0" "pillow-heif>=0.16"
           python tools/check_templates.py
+
+      # 端到端：真实浏览器 + 真实 serve 实例，验证单测覆盖不到的交互链路
+      # （侧栏折叠、搜索、导入、轨迹播放、统计面板…）。
+      # ubuntu-latest 预装 google-chrome，run_e2e.mjs 会自动探测；
+      # 服务脚本要 piexif 造夹具照片，所以要装 dev 依赖。
+      - name: 安装端到端依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: 端到端测试（9 个脚本）
+        run: node tools/run_e2e.mjs
 
   package:
     name: 打包可用性检查

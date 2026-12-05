@@ -85,7 +85,28 @@ async function evaluate(expression) {
   return out.result.value;
 }
 
-/* 1) 侧栏的播放按钮 */
+/* 1) 侧栏的播放按钮。
+   先主动造一批「有坐标、无拍摄时间」的照片当作前提 —— 不能再假设夹具
+   天生没有时间：夹具后来为统计面板补了拍摄时间，`tourablePhotos()` 就不再是 0，
+   直接断言会把「脚本与夹具脱节」误报成功能回归。自己构造前提才稳。 */
+const noTime = await evaluate(`(() => {
+  const base = [];
+  for (let i = 0; i < 3; i++) {
+    base.push({
+      key: 'notime' + i, name: 'notime' + i + '.jpg', title: 'notime' + i + '.jpg',
+      lat: 30.0 + i, lon: 120.0 + i,
+      status: 'located', kind: 'photo'
+      /* 故意不给 taken_at：排不出先后，就不该能播放 */
+    });
+  }
+  window.__photonmap.setPhotos(base);
+  return {
+    photos: window.__photonmap.photos.length,
+    tourable: window.__photonmap.tourablePhotos().length
+  };
+})()`);
+check('注入无时间照片后可播放数为 0', noTime.tourable === 0, JSON.stringify(noTime));
+
 const btn = await evaluate(`(() => {
   const b = document.getElementById('tour-start');
   return {
@@ -96,8 +117,6 @@ const btn = await evaluate(`(() => {
   };
 })()`);
 check('侧栏有「播放轨迹」按钮', btn.exists, JSON.stringify(btn));
-/* 测试夹具的照片只有 GPS、没有 EXIF 拍摄时间 —— 排不出先后，
-   按钮就该藏着。这条验的是「没有可播放照片时不显示」。 */
 check('没有可播放照片时按钮藏着', btn.tourable === 0 && btn.hidden === true,
   'hidden=' + btn.hidden + '，可播放 ' + btn.tourable + ' 张');
 
