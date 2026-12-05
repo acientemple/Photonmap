@@ -1,0 +1,645 @@
+# -*- coding: utf-8 -*-
+"""把已构建好的 PhotonMap 版本一键同步到 GitHub 与 Gitee。
+
+职责边界：本脚本只负责「同步」，不改版本号、不构建产物。
+发版前请先完成：改四处版本号 → 提交 → 打 v<版本> tag → 用 build_exe.ps1 与
+packaging/build_installer.ps1 产出 dist 下两个包 → 写 tmp/release_notes_v<版本>.md
+（可选，缺了会依据 git log 生成一份简版说明）。
+
+用法（Windows）：
+
+    set GITEE_TOKEN=<你的 Gitee 私人令牌>
+    .venv\\Scripts\\python.exe tools\\release_sync.py --version 0.2.1 --dry-run
+    .venv\\Scripts\\python.exe tools\\release_sync.py --version 0.2.1
+
+只同步源码与 tag、只发某一端时，用 --skip-github / --skip-gitee / --skip-git。
+
+安全约定：
+  * 令牌只从环境变量 GITEE_TOKEN 读，不写进任何文件、命令行参数或日志；
+  * 所有对外输出都经 redact() 脱敏；
+  * 用标准库 urllib 在进程内发请求，不调 curl —— 令牌不会出现在系统进程列表里。
+  * 因此脚本里不能出现任何真实令牌；示例一律用占位符。
+
+幂等约定：重跑安全。已存在的 Release 不重建；同名且大小一致的 Gitee 附件
+直接跳过（--force 可强制覆盖）；GitHub 资产用 --clobber 覆盖。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DIST = ROOT / "dist"
+TMP = ROOT / "tmp"
+GITEE_API = "https://gitee.com/api/v5"
+TOKEN_ENV = "GITEE_TOKEN"
+DEFAULT_GITHUB_REPO = "baidudock/Photonmap"
+DEFAULT_GITEE_REPO = "gastation/Photonmap"
+
+ASSET_TEMPLATES = (
+    "PhotonMap-{version}-win32-x64-portable.zip",
+    "PhotonMap_Setup_{version}.exe",
+)
+
+# 版本号散落在四个文件里，发版时最容易漏改一个。
+VERSION_SOURCES = (
+    ("pyproject.toml", r'^\s*version\s*=\s*"([^"]+)"'),
+    ("photonmap/__init__.py", r'^__version__\s*=\s*"([^"]+)"'),
+    ("packaging/photonmap.iss", r'^\s*#define\s+MyAppVersion\s+"([^"]+)"'),
+    ("packaging/version_info.txt", r"StringStruct\('FileVersion',\s*'([^']+)'"),
+)
+
+
+class ReleaseSyncError(Exception):
+    """可预期的失败：打印人话，退出码 1。"""
+
+
+@dataclass
+class Config:
+    dry_run: bool
+    token: str
+    repo_github: str
+    repo_gitee: str
+    force: bool
+    allow_dirty: bool
+    skip_git: bool
+    skip_github: bool
+    skip_gitee: bool
+    skip_verify: bool
+    notes: str | None
+    version: str | None
+
+
+def redact(text: str, token: str) -> str:
+    """日志与错误信息里绝不出现令牌明文。"""
+    if token and token in text:
+        return text.replace(token, "***")
+    return text
+
+
+# --------------------------------------------------------------------------
+# 本地只读检查
+# --------------------------------------------------------------------------
+
+def _git(*args: str) -> str:
+    """跑一条本地 git 只读命令；失败返回空串。"""
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def read_project_version() -> str:
+    """版本号以 pyproject.toml 的 [project] 段为准。"""
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    section = text.split("[project]", 1)[-1].split("\n[", 1)[0]
+    match = re.search(r'^\s*version\s*=\s*"([^"]+)"', section, re.M)
+    if not match:
+        raise ReleaseSyncError("pyproject.toml 的 [project] 段里没解析到 version")
+    return match.group(1)
+
+
+def check_version_consistency(version: str) -> None:
+    """四处版本号必须一致，顺带核对 version_info.txt 的 filevers 四元组。"""
+    problems: list[str] = []
+    for rel, pattern in VERSION_SOURCES:
+        path = ROOT / rel
+        if not path.is_file():
+            problems.append(f"缺文件 {rel}")
+            continue
+        match = re.search(pattern, path.read_text(encoding="utf-8"), re.M)
+        if not match:
+            problems.append(f"{rel} 里没解析到版本号")
+        elif match.group(1) != version:
+            problems.append(f"{rel} 是 {match.group(1)}，与 {version} 不一致")
+
+    info = ROOT / "packaging" / "version_info.txt"
+    parts = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+    if info.is_file() and parts:
+        text = info.read_text(encoding="utf-8")
+        match = re.search(r"filevers=\((\d+),\s*(\d+),\s*(\d+),\s*(\d+)\)", text)
+        if match:
+            got = tuple(int(match.group(i)) for i in range(1, 5))
+            want = (int(parts[1]), int(parts[2]), int(parts[3]), 0)
+            if got != want:
+                problems.append(f"version_info.txt 的 filevers={got} 与 {version} 不一致")
+
+    if problems:
+        raise ReleaseSyncError(
+            "版本号没对齐（改版本要改四处）：\n  - " + "\n  - ".join(problems)
+        )
+
+
+def asset_paths(version: str) -> list[Path]:
+    return [DIST / template.format(version=version) for template in ASSET_TEMPLATES]
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def generate_notes(version: str, tag: str) -> str:
+    """没有手写说明时，用两个 tag 之间的提交标题生成一份简版。"""
+    tags = [
+        line for line in _git("tag", "--sort=-version:refname").splitlines()
+        if line.startswith("v") and line != tag
+    ]
+    previous = tags[0] if tags else ""
+    commit_range = f"{previous}..HEAD" if previous else "HEAD"
+    commits = [
+        line for line in _git("log", commit_range, "--pretty=format:%s").splitlines()
+        if line.strip()
+    ]
+    lines = [f"## PhotonMap {tag}", ""]
+    lines.append(f"自 {previous} 以来共 {len(commits)} 个提交。" if previous
+                 else f"共 {len(commits)} 个提交。")
+    lines.append("")
+    lines.extend(f"- {title}" for title in commits[:30])
+    lines.extend(["", "### 下载", ""])
+    lines.extend(f"- `{template.format(version=version)}`" for template in ASSET_TEMPLATES)
+    return "\n".join(lines) + "\n"
+
+
+def resolve_notes(version: str, explicit: str | None, tag: str) -> tuple[str, Path | None]:
+    if explicit:
+        path = Path(explicit)
+        if not path.is_absolute():
+            path = ROOT / path
+        if not path.is_file():
+            raise ReleaseSyncError(f"找不到 Release 说明文件：{path}")
+        return path.read_text(encoding="utf-8"), path
+    default = TMP / f"release_notes_v{version}.md"
+    if default.is_file():
+        return default.read_text(encoding="utf-8"), default
+    return generate_notes(version, tag), None
+
+
+def preflight(cfg: Config, version: str, tag: str, assets: list[Path]) -> None:
+    dirty = _git("status", "--porcelain")
+    if dirty and not cfg.allow_dirty:
+        raise ReleaseSyncError(
+            "工作树有未提交改动，先提交或加 --allow-dirty：\n" + dirty[:400]
+        )
+
+    head = _git("rev-parse", "HEAD")
+    tag_sha = _git("rev-list", "-n", "1", tag)
+    if not tag_sha:
+        raise ReleaseSyncError(f"本地没有 tag {tag}，先打 tag 再同步")
+    if tag_sha != head:
+        raise ReleaseSyncError(
+            f"tag {tag} 指向 {tag_sha[:8]}，但 HEAD 是 {head[:8]}；两者必须一致"
+        )
+
+    missing = [path.name for path in assets if not path.is_file()]
+    if missing:
+        raise ReleaseSyncError(
+            "dist 下缺产物（先跑 build_exe.ps1 与 packaging/build_installer.ps1）：\n  - "
+            + "\n  - ".join(missing)
+        )
+
+    if cfg.dry_run:
+        # dry-run 完全离线：本地前置条件照查，但不需要 gh / 令牌 / remote 就位。
+        return
+
+    if not cfg.skip_git:
+        for remote in ("origin", "gitee"):
+            if not _git("remote", "get-url", remote):
+                hint = (
+                    "缺 git remote gitee，先加："
+                    "git remote add gitee git@gitee.com:gastation/Photonmap.git"
+                    if remote == "gitee" else f"缺 git remote {remote}"
+                )
+                raise ReleaseSyncError(hint)
+
+    if not cfg.skip_github and shutil.which("gh") is None:
+        raise ReleaseSyncError("找不到 gh（GitHub CLI），装好并登录后重试，或 --skip-github")
+
+    if not cfg.skip_gitee and not cfg.token:
+        raise ReleaseSyncError(
+            f"缺环境变量 {TOKEN_ENV}（Gitee 私人令牌），或加 --skip-gitee"
+        )
+
+
+# --------------------------------------------------------------------------
+# 统一的动作执行器：dry-run 时写操作只打印计划，只读查询照常执行
+# --------------------------------------------------------------------------
+
+class Runner:
+    def __init__(self, dry_run: bool, token: str):
+        self.dry_run = dry_run
+        self.token = token
+        self.planned: list[str] = []
+
+    def say(self, message: str) -> None:
+        print(redact(message, self.token), flush=True)
+
+    def plan(self, message: str) -> None:
+        self.planned.append(message)
+        self.say(f"  [计划] {message}")
+
+    def skip(self, message: str) -> None:
+        self.say(f"  [跳过] {message}")
+
+    def ok(self, message: str) -> None:
+        self.say(f"  [完成] {message}")
+
+    def run(
+        self,
+        cmd: list[str],
+        label: str,
+        *,
+        readonly: bool = False,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
+        display = " ".join(cmd)
+        if self.dry_run:
+            if readonly:
+                self.say(f"  [计划] {label}（只读查询，dry-run 下不执行）")
+                # returncode 非 0：让调用方走「查不到」的分支，把两种计划都列出来。
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            self.plan(f"{label} → {display}")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        self.say(f"  → {label}")
+        proc = subprocess.run(
+            cmd, cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+        if check and proc.returncode != 0:
+            detail = redact((proc.stderr or proc.stdout or "").strip()[:400], self.token)
+            raise ReleaseSyncError(f"{label} 失败（退出码 {proc.returncode}）：{detail}")
+        return proc
+
+
+# --------------------------------------------------------------------------
+# Gitee OpenAPI（标准库 urllib，令牌只在内存）
+# --------------------------------------------------------------------------
+
+class Gitee:
+    def __init__(self, token: str, owner_repo: str, runner: Runner):
+        self.token = token
+        self.owner_repo = owner_repo
+        self.runner = runner
+
+    def _path(self, suffix: str) -> str:
+        return f"/repos/{self.owner_repo}{suffix}"
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        form: dict[str, str] | None = None,
+        body: bytes | None = None,
+        content_type: str | None = None,
+    ):
+        query = urllib.parse.urlencode({"access_token": self.token})
+        url = f"{GITEE_API}{path}?{query}"
+        data: bytes | None = None
+        headers = {"User-Agent": "photonmap-release-sync"}
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode("utf-8")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif body is not None:
+            data = body
+            headers["Content-Type"] = content_type or "application/octet-stream"
+
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        # 防御性兜底：dry-run 下任何请求都不出网（调用方通常已提前返回）。
+        if self.runner.dry_run:
+            label = f"Gitee {method} {redact(path, self.token)}"
+            if body is not None:
+                label += f"（multipart {len(body)} 字节）"
+            self.runner.plan(label)
+            return None
+
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                payload = response.read()
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", "replace")[:300]
+            raise ReleaseSyncError(
+                f"Gitee {method} {path} 返回 {err.code}：{redact(detail, self.token)}"
+            )
+        except urllib.error.URLError as err:
+            raise ReleaseSyncError(
+                f"Gitee {method} {path} 网络失败：{redact(str(err), self.token)}"
+            )
+        if not payload:
+            return None
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as err:
+            raise ReleaseSyncError(f"Gitee {method} {path} 返回的不是 JSON：{err}")
+
+    def releases(self) -> list[dict]:
+        result = self._request("GET", self._path("/releases"))
+        return result if isinstance(result, list) else []
+
+    def create_release(self, tag: str, title: str, body: str, commit: str):
+        return self._request(
+            "POST", self._path("/releases"),
+            form={
+                "tag_name": tag,
+                "name": title,
+                "body": body,
+                "target_commitish": commit,
+                # 明确写 false：Gitee 网页创建时默认勾成预发布，会和 GitHub 不一致。
+                "prerelease": "false",
+            },
+        )
+
+    def attachments(self, release_id: int) -> list[dict]:
+        result = self._request("GET", self._path(f"/releases/{release_id}/attach_files"))
+        return result if isinstance(result, list) else []
+
+    def delete_attachment(self, release_id: int, attachment_id: int) -> None:
+        self._request(
+            "DELETE",
+            self._path(f"/releases/{release_id}/attach_files/{attachment_id}"),
+        )
+
+    def upload_asset(self, release_id: int, asset: Path):
+        boundary = "----PhotonMapSync" + uuid.uuid4().hex
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{asset.name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        payload = head + asset.read_bytes() + tail
+        return self._request(
+            "POST", self._path(f"/releases/{release_id}/attach_files"),
+            body=payload,
+            content_type=f"multipart/form-data; boundary={boundary}",
+        )
+
+
+# --------------------------------------------------------------------------
+# 三步同步
+# --------------------------------------------------------------------------
+
+def sync_git(runner: Runner, version: str) -> None:
+    tag = f"v{version}"
+    for remote in ("origin", "gitee"):
+        runner.run(["git", "push", remote, "main"], f"推 main 到 {remote}")
+        runner.run(["git", "push", remote, tag], f"推 tag {tag} 到 {remote}")
+
+
+def sync_github(
+    runner: Runner, cfg: Config, version: str,
+    assets: list[Path], notes: str, notes_path: Path | None,
+) -> None:
+    tag = f"v{version}"
+    if runner.dry_run:
+        runner.plan(
+            f"GitHub: 查 Release {tag}；已存在则 gh release upload --clobber，"
+            "不存在则 gh release create（含说明文件）"
+        )
+        runner.plan("核对 GitHub 资产 digest 与本地 sha256")
+        return
+    view = runner.run(
+        ["gh", "release", "view", tag, "--json", "tagName,assets"],
+        f"查 GitHub Release {tag}", readonly=True, check=False,
+    )
+    exists = view.returncode == 0
+    asset_args = [str(path) for path in assets]
+
+    if exists:
+        runner.run(
+            ["gh", "release", "upload", tag, *asset_args, "--clobber"],
+            f"覆盖上传 {len(assets)} 个资产到 GitHub Release {tag}",
+        )
+    else:
+        path = notes_path
+        if path is None:
+            path = TMP / f"release_notes_v{version}.auto.md"
+            if not runner.dry_run:
+                TMP.mkdir(parents=True, exist_ok=True)
+                path.write_text(notes, encoding="utf-8")
+        runner.run(
+            ["gh", "release", "create", tag, *asset_args,
+             "--title", f"PhotonMap {tag}", "--notes-file", str(path)],
+            f"创建 GitHub Release {tag}",
+        )
+
+    detail = runner.run(
+        ["gh", "release", "view", tag, "--json", "assets"],
+        "读 GitHub 资产 digest", readonly=True,
+    )
+    try:
+        digests = {
+            item["name"]: item.get("digest", "")
+            for item in json.loads(detail.stdout).get("assets", [])
+        }
+    except (ValueError, KeyError) as err:
+        raise ReleaseSyncError(f"解析 GitHub 资产列表失败：{err}")
+    for path in assets:
+        remote = digests.get(path.name, "").removeprefix("sha256:")
+        local = sha256_file(path)
+        if not remote or remote != local:
+            raise ReleaseSyncError(
+                f"GitHub 上的 {path.name} 与本地 sha256 不一致"
+                f"（远端 {remote or '缺 digest'} / 本地 {local}）"
+            )
+        runner.ok(f"GitHub {path.name} sha256 一致")
+
+
+def sync_gitee(
+    runner: Runner, cfg: Config, version: str,
+    assets: list[Path], notes: str, commit: str,
+) -> None:
+    tag = f"v{version}"
+    if runner.dry_run:
+        runner.plan(f"Gitee: 查 Release {tag}；已存在则跳过，否则创建")
+        for path in assets:
+            runner.plan(
+                f"核对 Gitee 附件 {path.name}；同名同大小则跳过，"
+                "缺失或不一致则删除旧附件后重传（--force 强制覆盖）"
+            )
+        return
+    api = Gitee(cfg.token, cfg.repo_gitee, runner)
+
+    releases = api.releases()
+    current = next((item for item in releases if item.get("tag_name") == tag), None)
+    if current is None:
+        runner.plan(f"创建 Gitee Release {tag}（{cfg.repo_gitee}）")
+        created = api.create_release(tag, f"PhotonMap {tag}", notes, commit)
+        release_id = created.get("id") if isinstance(created, dict) else None
+        if not release_id:
+            raise ReleaseSyncError("Gitee Release 创建后没拿到 id")
+        runner.ok(f"已创建 Gitee Release {tag}（id {release_id}）")
+    else:
+        release_id = current["id"]
+        runner.skip(f"Gitee Release {tag} 已存在（id {release_id}）")
+        if current.get("prerelease"):
+            runner.say(
+                "  [提醒] 该 Release 在 Gitee 被标记为预发布，GitHub 侧是正式发布；"
+                "需要的话在网页端取消勾选"
+            )
+
+    by_name = {item.get("name"): item for item in api.attachments(release_id)}
+    for path in assets:
+        size = path.stat().st_size
+        existing = by_name.get(path.name)
+        if existing is not None and existing.get("size") == size and not cfg.force:
+            runner.skip(f"Gitee 附件 {path.name} 已存在且大小一致")
+            continue
+        if existing is not None:
+            if runner.dry_run:
+                runner.plan(f"删除 Gitee 旧附件 {path.name} 以便覆盖")
+            else:
+                api.delete_attachment(release_id, existing["id"])
+        if runner.dry_run:
+            runner.plan(f"上传 {path.name} 到 Gitee Release {tag}")
+            continue
+        result = api.upload_asset(release_id, path)
+        if not isinstance(result, dict) or result.get("size") != size:
+            raise ReleaseSyncError(f"上传 {path.name} 后 Gitee 回报的大小不对：{result}")
+        runner.ok(f"已上传 {path.name}（{size} B）")
+
+
+def verify_gitee(runner: Runner, cfg: Config, version: str, assets: list[Path]) -> None:
+    """从 Gitee 下载链接把资产拉回来算 sha256，确认远端字节与本地一致。"""
+    tag = f"v{version}"
+    for path in assets:
+        url = (
+            f"https://gitee.com/{cfg.repo_gitee}/releases/download/"
+            f"{urllib.parse.quote(tag)}/{urllib.parse.quote(path.name)}"
+        )
+        if runner.dry_run:
+            runner.plan(f"下载校验 {path.name} 的 sha256")
+            continue
+        digest = hashlib.sha256()
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "photonmap-release-sync"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                for chunk in iter(lambda: response.read(1 << 20), b""):
+                    digest.update(chunk)
+        except urllib.error.URLError as err:
+            raise ReleaseSyncError(f"下载校验 {path.name} 失败：{redact(str(err), cfg.token)}")
+        remote = digest.hexdigest()
+        local = sha256_file(path)
+        if remote != local:
+            raise ReleaseSyncError(
+                f"Gitee 上的 {path.name} 与本地 sha256 不一致"
+                f"（远端 {remote} / 本地 {local}）"
+            )
+        runner.ok(f"Gitee {path.name} sha256 一致")
+
+
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="把已构建好的 PhotonMap 版本同步到 GitHub 与 Gitee",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "前提：四处版本号已改、tag 已打并指向 HEAD、dist 下两个包已构建、\n"
+            f"环境变量 {TOKEN_ENV} 已设置。\n"
+            "示例：\n"
+            "  python tools/release_sync.py --version 0.2.1 --dry-run\n"
+            "  python tools/release_sync.py --version 0.2.1\n"
+            "  python tools/release_sync.py --version 0.2.1 --skip-github --force\n"
+        ),
+    )
+    parser.add_argument("--version", help="版本号；默认读 pyproject.toml 的 [project] version")
+    parser.add_argument("--notes", help="Release 说明文件；默认 tmp/release_notes_v<版本>.md")
+    parser.add_argument("--dry-run", action="store_true", help="只打印计划，不做任何写操作")
+    parser.add_argument("--force", action="store_true", help="强制覆盖 Gitee 上同名附件")
+    parser.add_argument("--allow-dirty", action="store_true", help="允许工作树有未提交改动")
+    parser.add_argument("--skip-git", action="store_true", help="跳过推源码/tag")
+    parser.add_argument("--skip-github", action="store_true", help="跳过 GitHub Release")
+    parser.add_argument("--skip-gitee", action="store_true", help="跳过 Gitee Release")
+    parser.add_argument("--skip-verify", action="store_true", help="跳过下载回传 sha256 校验")
+    parser.add_argument("--repo-github", default=DEFAULT_GITHUB_REPO, help="GitHub 仓库 owner/repo")
+    parser.add_argument("--repo-gitee", default=DEFAULT_GITEE_REPO, help="Gitee 仓库 owner/repo")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    cfg = Config(
+        dry_run=args.dry_run,
+        token=token,
+        repo_github=args.repo_github,
+        repo_gitee=args.repo_gitee,
+        force=args.force,
+        allow_dirty=args.allow_dirty,
+        skip_git=args.skip_git,
+        skip_github=args.skip_github,
+        skip_gitee=args.skip_gitee,
+        skip_verify=args.skip_verify,
+        notes=args.notes,
+        version=args.version,
+    )
+    runner = Runner(cfg.dry_run, token)
+
+    try:
+        version = cfg.version or read_project_version()
+        tag = f"v{version}"
+        runner.say(
+            f"PhotonMap 发版同步 · {tag}"
+            + ("（dry-run，只打印计划）" if cfg.dry_run else "")
+        )
+        check_version_consistency(version)
+        assets = asset_paths(version)
+        notes, notes_path = resolve_notes(version, cfg.notes, tag)
+        preflight(cfg, version, tag, assets)
+        if notes_path is None:
+            note_origin = "git log 自动生成"
+        elif notes_path.is_relative_to(ROOT):
+            note_origin = notes_path.relative_to(ROOT).as_posix()
+        else:
+            note_origin = str(notes_path)
+        runner.say(
+            f"  版本号四处一致 · 资产 {len(assets)} 个 · 说明来自 {note_origin}"
+        )
+
+        commit = _git("rev-parse", "HEAD")
+        if not cfg.skip_git:
+            sync_git(runner, version)
+        if not cfg.skip_github:
+            sync_github(runner, cfg, version, assets, notes, notes_path)
+        if not cfg.skip_gitee:
+            sync_gitee(runner, cfg, version, assets, notes, commit)
+            if not cfg.skip_verify:
+                verify_gitee(runner, cfg, version, assets)
+
+        runner.say("")
+        if cfg.dry_run:
+            runner.say(f"dry-run 结束：共列出 {len(runner.planned)} 个写操作，未做任何改动。")
+        elif cfg.skip_verify or cfg.skip_github or cfg.skip_gitee:
+            runner.say("同步完成（有步骤按参数跳过，未做完整的两端 sha256 校验）。")
+        else:
+            runner.say("同步完成，两端资产 sha256 已校验一致。")
+        return 0
+    except ReleaseSyncError as err:
+        print(f"错误：{redact(str(err), token)}", file=sys.stderr)
+        return 1
+    except OSError as err:
+        print(f"错误：{redact(str(err), token)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

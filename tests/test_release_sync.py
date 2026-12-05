@@ -1,0 +1,376 @@
+# -*- coding: utf-8 -*-
+"""release_sync.py 的离线单测。
+
+全部替身掉 git / gh / HTTP：不联网、不碰 dist、不需要令牌。
+CI 上 dist/ 被 .gitignore 排除，所以测试不能依赖任何真实构建产物。
+"""
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = ROOT / "tools" / "release_sync.py"
+
+spec = importlib.util.spec_from_file_location("release_sync", SPEC)
+rs = importlib.util.module_from_spec(spec)
+sys.modules["release_sync"] = rs
+spec.loader.exec_module(rs)
+
+FAKE_TOKEN = "DUMMY_TOKEN_VALUE"
+
+
+def make_cfg(**overrides):
+    data = dict(
+        dry_run=False, token=FAKE_TOKEN,
+        repo_github="owner/repo", repo_gitee="owner/repo",
+        force=False, allow_dirty=False,
+        skip_git=False, skip_github=False, skip_gitee=False, skip_verify=False,
+        notes=None, version="9.9.9",
+    )
+    data.update(overrides)
+    return rs.Config(**data)
+
+
+def make_assets(tmp_path, version="9.9.9"):
+    assets = []
+    for template in rs.ASSET_TEMPLATES:
+        path = tmp_path / template.format(version=version)
+        path.write_bytes(b"asset-payload")
+        assets.append(path)
+    return assets
+
+
+# --------------------------------------------------------------------------
+# 本地只读检查
+# --------------------------------------------------------------------------
+
+def test_read_project_version_matches_package():
+    """版本号真源与包内 __version__ 必须一致。"""
+    version = rs.read_project_version()
+    text = (ROOT / "photonmap" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.M)
+    assert match is not None
+    assert version == match.group(1)
+
+
+def test_version_consistency_passes_on_real_files():
+    rs.check_version_consistency(rs.read_project_version())
+
+
+def test_version_consistency_detects_mismatch(tmp_path, monkeypatch):
+    """四处里漏改一处要能拦下来。"""
+    monkeypatch.setattr(rs, "ROOT", tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nversion = "9.9.9"\n', encoding="utf-8"
+    )
+    (tmp_path / "photonmap").mkdir()
+    (tmp_path / "photonmap" / "__init__.py").write_text(
+        '__version__ = "9.9.8"\n', encoding="utf-8"
+    )
+    (tmp_path / "packaging").mkdir()
+    (tmp_path / "packaging" / "photonmap.iss").write_text(
+        '#define MyAppVersion "9.9.9"\n', encoding="utf-8"
+    )
+    (tmp_path / "packaging" / "version_info.txt").write_text(
+        "filevers=(9, 9, 9, 0),\nStringStruct('FileVersion', '9.9.9'),\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(rs.ReleaseSyncError) as err:
+        rs.check_version_consistency("9.9.9")
+    assert "photonmap/__init__.py" in str(err.value)
+    assert "不一致" in str(err.value)
+
+
+def test_version_consistency_checks_filevers_tuple(tmp_path, monkeypatch):
+    monkeypatch.setattr(rs, "ROOT", tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nversion = "9.9.9"\n', encoding="utf-8"
+    )
+    (tmp_path / "photonmap").mkdir()
+    (tmp_path / "photonmap" / "__init__.py").write_text(
+        '__version__ = "9.9.9"\n', encoding="utf-8"
+    )
+    (tmp_path / "packaging").mkdir()
+    (tmp_path / "packaging" / "photonmap.iss").write_text(
+        '#define MyAppVersion "9.9.9"\n', encoding="utf-8"
+    )
+    (tmp_path / "packaging" / "version_info.txt").write_text(
+        "filevers=(1, 0, 0, 0),\nStringStruct('FileVersion', '9.9.9'),\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(rs.ReleaseSyncError) as err:
+        rs.check_version_consistency("9.9.9")
+    assert "filevers" in str(err.value)
+
+
+def test_asset_paths_use_documented_names():
+    paths = rs.asset_paths("9.9.9")
+    assert [p.name for p in paths] == [
+        "PhotonMap-9.9.9-win32-x64-portable.zip",
+        "PhotonMap_Setup_9.9.9.exe",
+    ]
+    assert all(p.parent.name == "dist" for p in paths)
+
+
+def test_generate_notes_uses_previous_tag(monkeypatch):
+    calls = []
+
+    def fake_git(*args):
+        calls.append(args)
+        if args[0] == "tag":
+            return "v9.9.9\nv9.9.8\nv1.0.0"
+        if args[0] == "log":
+            return "feat: 加了时间轴\nfix: 修了筛选"
+        return ""
+
+    monkeypatch.setattr(rs, "_git", fake_git)
+    notes = rs.generate_notes("9.9.9", "v9.9.9")
+    assert "自 v9.9.8 以来" in notes
+    assert "feat: 加了时间轴" in notes
+    assert "PhotonMap-9.9.9-win32-x64-portable.zip" in notes
+
+
+# --------------------------------------------------------------------------
+# 安全：脱敏与令牌不落命令行
+# --------------------------------------------------------------------------
+
+def test_redact_hides_token():
+    text = f"url?access_token={FAKE_TOKEN}&x=1"
+    assert FAKE_TOKEN not in rs.redact(text, FAKE_TOKEN)
+    assert "***" in rs.redact(text, FAKE_TOKEN)
+
+
+def test_redact_is_noop_without_token():
+    assert rs.redact("plain text", "") == "plain text"
+
+
+def test_main_redacts_token_in_error(monkeypatch, capsys):
+    monkeypatch.setenv("GITEE_TOKEN", FAKE_TOKEN)
+
+    def boom(_version):
+        raise rs.ReleaseSyncError(f"失败详情里带了 {FAKE_TOKEN}")
+
+    monkeypatch.setattr(rs, "check_version_consistency", boom)
+    assert rs.main(["--version", "9.9.9", "--dry-run"]) == 1
+    captured = capsys.readouterr()
+    assert FAKE_TOKEN not in captured.err
+    assert "***" in captured.err
+
+
+# --------------------------------------------------------------------------
+# Gitee API 封装
+# --------------------------------------------------------------------------
+
+class _Resp:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+def test_gitee_request_parses_json(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["method"] = request.get_method()
+        return _Resp(b'[{"id": 7, "tag_name": "v9.9.9"}]')
+
+    monkeypatch.setattr(rs.urllib.request, "urlopen", fake_urlopen)
+    api = rs.Gitee(FAKE_TOKEN, "owner/repo", rs.Runner(False, FAKE_TOKEN))
+    assert api.releases() == [{"id": 7, "tag_name": "v9.9.9"}]
+    assert captured["method"] == "GET"
+    assert "/owner/repo/releases" in captured["url"]
+
+
+def test_gitee_request_dry_run_never_hits_network(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("dry-run 下不该发任何 HTTP 请求")
+
+    monkeypatch.setattr(rs.urllib.request, "urlopen", forbidden)
+    asset = tmp_path / "probe.zip"
+    asset.write_bytes(b"x")
+    api = rs.Gitee(FAKE_TOKEN, "owner/repo", rs.Runner(True, FAKE_TOKEN))
+    assert api.releases() == []
+    assert api.create_release("v9.9.9", "title", "body", "abc123") is None
+    assert api.upload_asset(7, asset) is None
+
+
+def test_create_release_sets_prerelease_false(monkeypatch):
+    captured = {}
+    api = rs.Gitee(FAKE_TOKEN, "owner/repo", rs.Runner(False, FAKE_TOKEN))
+
+    def fake_request(self, method, path, *, form=None, body=None, content_type=None):
+        captured.update(method=method, form=form)
+        return {"id": 1}
+
+    monkeypatch.setattr(rs.Gitee, "_request", fake_request)
+    api.create_release("v9.9.9", "PhotonMap v9.9.9", "说明", "abc123")
+    assert captured["method"] == "POST"
+    assert captured["form"]["prerelease"] == "false"
+    assert captured["form"]["tag_name"] == "v9.9.9"
+    assert captured["form"]["target_commitish"] == "abc123"
+
+
+def test_upload_asset_builds_multipart(tmp_path, monkeypatch):
+    captured = {}
+    asset = tmp_path / "PhotonMap-9.9.9-win32-x64-portable.zip"
+    asset.write_bytes(b"ZIP-BYTES")
+
+    def fake_request(self, method, path, *, form=None, body=None, content_type=None):
+        captured.update(method=method, body=body, content_type=content_type)
+        return {"id": 1, "name": asset.name, "size": asset.stat().st_size}
+
+    monkeypatch.setattr(rs.Gitee, "_request", fake_request)
+    api = rs.Gitee(FAKE_TOKEN, "owner/repo", rs.Runner(False, FAKE_TOKEN))
+    api.upload_asset(7, asset)
+    assert captured["method"] == "POST"
+    assert 'name="file"' in captured["body"].decode("utf-8")
+    assert asset.name in captured["body"].decode("utf-8")
+    assert b"ZIP-BYTES" in captured["body"]
+    assert captured["content_type"].startswith("multipart/form-data; boundary=")
+
+
+# --------------------------------------------------------------------------
+# Gitee 同步的幂等
+# --------------------------------------------------------------------------
+
+def test_sync_gitee_skips_same_size_attachments(tmp_path, monkeypatch, capsys):
+    assets = make_assets(tmp_path)
+    fake = {"uploads": 0}
+
+    class FakeApi:
+        def releases(self):
+            return [{"id": 7, "tag_name": "v9.9.9", "prerelease": False}]
+
+        def attachments(self, release_id):
+            return [
+                {"id": i + 1, "name": p.name, "size": p.stat().st_size}
+                for i, p in enumerate(assets)
+            ]
+
+        def upload_asset(self, release_id, path):
+            fake["uploads"] += 1
+            raise AssertionError("同名同大小不该重传")
+
+    monkeypatch.setattr(rs, "Gitee", lambda *args, **kwargs: FakeApi())
+    runner = rs.Runner(False, FAKE_TOKEN)
+    rs.sync_gitee(runner, make_cfg(), "9.9.9", assets, "说明", "abc123")
+    assert fake["uploads"] == 0
+    assert "已存在且大小一致" in capsys.readouterr().out
+
+
+def test_sync_gitee_creates_release_and_uploads(tmp_path, monkeypatch, capsys):
+    assets = make_assets(tmp_path)
+    state = {"created": None, "uploads": []}
+
+    class FakeApi:
+        def releases(self):
+            return []
+
+        def create_release(self, tag, title, body, commit):
+            state["created"] = (tag, title, body, commit)
+            return {"id": 99}
+
+        def attachments(self, release_id):
+            return []
+
+        def upload_asset(self, release_id, path):
+            state["uploads"].append(path.name)
+            return {"id": 1, "name": path.name, "size": path.stat().st_size}
+
+    monkeypatch.setattr(rs, "Gitee", lambda *args, **kwargs: FakeApi())
+    runner = rs.Runner(False, FAKE_TOKEN)
+    rs.sync_gitee(runner, make_cfg(), "9.9.9", assets, "说明", "abc123")
+    assert state["created"][0] == "v9.9.9"
+    assert state["uploads"] == [p.name for p in assets]
+    assert "已创建 Gitee Release" in capsys.readouterr().out
+
+
+def test_sync_gitee_force_replaces_existing(tmp_path, monkeypatch):
+    assets = make_assets(tmp_path)
+    state = {"deleted": [], "uploads": []}
+
+    class FakeApi:
+        def releases(self):
+            return [{"id": 7, "tag_name": "v9.9.9", "prerelease": False}]
+
+        def attachments(self, release_id):
+            return [
+                {"id": i + 10, "name": p.name, "size": p.stat().st_size}
+                for i, p in enumerate(assets)
+            ]
+
+        def delete_attachment(self, release_id, attachment_id):
+            state["deleted"].append(attachment_id)
+
+        def upload_asset(self, release_id, path):
+            state["uploads"].append(path.name)
+            return {"id": 1, "name": path.name, "size": path.stat().st_size}
+
+    monkeypatch.setattr(rs, "Gitee", lambda *args, **kwargs: FakeApi())
+    rs.sync_gitee(rs.Runner(False, FAKE_TOKEN), make_cfg(force=True),
+                  "9.9.9", assets, "说明", "abc123")
+    assert state["deleted"] == [10, 11]
+    assert state["uploads"] == [p.name for p in assets]
+
+
+# --------------------------------------------------------------------------
+# dry-run 端到端：零外部命令、零网络
+# --------------------------------------------------------------------------
+
+def test_main_dry_run_has_no_side_effects(tmp_path, monkeypatch, capsys):
+    assets = make_assets(tmp_path)
+    monkeypatch.setattr(rs, "check_version_consistency", lambda _v: None)
+    monkeypatch.setattr(rs, "asset_paths", lambda _v: assets)
+    monkeypatch.setattr(rs, "resolve_notes", lambda _v, _n, _t: ("说明", None))
+    monkeypatch.setattr(rs, "preflight", lambda *_a, **_k: None)
+    monkeypatch.setattr(rs, "_git", lambda *_a: "abc123")
+
+    class FakeSubprocess:
+        CompletedProcess = rs.subprocess.CompletedProcess
+
+        @staticmethod
+        def run(*_args, **_kwargs):
+            raise AssertionError("dry-run 下不该执行任何外部命令")
+
+    monkeypatch.setattr(rs, "subprocess", FakeSubprocess)
+    assert rs.main(["--version", "9.9.9", "--dry-run"]) == 0
+    output = capsys.readouterr().out
+    assert "dry-run 结束" in output
+    assert "git push gitee main" in output
+    assert "未做任何改动" in output
+
+
+def test_main_dry_run_lists_both_assets(tmp_path, monkeypatch, capsys):
+    assets = make_assets(tmp_path)
+    monkeypatch.setattr(rs, "check_version_consistency", lambda _v: None)
+    monkeypatch.setattr(rs, "asset_paths", lambda _v: assets)
+    monkeypatch.setattr(rs, "resolve_notes", lambda _v, _n, _t: ("说明", None))
+    monkeypatch.setattr(rs, "preflight", lambda *_a, **_k: None)
+    monkeypatch.setattr(rs, "_git", lambda *_a: "abc123")
+
+    class FakeSubprocess:
+        CompletedProcess = rs.subprocess.CompletedProcess
+
+        @staticmethod
+        def run(*_args, **_kwargs):
+            raise AssertionError("dry-run 下不该执行任何外部命令")
+
+    monkeypatch.setattr(rs, "subprocess", FakeSubprocess)
+    assert rs.main(["--version", "9.9.9", "--dry-run"]) == 0
+    output = capsys.readouterr().out
+    for path in assets:
+        assert path.name in output
