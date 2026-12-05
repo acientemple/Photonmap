@@ -20,6 +20,7 @@ function stubEl(tag) {
   return {
     tagName: String(tag || 'div').toUpperCase(),
     className: '',
+    classList: { add() {}, remove() {}, contains() { return false; } },
     style: {},
     children: [],
     textContent: '',
@@ -203,4 +204,29 @@ test('setPhotos 会重置到开头', () => {
   player.goto(1);
   player.setPhotos(photos);
   assert.equal(player.index, -1, '换了照片列表要从头开始');
+});
+
+test('createTour.seek 停在第 index 张且不自动播放', () => {
+  const PhotoMap = loadPhotoMap();
+  const adapter = makeAdapter();
+  const tour = PhotoMap.createTour({ adapter: adapter });
+  const photos = [
+    photo('c.jpg', '2024-05-03T10:00:00', 3, 3),
+    photo('a.jpg', '2024-05-01T10:00:00', 1, 1),
+    photo('b.jpg', '2024-05-02T10:00:00', 2, 2),
+  ];
+  assert.equal(tour.seek(photos, 1), true);
+  const p = tour.player();
+  assert.equal(p.playing, false, '拖滑块不该自动播放');
+  assert.equal(p.current().name, 'b.jpg', 'index 1 应是排序后的第二张（按时间 a/b/c）');
+  assert.equal(adapter.pans.length, 1, '地图应移到那一张');
+  assert.equal(adapter.pans[0].lat, 2);
+});
+
+test('createTour.seek 空列表返回 false', () => {
+  const PhotoMap = loadPhotoMap();
+  const adapter = makeAdapter();
+  const tour = PhotoMap.createTour({ adapter: adapter });
+  assert.equal(tour.seek([], 0), false);
+  assert.equal(tour.player().count(), 0);
 });

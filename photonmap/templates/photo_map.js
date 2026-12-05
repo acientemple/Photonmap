@@ -1350,6 +1350,22 @@
       if (bar) bar.close();
     }
 
+    /* 时间轴滑块拖到某一张：不自动播放，只把地图移过去并显示那一帧。
+       复用 start() 建好的播放器与播放条 —— 滑块只是把「自动往前走」
+       换成「手动指定第几张」，底层仍是同一个 TourPlayer.goto()。 */
+    function seek(photos, index) {
+      const p = ensure();
+      p.setPhotos(photos || []);
+      if (!p.count()) return false;
+      if (!bar) {
+        bar = new TourBar(p, { onOpenPhoto: onOpenPhoto });
+      }
+      bar.open();
+      p.pause();
+      p.goto(index);
+      return true;
+    }
+
     function destroy() {
       if (player) player.destroy();
       if (bar) bar.destroy();
@@ -1366,10 +1382,15 @@
         start(data.photos || []);
       } else if (data.type === 'photonmap:tour-stop') {
         stop();
+      } else if (data.type === 'photonmap:tour-seek') {
+        seek(data.photos || [], Number(data.index) || 0);
       }
     });
 
-    return { start: start, stop: stop, destroy: destroy, player: ensure, bar: function () { return bar; } };
+    return {
+      start: start, stop: stop, seek: seek, destroy: destroy,
+      player: ensure, bar: function () { return bar; }
+    };
   }
 
   function VideoThumb(photos, options) {

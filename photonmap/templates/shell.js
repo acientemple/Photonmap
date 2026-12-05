@@ -1123,6 +1123,78 @@ document.getElementById('tour-start').addEventListener('click', function () {
   else startTour();
 });
 
+/* ---------------------------------------------------------------- 拍摄时间轴滑块 */
+
+/* 滑块按拍摄时间走，顺序要和地图侧 TourPlayer.setPhotos() 一致 ——
+   那边按 taken_at 字符串字典序排，这里照做。两边顺序若不一致，
+   滑块指的「第 3 张」和地图上停的「第 3 张」会对不上。 */
+function timelinePhotos() {
+  return tourablePhotos().slice().sort(function (a, b) {
+    const ta = String(a.taken_at || '');
+    const tb = String(b.taken_at || '');
+    if (ta === tb) return 0;
+    return ta < tb ? -1 : 1;
+  });
+}
+
+let timelineIndex = 0;
+
+/* 照片列表变化后刷新滑块范围与当前显示。
+   有可播放照片才露出滑块；否则藏起来，别留一条拖不动的空槽。 */
+function renderTimeline() {
+  const box = document.getElementById('timeline');
+  const slider = document.getElementById('timeline-slider');
+  const photos = timelinePhotos();
+  box.hidden = photos.length === 0;
+  if (!photos.length) {
+    timelineIndex = 0;
+    updateTimelineLabel();
+    return;
+  }
+  /* 列表可能变短，夹回合法范围 */
+  if (timelineIndex >= photos.length) timelineIndex = photos.length - 1;
+  if (timelineIndex < 0) timelineIndex = 0;
+  slider.max = String(photos.length - 1);
+  slider.value = String(timelineIndex);
+  updateTimelineLabel();
+}
+
+function updateTimelineLabel() {
+  const photos = timelinePhotos();
+  const date = document.getElementById('timeline-date');
+  const count = document.getElementById('timeline-count');
+  const reset = document.getElementById('timeline-reset');
+  if (!photos.length) {
+    date.textContent = '—';
+    count.textContent = '0 / 0';
+    reset.hidden = true;
+    return;
+  }
+  const photo = photos[timelineIndex];
+  /* ISO 字符串按字典序排，显示时把 T 换回空格并截到秒 */
+  date.textContent = String(photo.taken_at || '').replace('T', ' ').slice(0, 19);
+  count.textContent = (timelineIndex + 1) + ' / ' + photos.length;
+  reset.hidden = timelineIndex === 0;
+}
+
+/* 拖到某一张：停掉自动播放，让地图移到那张照片并显示。 */
+function seekTimeline(index) {
+  const photos = timelinePhotos();
+  if (!photos.length) return;
+  if (tourActive) stopTour();
+  timelineIndex = Math.max(0, Math.min(Number(index) || 0, photos.length - 1));
+  document.getElementById('timeline-slider').value = String(timelineIndex);
+  updateTimelineLabel();
+  postToFrame({ type: 'photonmap:tour-seek', photos: photos, index: timelineIndex });
+}
+
+document.getElementById('timeline-slider').addEventListener('input', function () {
+  seekTimeline(this.value);
+});
+document.getElementById('timeline-reset').addEventListener('click', function () {
+  seekTimeline(0);
+});
+
 function renderLists() {
   const list = document.getElementById('list');
   const pendingList = document.getElementById('pending-list');
@@ -1155,6 +1227,8 @@ function renderLists() {
   /* 播放按钮只在「有照片既有坐标又有拍摄时间」时才出现：
      没有时间的排不出先后，没坐标的走不过去。 */
   document.getElementById('tour-start').hidden = !tourablePhotos().length;
+  /* 时间轴滑块跟着照片列表走 —— 新增/删除/改时间都要刷新范围 */
+  renderTimeline();
 
   pendingList.innerHTML = '';
   /* 攒进文档片段最后一次性挂上：逐条 appendChild 会让浏览器反复重排 */
@@ -3722,6 +3796,10 @@ window.__photonmap = {
   tourablePhotos: tourablePhotos,
   startTour: startTour,
   stopTour: stopTour,
+  /* 时间轴滑块：供端到端测试驱动与断言 */
+  timelinePhotos: timelinePhotos,
+  seekTimeline: seekTimeline,
+  get timelineIndex() { return timelineIndex; },
   refreshNow: refreshNow,
   applyChanged: applyChanged,
 };

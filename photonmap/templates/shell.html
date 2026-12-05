@@ -40,6 +40,18 @@
   .section button:hover:not(:disabled) { background: #262e37; }
   .section { font-size: 12px; color: #9aa0a6; padding: 10px 16px 6px;
              border-top: 1px solid #262b31; }
+
+  /* 拍摄时间轴：滑块与小按钮同宽高，别让原生 range 把一行撑歪 */
+  .timeline { padding: 4px 16px 10px; }
+  .timeline-head { display: flex; align-items: baseline; justify-content: space-between;
+                   font-size: 11px; color: #9aa0a6; margin-bottom: 5px; }
+  .timeline-head #timeline-date { color: #e8eaed; font-variant-numeric: tabular-nums; }
+  .timeline input[type="range"] { width: 100%; height: 16px; margin: 0; cursor: pointer;
+                                  accent-color: #6ea8fe; }
+  .timeline #timeline-reset { margin-top: 6px; padding: 3px 9px; font-size: 11px;
+                              font-family: inherit; background: #1d242b; color: #e8eaed;
+                              border: 1px solid #2f3740; border-radius: 4px; cursor: pointer; }
+  .timeline #timeline-reset:hover { background: #262e37; }
   /* iframe 是替换元素：宽度要自己算，给了 width:auto 就会退回 300px 的固有尺寸 */
   #mapframe { position: absolute; top: 0; left: calc(var(--side-w) + var(--split-w));
               width: calc(100% - var(--side-w) - var(--split-w)); height: 100%;
@@ -576,6 +588,15 @@
   <div id="pending-list"></div>
   <div class="section" id="located-head" hidden>照片 <span id="located-count">0</span>
     <button type="button" id="tour-start" hidden title="按拍摄时间依次走过每一张照片">▶ 播放轨迹</button>
+  </div>
+  <div class="timeline" id="timeline" hidden>
+    <div class="timeline-head">
+      <span id="timeline-date">—</span>
+      <span id="timeline-count">0 / 0</span>
+    </div>
+    <input type="range" id="timeline-slider" min="0" max="0" value="0" step="1"
+           aria-label="按拍摄时间浏览照片" title="拖动查看拍摄时间轴上的照片" />
+    <button type="button" id="timeline-reset" hidden title="回到全部照片">显示全部</button>
   </div>
   <div id="list"></div>
 </div>
