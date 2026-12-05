@@ -243,3 +243,121 @@ def test_photo_folders_start_collapsed_and_remember_state():
     # 收起时不建里面的照片节点：几千张全建出来侧栏又长又卡
     assert "if (details.open) fillItems();" in html, \
         "照片文件夹收起时仍在建里面的照片节点"
+
+
+def test_photo_search_box_exists_with_clear_button():
+    """侧栏要有按文件名筛选的输入框，外加一个清空按钮。
+
+    没有清空按钮的话，用户只能逐个退格 —— 筛选词一长就烦人。
+    """
+    html = _shell_sources()
+    assert 'id="photo-search"' in html, "侧栏没有按文件名筛选的输入框"
+    assert 'id="photo-search-clear"' in html, "筛选框没有清空按钮"
+    # 输入即筛选，不用按回车
+    assert "photoSearchInput.addEventListener('input'" in html, \
+        "筛选框没有在输入时立即筛选"
+    # Esc 清空：type=search 的默认行为不统一，自己处理更可控
+    assert "event.key === 'Escape'" in html, \
+        "筛选框没有处理 Esc 清空"
+
+
+def test_photo_search_filters_both_lists_and_keeps_counts():
+    """筛选要同时管住「已定位」和「待确认」两栏，并且计数要显示命中数。
+
+    只筛一栏的话，用户会以为另外一栏的照片"丢了"。
+    """
+    html = _shell_sources()
+    assert "const shownPhotos = filterPhotos(PHOTOS, terms);" in html, \
+        "筛选没有作用于已定位照片列表"
+    assert "const shownPending = filterPhotos(PENDING, terms);" in html, \
+        "筛选没有作用于待确认照片列表"
+    # 计数要能看出「筛出多少 / 总共多少」，否则用户不知道是不是漏了
+    assert "筛选出" in html, "筛选时计数没有显示命中数与总数"
+
+
+def test_photo_search_ignores_extension_and_is_case_insensitive():
+    """匹配时要忽略扩展名，且大小写不敏感。
+
+    忽略扩展名：用户搜「海边」不该被 ".jpeg" 里的字母干扰。
+    大小写不敏感：文件名是 IMG_1234 这种大写很常见。
+    """
+    html = _shell_sources()
+    assert "function photoStem" in html, "没有去掉扩展名的处理"
+    assert "function queryTerms" in html, "没有拆分筛选词的逻辑"
+    assert "toLowerCase()" in html, "筛选没有忽略大小写"
+    # 扩展名不参与匹配：匹配的是去掉扩展名后的文件名 + 文件夹名
+    assert "photoStem(photo.name)" in html, \
+        "匹配时没有用去掉扩展名的文件名"
+
+
+def test_photo_search_expands_matches_without_persisting_state():
+    """筛选时强制展开命中的文件夹，但不能把这个临时状态记成用户偏好。
+
+    记进 localStorage 的话，用户清掉筛选后会看到一堆文件夹莫名其妙全开着。
+    """
+    html = _shell_sources()
+    assert "if (filtering) details.open = true;" in html, \
+        "筛选时没有展开命中的文件夹"
+    assert "if (!filtering) setOpenFolder(folder, details.open);" in html, \
+        "筛选期间的展开状态被写回了本地存储"
+    assert "if (!filtering) setGroupsOpen(groupBox.open);" in html, \
+        "筛选期间一级块的展开状态被写回了本地存储"
+
+
+def test_photo_search_box_exists_with_clear_button():
+    """侧栏要有按文件名筛选的输入框，外加一个清空按钮。
+
+    没有清空按钮的话，用户只能逐个退格 —— 筛选词一长就烦人。
+    """
+    html = _shell_sources()
+    assert 'id="photo-search"' in html, "侧栏没有按文件名筛选的输入框"
+    assert 'id="photo-search-clear"' in html, "筛选框没有清空按钮"
+    # 输入即筛选，不用按回车
+    assert "photoSearchInput.addEventListener('input'" in html, \
+        "筛选框没有在输入时立即筛选"
+    # Esc 清空：type=search 的默认行为不统一，自己处理更可控
+    assert "event.key === 'Escape'" in html, \
+        "筛选框没有处理 Esc 清空"
+
+
+def test_photo_search_filters_both_lists_and_keeps_counts():
+    """筛选要同时管住「已定位」和「待确认」两栏，并且计数要显示命中数。
+
+    只筛一栏的话，用户会以为另外一栏的照片"丢了"。
+    """
+    html = _shell_sources()
+    assert "const shownPhotos = filterPhotos(PHOTOS, terms);" in html, \
+        "筛选没有作用于已定位照片列表"
+    assert "const shownPending = filterPhotos(PENDING, terms);" in html, \
+        "筛选没有作用于待确认照片列表"
+    # 计数要能看出「筛出多少 / 总共多少」，否则用户不知道是不是漏了
+    assert "筛选出" in html, "筛选时计数没有显示命中数与总数"
+
+
+def test_photo_search_ignores_extension_and_is_case_insensitive():
+    """匹配时要忽略扩展名，且大小写不敏感。
+
+    忽略扩展名：用户搜「海边」不该被 ".jpeg" 里的字母干扰。
+    大小写不敏感：文件名是 IMG_1234 这种大写很常见。
+    """
+    html = _shell_sources()
+    assert "function photoStem" in html, "没有去掉扩展名的处理"
+    assert "function queryTerms" in html, "没有拆分筛选词的逻辑"
+    assert "toLowerCase()" in html, "筛选没有忽略大小写"
+    # 扩展名不参与匹配：匹配的是去掉扩展名后的文件名 + 文件夹名
+    assert "photoStem(photo.name)" in html, \
+        "匹配时没有用去掉扩展名的文件名"
+
+
+def test_photo_search_expands_matches_without_persisting_state():
+    """筛选时强制展开命中的文件夹，但不能把这个临时状态记成用户偏好。
+
+    记进 localStorage 的话，用户清掉筛选后会看到一堆文件夹莫名其妙全开着。
+    """
+    html = _shell_sources()
+    assert "if (filtering) details.open = true;" in html, \
+        "筛选时没有展开命中的文件夹"
+    assert "if (!filtering) setOpenFolder(folder, details.open);" in html, \
+        "筛选期间的展开状态被写回了本地存储"
+    assert "if (!filtering) setGroupsOpen(groupBox.open);" in html, \
+        "筛选期间一级块的展开状态被写回了本地存储"

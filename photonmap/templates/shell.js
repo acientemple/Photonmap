@@ -859,6 +859,59 @@ function setGroupsOpen(open) {
  * ------------------------------------------------------------------ */
 
 /* 能参与播放的照片：既有坐标又有拍摄时间。 */
+/* ---------------------------------------------------------------- 按文件名筛选 */
+
+/* 当前筛选词（空串 = 不筛选）。放在模块级，renderLists 直接读它。 */
+let photoQuery = '';
+
+/* 去掉扩展名，只留文件名主干。
+   用户输入「海」要能命中「海边.jpg」，但不该被扩展名里的字母干扰
+   （比如 ".jpeg" 里的 e 反而会命中一大片）。 */
+function photoStem(name) {
+  if (!name) return '';
+  const text = String(name);
+  const dot = text.lastIndexOf('.');
+  /* 点在开头或结尾都不算扩展名（如 ".gitignore"、无扩展名的 "照片"） */
+  if (dot <= 0 || dot === text.length - 1) return text;
+  return text.slice(0, dot);
+}
+
+/* 把筛选词拆成若干段，全部都要命中（AND）。
+   这样 "青岛 海" 能同时命中 "青岛海边.jpg"，
+   而不是一个词命中就放过。 */
+function queryTerms(query) {
+  return String(query || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(function (t) { return t.length > 0; });
+}
+
+/* 判断一条照片是否命中筛选词。
+   比文件名，也比照片的文件夹名 —— 用户记得「在青岛那个文件夹里」时有用。 */
+function matchesQuery(photo, terms) {
+  if (!terms.length) return true;
+  if (!photo) return false;
+  const haystack = (
+    photoStem(photo.name) + ' ' + (photo.folder || '')
+  ).toLowerCase();
+  return terms.every(function (term) {
+    return haystack.indexOf(term) !== -1;
+  });
+}
+
+/* 按筛选词过滤一组照片 */
+function filterPhotos(photos, terms) {
+  if (!terms.length) return photos;
+  return photos.filter(function (p) { return matchesQuery(p, terms); });
+}
+
+/* 设置筛选词。只改值，不重画 —— 重画由调用方决定。
+   分开是有意的：设置筛选词可能连着改好几处状态
+   （清空按钮的显隐、列表重画），揉在一起会重复渲染。 */
+function setQuery(value) {
+  photoQuery = String(value || '');
+}
+
 function tourablePhotos() {
   return PHOTOS.filter(function (p) {
     return typeof p.lat === 'number' && typeof p.lon === 'number'
@@ -894,17 +947,31 @@ function renderLists() {
   const list = document.getElementById('list');
   const pendingList = document.getElementById('pending-list');
 
-  document.getElementById('count').textContent =
-    '已定位 ' + PHOTOS.length + ' 张，待确认 ' + PENDING.length + ' 张';
+  /* 筛选词生效时只显示命中的照片。
+     地图侧的标记不受影响 —— 地图是独立 iframe、自己从 /api/photos 拉数据，
+     这里筛的是侧栏列表，两边本来就该解耦。 */
+  const terms = queryTerms(photoQuery);
+  const shownPhotos = filterPhotos(PHOTOS, terms);
+  const shownPending = filterPhotos(PENDING, terms);
+  const filtering = terms.length > 0;
 
-  document.getElementById('pending-head').hidden = PENDING.length === 0;
-  document.getElementById('pending-count').textContent = String(PENDING.length);
+  if (filtering) {
+    document.getElementById('count').textContent =
+      '筛选出 ' + shownPhotos.length + ' / ' + PHOTOS.length + ' 张已定位，'
+      + shownPending.length + ' / ' + PENDING.length + ' 张待确认';
+  } else {
+    document.getElementById('count').textContent =
+      '已定位 ' + PHOTOS.length + ' 张，待确认 ' + PENDING.length + ' 张';
+  }
+
+  document.getElementById('pending-head').hidden = shownPending.length === 0;
+  document.getElementById('pending-count').textContent = String(shownPending.length);
   ['pending-pick-all', 'pending-same', 'pending-assign'].forEach(function (id) {
-    document.getElementById(id).hidden = PENDING.length === 0;
+    document.getElementById(id).hidden = shownPending.length === 0;
   });
   document.getElementById('pending-pick-all').textContent = '全选';
-  document.getElementById('located-head').hidden = PHOTOS.length === 0;
-  document.getElementById('located-count').textContent = String(PHOTOS.length);
+  document.getElementById('located-head').hidden = shownPhotos.length === 0;
+  document.getElementById('located-count').textContent = String(shownPhotos.length);
   /* 播放按钮只在「有照片既有坐标又有拍摄时间」时才出现：
      没有时间的排不出先后，没坐标的走不过去。 */
   document.getElementById('tour-start').hidden = !tourablePhotos().length;
@@ -912,7 +979,7 @@ function renderLists() {
   pendingList.innerHTML = '';
   /* 攒进文档片段最后一次性挂上：逐条 appendChild 会让浏览器反复重排 */
   const pendingFragment = document.createDocumentFragment();
-  PENDING.forEach(function (photo) {
+  shownPending.forEach(function (photo) {
     const row = document.createElement('div');
     row.className = 'pending';
     row.dataset.key = photo.key;
@@ -957,10 +1024,12 @@ function renderLists() {
      先点开「文件夹」这一级，才列出各个文件夹，再点某个才看到照片。 */
   list.innerHTML = '';
   const groups = new Map();
-  PHOTOS.forEach(function (photo, index) {
+  shownPhotos.forEach(function (photo) {
     const folder = photo.folder || '（根目录）';
     if (!groups.has(folder)) groups.set(folder, []);
-    groups.get(folder).push({ photo: photo, index: index });
+    /* 只存照片本身：下标由各分组内的位置决定，
+       全局下标在筛选后会变，存下来反而会指错照片。 */
+    groups.get(folder).push(photo);
   });
 
   const groupBox = document.createElement('details');
@@ -993,9 +1062,9 @@ function renderLists() {
          侧栏又长又卡，而用户多数时候只想看文件夹名字。 */
       function fillItems() {
         if (inner.childElementCount) return;
-        PhotoMap.renderList(inner, items.map(function (x) { return x.photo; }), function (i) {
-          /* i 是分组内的下标；PHOTOS 的全局下标存在 items 里 */
-          const photo = items[i] && items[i].photo;
+        PhotoMap.renderList(inner, items, function (i) {
+          /* i 是分组内的下标：items 里装的就是照片本身 */
+          const photo = items[i];
           if (!photo) return;
           const wgs = PhotoMap.coord.convert(photo.lat, photo.lon, 'wgs84', PHOTO_SYSTEM);
           gotoPoint(wgs.lat, wgs.lon, 17);
@@ -1006,9 +1075,15 @@ function renderLists() {
       }
 
       details.open = isOpenFolder(folder);
+      /* 筛选时强制展开命中的文件夹：用户输入关键词是为了「看到结果」，
+         折叠着等于没筛。筛选后剩下的照片通常不多，建 DOM 的开销可控。
+         不筛选时仍按记住的状态折叠 —— 几百个文件夹全展开会卡。 */
+      if (filtering) details.open = true;
       if (details.open) fillItems();
       details.addEventListener('toggle', function () {
-        setOpenFolder(folder, details.open);
+        /* 筛选期间的展开状态是临时的，不写回本地：
+         否则清掉筛选后用户会莫名其妙看到一堆文件夹全开着。 */
+        if (!filtering) setOpenFolder(folder, details.open);
         if (details.open) fillItems();
       });
       groupFragment.appendChild(details);
@@ -1017,12 +1092,50 @@ function renderLists() {
   }
 
   groupBox.open = loadGroupsOpen();
+  /* 筛选时把一级块也展开：不然连文件夹都看不到 */
+  if (filtering) groupBox.open = true;
   if (groupBox.open) fillGroups();
   groupBox.addEventListener('toggle', function () {
-    setGroupsOpen(groupBox.open);
+    /* 同上：筛选期间的展开是临时的，不该改掉用户记住的状态 */
+    if (!filtering) setGroupsOpen(groupBox.open);
     if (groupBox.open) fillGroups();
   });
   list.appendChild(groupBox);
+}
+
+/* ---------------------------------------------------------------- 按文件名筛选：交互 */
+
+/* 输入即筛选，不用按回车 —— 照片列表就在旁边，打字就能看到结果。 */
+const photoSearchInput = document.getElementById('photo-search');
+const photoSearchClear = document.getElementById('photo-search-clear');
+
+function applyPhotoQuery(value) {
+  setQuery(value);
+  const clearBtn = document.getElementById('photo-search-clear');
+  if (clearBtn) clearBtn.hidden = !String(value || '');
+  renderLists();
+}
+
+if (photoSearchInput) {
+  photoSearchInput.addEventListener('input', function () {
+    applyPhotoQuery(this.value);
+  });
+  /* 回车与 Esc 的默认行为都不合适：回车会提交表单（这里没表单但会失焦），
+     Esc 在 type=search 上也不总是清空。自己处理更可控。 */
+  photoSearchInput.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      this.value = '';
+      applyPhotoQuery('');
+    }
+  });
+}
+
+if (photoSearchClear) {
+  photoSearchClear.addEventListener('click', function () {
+    if (photoSearchInput) photoSearchInput.value = '';
+    applyPhotoQuery('');
+    if (photoSearchInput) photoSearchInput.focus();
+  });
 }
 
 /* ---------------------------------------------------------------- 待确认照片批量操作 */
